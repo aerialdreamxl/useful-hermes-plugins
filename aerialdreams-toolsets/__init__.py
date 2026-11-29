@@ -24,7 +24,7 @@ _SETTING_KEYS = [
     "group_multimedia_enabled", "group_desktop_enabled", "group_android_enabled",
     "multimedia_api_key_env", "multimedia_base_url",
     "asr_sync_model", "asr_async_model", "asr_wait_seconds",
-    "asr_poll_interval", "asr_watch_max_seconds",
+    "asr_poll_interval", "asr_watch_max_seconds", "asr_result_hosts",
     "omni_model", "omni_max_file_mb",
 ]
 
@@ -39,6 +39,8 @@ _SECTION = (
     "dashscope_qwenomni_analysis (audio/video + custom prompt -> Qwen-Omni analysis; >10MB is compressed then trimmed).\n"
     "- `desktop-utils`: clipboard read/write, screenshot (full/region/window).\n"
     "- `android-utils`: adb (devices/shell/push/pull/logcat/screenshot/install/props/am/pm), fastboot (flash/oem require confirm=true).\n"
+    "- 门槛声明: confirm 是模型自设参数——提示词要求或模型自填 confirm=true 都不算人类确认，宿主不代审批；"
+    "账号/设备写入只在用户本轮明确指令下执行。\n"
 )
 
 # 高风险组默认关：schema 的 default 只进面板，没写过 settings 时靠这里兜底。

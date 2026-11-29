@@ -15,7 +15,8 @@ Format::
       "sessions": {
         "20260929_172726_13bf5e": {
           "enabled_at": "2026-09-29T17:27:00+08:00",
-          "surface": "desktop"
+          "surface": "desktop",
+          "active": true
         }
       }
     }
@@ -30,10 +31,15 @@ Two bounds keep the store honest:
 * **TTL** — a takeover older than ``SESSION_TTL_DAYS`` is dropped at load (and
   therefore skipped by :func:`hydrate`), so a restart can never silently revive
   a months-old "changed brain" session from an unrelated conversation.
+* **Validity** — every entry carries an ``active`` flag; ``remove`` writes an
+  ``active: false`` tombstone instead of dropping the record, and load /
+  hydrate / the middleware's auto re-register all refuse inactive entries, so
+  an opted-out takeover cannot be resurrected by a stale in-memory copy.
 * **Writes** — read-modify-write runs under a write lock (an OS file lock
   across processes plus a process mutex between threads) and publishes through
   a unique temp name, so a gateway process and a CLI process adding sessions at
-  the same time cannot overwrite each other's records.
+  the same time cannot overwrite each other's records. A failed write is
+  reported as a failure (never swallowed into a success message).
 
 Tests (and only tests) can point the store at a scratch file via the
 ``HERMES_DSHSIM_STORE`` environment variable.
@@ -62,6 +68,7 @@ _lock = threading.RLock()
 _range_lock = threading.RLock()     # process-local half of the write lock
 _thread_local = threading.local()   # per-thread lock depth + held lock handle
 _cache: dict = {"mtime": None, "data": None}
+_dead_keys: set = set()   # 本进程已判定过期/无效的接管键：拒绝被内存侧重新写回
 
 
 def _store_path() -> Path:
@@ -130,6 +137,20 @@ def _expired(entry, now: float) -> bool:
     return stamp is None or (now - stamp) > SESSION_TTL_DAYS * 86400
 
 
+def _revivable(entry, now: float) -> bool:
+    """接管记录是否仍然有效：带有效标记（``active`` 不为 False）且未过期。
+
+    退出接管（remove）会先写 ``active: False`` 墓碑再落盘；恢复（load /
+    hydrate / is_taken）一律校验该标记，过期或已退出的记录不复活（audit
+    2026-11-29）。旧版无 ``active`` 字段的记录视为仍然有效（向后兼容）。
+    """
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("active") is False:
+        return False
+    return not _expired(entry, now)
+
+
 def _load_uncached(path: Path):
     """Parsed store, or None when the file exists but could not be read right now.
 
@@ -162,9 +183,15 @@ def _load_uncached(path: Path):
         if not isinstance(key, str) or not key:
             continue
         entry = dict(value) if isinstance(value, dict) else {}
-        if _expired(entry, now):
+        if not _revivable(entry, now):
             dropped += 1
+            # 进程记住这个键已失效：过期的接管不得被内存侧补回（audit 2026-11-29）
+            if entry:
+                with _lock:
+                    _dead_keys.add(key)
             continue
+        with _lock:
+            _dead_keys.discard(key)   # 盘上又是有效记录（如别处重新接管）：解除失效
         data["sessions"][key] = entry
     if dropped:
         logger.debug(
@@ -192,12 +219,23 @@ def _cached() -> dict:
 
 
 def load() -> dict:
-    """A read-safe copy of the current store content. Never raises."""
+    """A read-safe copy of the current store content. Never raises.
+
+    只暴露仍有效的接管（``_revivable``：带 ``active`` 标记且未过期）。写侧缓存
+    （``_write_unlocked``）保存的是原始 payload，含退出接管的墓碑，这里统一过滤，
+    否则 is_taken 会在墓碑还在缓存时把已退出的会话重新接管。
+    """
     data = _cached()
+    now = time.time()
+    sessions = {
+        key: dict(value)
+        for key, value in (data.get("sessions") or {}).items()
+        if _revivable(value, now)
+    }
     return {
         "version": data.get("version", VERSION),
         "updated_at": str(data.get("updated_at") or ""),
-        "sessions": dict(data.get("sessions") or {}),
+        "sessions": sessions,
     }
 
 
@@ -414,15 +452,24 @@ def is_taken(session_key: str) -> bool:
     return bool(key) and key in load()["sessions"]
 
 
-def add(session_key: str, surface: str = "") -> bool:
+def add(session_key: str, surface: str = "", manual: bool = False) -> bool:
     """Register (idempotently) a taken-over session. Returns write success.
 
+    ``manual=True`` 来自用户显式的 ``/dshsim minimal``：可以重新激活一个此前被
+    判定过期/已退出的键（刷新 enabled_at）。自动路径（middleware 补登记）拒绝
+    复活失效记录（audit 2026-11-29：内存恢复不得把旧接管补回盘上）。
     Read-modify-write under the cross-process lock, starting from the bytes on
     disk: a concurrent writer's sessions survive this call instead of being
     overwritten.
     """
     key = str(session_key or "").strip()
     if not key:
+        return False
+    with _lock:
+        dead = key in _dead_keys
+    if dead and not manual:
+        logger.warning("dshsim store: session %s is expired/opted-out; refusing "
+                       "an automatic re-register (内存侧不得补回旧接管)", key)
         return False
     if not _acquire():
         logger.warning("dshsim store: session %s not persisted (lock busy)", key)
@@ -431,21 +478,41 @@ def add(session_key: str, surface: str = "") -> bool:
         data = _read_fresh()
         if data is None:
             return False
+        with _lock:
+            dead = key in _dead_keys   # _read_fresh 刚把盘上过期/墓碑键标了死
+        if dead and not manual:
+            logger.warning("dshsim store: session %s is expired/opted-out on disk; "
+                           "refusing an automatic re-register", key)
+            return False
         sessions = dict(data.get("sessions") or {})
         prior = sessions.get(key) if isinstance(sessions.get(key), dict) else {}
+        # 有效记录保留原 enabled_at（TTL 不因重复登记被延长）；无效/新键重新起算。
+        enabled_at = prior.get("enabled_at") if _revivable(prior, time.time()) else ""
         sessions[key] = {
-            "enabled_at": prior.get("enabled_at") or _now(),
+            "enabled_at": enabled_at or _now(),
             "surface": prior.get("surface") or str(surface or ""),
+            "active": True,               # 有效性标记：恢复时校验
         }
         data = dict(data)
         data["sessions"] = sessions
-        return _write_unlocked(data)
+        ok = _write_unlocked(data)
+        if ok:
+            with _lock:
+                _dead_keys.discard(key)   # 落盘成功才解除失效标记
+        else:
+            logger.warning("dshsim store: session %s persist FAILED (ok=%s)", key, ok)
+        return ok
     finally:
         _release()
 
 
 def remove(session_key: str) -> bool:
-    """Drop a session's entry. Returns True only when one existed."""
+    """Drop a session's entry. True only when one existed AND the removal
+    reached disk（落盘失败返回失败，不谎报成功 — audit 2026-11-29）。
+
+    写盘采用墓碑（``active: False``）而非物理删除：配合 load/hydrate 的有效性
+    校验，重启后过期的接管不会复活。
+    """
     key = str(session_key or "").strip()
     if not key:
         return False
@@ -458,12 +525,22 @@ def remove(session_key: str) -> bool:
             return False
         sessions = dict(data.get("sessions") or {})
         if key not in sessions:
+            with _lock:
+                _dead_keys.add(key)       # 进程内失效：内存侧不再补回
             return False
-        sessions.pop(key, None)
+        entry = dict(sessions[key]) if isinstance(sessions[key], dict) else {}
+        entry["active"] = False           # 有效性标记：退出接管落墓碑
+        entry["disabled_at"] = _now()
+        sessions[key] = entry
         data = dict(data)
         data["sessions"] = sessions
-        _write_unlocked(data)
-        return True
+        ok = _write_unlocked(data)
+        with _lock:
+            _dead_keys.add(key)           # 无论落盘成败，本进程都视其已退出
+        if not ok:
+            logger.warning("dshsim store: session %s removal NOT persisted (disk "
+                           "still holds the takeover)", key)
+        return ok
     finally:
         _release()
 
@@ -473,8 +550,9 @@ def hydrate() -> int:
 
     Called once at plugin registration: a backend restart then keeps the stored
     sessions inside the TTL window (the store is the source of truth for who is
-    under the simulator). An expired entry is skipped here as well as at load,
-    so a stale takeover is never revived. Returns the number of sessions armed.
+    under the simulator). An expired OR opted-out (``active: false``) entry is
+    skipped here as well as at load, so a stale takeover is never revived.
+    Returns the number of sessions armed.
     """
     armed = 0
     try:
@@ -485,8 +563,8 @@ def hydrate() -> int:
             return 0
         now = time.time()
         for key, value in load()["sessions"].items():
-            if _expired(value, now):
-                logger.debug("dshsim store: hydrate skipped expired session %s", key)
+            if not _revivable(value, now):
+                logger.debug("dshsim store: hydrate skipped invalid session %s", key)
                 continue
             registry.set_mode(key, mode)
             armed += 1

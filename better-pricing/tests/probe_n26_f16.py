@@ -1,5 +1,6 @@
 """better-pricing 回归探针：N26（缺价模型被按 0 元计入有价）+ F16（全局 monkey-patch
-无卸载 / Path.cwd() 价格表兜底）。
+无卸载 / Path.cwd() 价格表兜底）+ F17（提供商键完全不命中时按模型名全表借价，导致
+不同线路记账口径串用）。
 
 用法: python probe_n26_f16.py     （退出码 0 = 全过）
 只读探针：不写配置、不碰 state.db、不改插件文件。
@@ -70,16 +71,20 @@ def probe_find_entry(mod):
     hit = mod.find_entry(CFG, "alpha", "alpha-model")   # 裸键 → custom:alpha
     check("custom: 后缀兜底仍生效", hit is not None and hit["key"] == "custom:alpha", repr(hit and hit["key"]))
 
-    # 全表按模型名搜：唯一命中要有价目；显式空值不算命中
+    # 提供商键完全不命中 → 不借价（F17：借价串账修复，全表模型名兜底已删除）
     cfg2 = {"price_list": {"p1": {"calculates": "token", "models": {"only-model": {"input": 1}}},
                            "p2": {"calculates": "token", "models": {"null-model": None}}}}
     hit = mod.find_entry(cfg2, "unrelated", "only-model")
-    check("全表唯一命中 → 命中", hit is not None and hit["key"] == "p1", repr(hit))
-    hit = mod.find_entry(cfg2, "unrelated", "null-model")
-    check("yaml 里价为空（None）不算命中", hit is None, repr(hit))
+    check("提供商键完全不命中 → None（全表唯一同名也不借价）", hit is None, repr(hit))
+    hit = mod.find_entry(cfg2, "p2", "null-model")
+    check("本家键命中但 yaml 价写空（None）→ 不算命中", hit is None, repr(hit))
     cfg3 = {"price_list": {"p1": {"calculates": "token", "models": {"dup": {"input": 1}}},
                            "p2": {"calculates": "token", "models": {"dup": {"input": 2}}}}}
-    check("全表重价 → 不猜，未命中", mod.find_entry(cfg3, "unrelated", "dup") is None)
+    check("重名模型各按各的提供商计价，互不串用",
+          mod.find_entry(cfg3, "p1", "dup")["price"]["input"] == 1
+          and mod.find_entry(cfg3, "p2", "dup")["price"]["input"] == 2, repr((
+              mod.find_entry(cfg3, "p1", "dup"), mod.find_entry(cfg3, "p2", "dup"))))
+    check("提供商键完全不命中 + 全表重价 → 未命中", mod.find_entry(cfg3, "unrelated", "dup") is None)
 
     # 提供商条目存在但缺该模型 → 不许从别家借价（实测 glm-5.2 曾被 token-plan 顶价）
     cfg4 = {"price_list": {
@@ -90,7 +95,7 @@ def probe_find_entry(mod):
     hit = mod.find_entry(cfg4, "custom:common", "borrowed")
     check("本家有价目条但缺该模型 → 不跨提供商借价（None）", hit is None, repr(hit))
     hit = mod.find_entry(cfg4, "unknown-provider", "borrowed")
-    check("提供商键完全对不上时全局兜底仍生效", hit is not None and hit["key"] == "custom:token-plan",
+    check("提供商键完全对不上 → 也不借 token-plan 的价（F17）", hit is None,
           repr(hit and hit["key"]))
 
 
@@ -124,6 +129,51 @@ def probe_report(mod):
     check("缺价行显示 无价目", bool(miss_line) and "无价目" in miss_line[0],
           miss_line[0] if miss_line else "缺行")
     check("缺价行不再出现 0 CNY", not (miss_line and "0 CNY" in miss_line[0]))
+
+
+def probe_validate(mod):
+    print("\n== _validate_config 坏条目告警不崩 ==")
+    bad = {"native_report": "RMB", "price_list": {
+        "broken-string": "not-a-mapping",
+        "no-calc": {"currency": "CNY", "multiply": 7.2, "models": {"m": {"input": 1}}},
+        "bad-calc": {"calculates": "grams", "currency": "CNY", "multiply": 7.2},
+        "bad-mult": {"calculates": "token", "currency": "CNY", "multiply": "seven",
+                     "models": {"m2": {"input": "two", "output": 8}}},
+        "bad-models": {"calculates": "token", "currency": "CNY", "multiply": 7.2,
+                       "models": "oops"},
+        "calls-bad": {"calculates": "calls", "currency": "粒", "multiply": 0,
+                      "models": {"m3": "one"}},
+        "good": {"calculates": "token", "currency": "CNY", "multiply": 7.2,
+                 "models": {"ok": {"input": 1, "output": 2}, "empty": None}},
+    }}
+    issues = mod._validate_config(bad)
+    print("\n".join("  [告警] " + s for s in issues))
+    check("坏条目逐条告警（≥6 类问题）", len(issues) >= 6, len(issues))
+    check("good 条目不被点名", not any("条目 good " in s for s in issues))
+    check("显式空价 empty 不算结构问题", not any(" empty" in s for s in issues))
+    check("price_list 不是 mapping → 告警不抛", mod._validate_config(
+        {"price_list": [1, 2]}) != [])
+    check("空表/无表不抛", mod._validate_config({}) == [])
+    # 报表遇坏条目不崩，坏行计无价目/缺省
+    rows = [{"billing_provider": "broken-string", "model": "m", "task": "main",
+             "api_call_count": 1, "input_tokens": 1, "output_tokens": 0,
+             "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0},
+            {"billing_provider": "calls-bad", "model": "m3", "task": "main",
+             "api_call_count": 1, "input_tokens": 0, "output_tokens": 0,
+             "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0}]
+    mod.load_config = lambda force=False: bad
+    mod.fetch_usage = lambda days=0.0: rows
+    try:
+        out = mod.build_report("")
+        crashed = None
+    except Exception as exc:
+        out, crashed = "", exc
+    check("build_report 遇坏条目不抛异常", crashed is None, repr(crashed))
+    check("非 mapping 提供商行计无价目", "无价目 1" in out and "有价 1" in out,
+          str([ln for ln in out.splitlines() if "有价" in ln]))
+    check("calls 坏价按 0 计但走独立体系不入美元总额",
+          "不计入总额: calls-bad/m3 ≈ 0 粒" in out,
+          str([ln for ln in out.splitlines() if "独立体系" in ln]))
 
 
 def probe_config_path(mod):
@@ -206,6 +256,17 @@ def probe_wrapper_behavior(mod):
         print("缺价模型 →", res2.status, res2.source, res2.amount_usd)
         check("缺价模型不回报 0 元（走核心原逻辑）",
               res2.source != "user_override", "source={}".format(res2.source))
+        # F17：provider 完全不命中、模型名在价目表全局唯一 → 也不许借价回报，走宿主口径
+        res3 = up.estimate_usage_cost("alpha-model", usage, provider="ghost-provider")
+        print("陌生provider撞唯一模型名 →", res3.status, res3.source, res3.amount_usd)
+        check("陌生 provider 不借别家模型价回报（走核心原逻辑）",
+              res3.source != "user_override", "source={}".format(res3.source))
+        # 明确免费仍回报 0（与缺价区分）：freehouse 命中 free → user_override 金额 0
+        res4 = up.estimate_usage_cost("any-model", usage, provider="freehouse")
+        print("free 提供商 →", res4.status, res4.source, res4.amount_usd)
+        check("明确免费条目回报 user_override=0",
+              res4.source == "user_override" and str(res4.amount_usd) == "0.0",
+              "source={} amount={}".format(res4.source, res4.amount_usd))
     finally:
         mod.uninstall_report_hook()
     check("探针收尾后核心未残留补丁", up.estimate_usage_cost is orig)
@@ -256,6 +317,7 @@ def main():
     mod = load_plugin()
     probe_find_entry(mod)
     probe_report(mod)
+    probe_validate(mod)
     probe_config_path(mod)
     probe_patch_lifecycle(mod)
     probe_wrapper_behavior(mod)

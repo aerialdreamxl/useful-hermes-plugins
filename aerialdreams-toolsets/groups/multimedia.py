@@ -321,6 +321,60 @@ def _get_auth(url: str, extra: dict | None = None, timeout: int = 60) -> dict:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
+# 转写结果 URL 是带签名的临时 OSS 地址：下载与百炼任务 API 分离，不带 API Key。
+_RESULT_HOSTS_DEFAULT = "aliyuncs.com"  # dashscope 主域与 OSS 结果域都挂在这个后缀下
+
+
+def _allowed_hosts() -> tuple:
+    """结果下载/临时上传允许的域名后缀（settings ``asr_result_hosts`` 可配，
+    逗号/空白分隔；主端点自身域名自动计入）。"""
+    raw = str(config.cfg("multimedia.result_hosts", _RESULT_HOSTS_DEFAULT)
+              or _RESULT_HOSTS_DEFAULT)
+    hosts = [h.strip().lower().lstrip(".") for h in re.split(r"[,\s;]+", raw) if h.strip()]
+    base_host = (urllib.parse.urlparse(_base_url()).hostname or "").lower()
+    if base_host and base_host not in hosts:
+        hosts.append(base_host)
+    return tuple(h for h in hosts if h)
+
+
+def _host_allowed(url: str) -> bool:
+    """HTTPS + 标准端口 + 域名白名单（host 本身或 .后缀 匹配），口径同 B 站下载。"""
+    try:
+        parsed = urllib.parse.urlparse(str(url))
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except (TypeError, ValueError):
+        return False
+    if parsed.scheme.lower() != "https" or not host:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return any(host == suffix or host.endswith("." + suffix)
+               for suffix in _allowed_hosts())
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    """重定向逐跳校验白名单；跳白名单外主机直接拒绝（urlopen 重发会带上
+    原请求头，所以宁可不跳）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _host_allowed(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "转写结果重定向落在允许域外", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_result_json(url: str, timeout: int = 60) -> dict:
+    """下载带签名的转写结果：不带 Authorization，HTTPS + 白名单 + 逐跳校验。"""
+    if not _host_allowed(url):
+        raise RuntimeError("转写结果 URL 不在允许域（需 HTTPS + OSS/dashscope 白名单域）")
+    opener = urllib.request.build_opener(_CheckedRedirect())
+    req = urllib.request.Request(url)
+    with opener.open(req, timeout=timeout) as r:
+        if not _host_allowed(r.geturl()):
+            raise RuntimeError("转写结果最终地址不在允许域")
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
 def _upload_temp(path: str, model: str) -> str:
     """Upload a local file to DashScope temp OSS; return oss:// url."""
     policy = _get_auth("%s/api/v1/uploads?action=getPolicy&model=%s"
@@ -328,6 +382,10 @@ def _upload_temp(path: str, model: str) -> str:
     data = policy.get("data") or {}
     if not data.get("upload_host"):
         raise RuntimeError("upload policy missing: %s" % str(policy)[:300])
+    # 服务返回的上传目的地也要落在允许域内，防止 policy 响应被替换后外传文件
+    if not _host_allowed(data["upload_host"]):
+        raise RuntimeError("upload host 不在允许域: %s"
+                           % str(data["upload_host"])[:120])
     key = "%s/%s" % (data.get("upload_dir", ""), os.path.basename(path))
     boundary = "----HermesBoundary" + uuid.uuid4().hex
     fields = [("OSSAccessKeyId", data.get("oss_access_key_id", "")),
@@ -534,7 +592,8 @@ def _asr_result(task_id: str) -> dict:
     turl = first.get("transcription_url")
     if not turl:
         return {"status": "failed", "task_id": task_id, "error": "no transcription_url"}
-    body = _get_auth(turl)
+    # 结果 URL 是带签名的临时 OSS 地址：不带 API Key 下载（凭证隔离）
+    body = _download_result_json(turl)
     transcripts = body.get("transcripts") or []
     sentences = []
     text = ""

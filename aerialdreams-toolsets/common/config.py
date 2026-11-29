@@ -46,6 +46,7 @@ _ALIASES = {
     "multimedia.asr.wait_seconds": "asr_wait_seconds",
     "multimedia.asr.poll_interval": "asr_poll_interval",
     "multimedia.asr.watch_max_seconds": "asr_watch_max_seconds",
+    "multimedia.result_hosts": "asr_result_hosts",
     "multimedia.omni.model": "omni_model",
     "multimedia.omni.max_file_mb": "omni_max_file_mb",
 }

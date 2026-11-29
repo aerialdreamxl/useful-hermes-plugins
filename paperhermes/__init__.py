@@ -68,12 +68,15 @@ SIGNAL_TTL_DAYS = 30
 SPILL_TTL_HOURS = 24
 _spill_cleanup_at = 0.0
 ERROR_BREAKER_THRESHOLD = 5
+# 2026-11 审计修复：冻结表跨进程写锁的等待上限（秒），超时→无锁继续并 WARN。
+FREEZE_LOCK_TIMEOUT = 2.0
 _TRUTHY = {"true", "1", "yes", "on"}
 _FALSY = {"false", "0", "no", "off", ""}
 
 _observer: Optional[engine.Observer] = None
 _snapshots: dict[str, dict] = {}     # session_id -> pending/frozen 快照
 _snapshot_bad: set = set()           # 盘上快照损坏的会话（旁路，不重建新形态）
+_freezes_bypass = False              # 坏全表急停旁路：置位后本进程不再读写冻结表
 _session_signals: dict[str, set] = {}
 _seen_tool_names: set = set()        # M4：本进程观测到的载荷工具名
 _last_payload_tools: list = []       # M4：最近一次载荷 tools 引用（审计重工具用）
@@ -308,8 +311,13 @@ def _registry_originals() -> dict:
 
 
 def _load_freezes() -> None:
-    """热重载/重启后按 session_id 恢复冻结快照；损坏条目不重建，只旁路+WARN。"""
-    global _freezes_loaded
+    """热重载/重启后按 session_id 恢复冻结快照；损坏条目不重建，只旁路+WARN。
+    2026-11 审计修复：坏全表（JSON 不可读/结构不对）置位 _freezes_bypass——真旁路，
+    本进程此后不再读也不再写该快照文件（旧版只记日志，随后的整表写回会把坏表
+    "顺手重建"，把旁路说成了空话）。恢复办法：删 session_freezes.json 后重启；
+    /paperhermes rearm 只在表可解析但结构畸形时能真正重建（坏 JSON 连 rearm
+    也会拒写），见 README 已知局限。"""
+    global _freezes_loaded, _freezes_bypass
     if _freezes_loaded:
         return
     _freezes_loaded = True
@@ -319,12 +327,17 @@ def _load_freezes() -> None:
     except FileNotFoundError:
         return
     except Exception as exc:
-        logger.warning("paperhermes: session_freezes.json unreadable (%s) — all frozen "
-                       "sessions will bypass (no rebuild)", exc)
+        _freezes_bypass = True
+        logger.warning("paperhermes: session_freezes.json unreadable (%s) — 坏全表已置位"
+                       "急停旁路：本进程不再读写冻结表；删该文件并重启解锁"
+                       "（rearm 对坏 JSON 无效，见 README）", exc)
         return
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+        _freezes_bypass = True
+        logger.warning("paperhermes: session_freezes.json malformed (no sessions map) — "
+                       "坏全表已置位急停旁路：本进程不再读写冻结表（恢复同上）")
         return
-    for sid, snap in (data.get("sessions") or {}).items():
+    for sid, snap in data["sessions"].items():
         s = engine.sanitize_snapshot(snap)
         if s is None:
             _snapshot_bad.add(str(sid))
@@ -333,12 +346,116 @@ def _load_freezes() -> None:
             _snapshots[str(sid)] = s
 
 
-def _persist_freezes() -> bool:
-    """原子写全部快照。首请求修改载荷前必须先落盘成功（13.2 步骤4）。"""
+def _freezes_lock(timeout: float = FREEZE_LOCK_TIMEOUT):
+    """跨进程文件锁（尽力而为）：Windows 用 msvcrt.locking，POSIX 用 fcntl.flock。
+    拿不到（超时/平台不支持）→ WARN 后无锁继续：读-改-写事务已把多进程互相覆盖的
+    窗口收窄到毫秒级，锁只是进一步压小；平台局限写进 README。"""
+    fh = None
+    try:
+        fh = open(os.path.join(_dir(), "session_freezes.lock"), "a+b")
+        if fh.seek(0, os.SEEK_END) == 0:
+            fh.write(b"\0")
+            fh.flush()
+    except Exception:
+        return None
+    backend = None
+    try:
+        import msvcrt
+        backend = "msvcrt"
+    except ImportError:
+        try:
+            import fcntl
+            backend = "fcntl"
+        except ImportError:
+            backend = None
+    if backend is None:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        logger.warning("paperhermes: 本平台无文件锁原语（msvcrt/fcntl 均不可用）——"
+                       "多进程并发写冻结表可能互相覆盖（见 README 已知局限）")
+        return None
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fh.seek(0)
+            if backend == "msvcrt":
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError:
+            if time.time() >= deadline:
+                logger.warning("paperhermes: freeze lock busy >%.1fs — 无锁继续"
+                               "（多进程覆盖窗口仍在）", timeout)
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                return None
+            time.sleep(0.05)
+        except Exception:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            return None
+
+
+def _freezes_unlock(fh) -> None:
+    if fh is None:
+        return
+    try:
+        try:
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except ImportError:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        fh.close()
+    except Exception:
+        pass
+
+
+def _persist_freezes(session_id: str = "") -> bool:
+    """原子写快照（整表原子替换保留——防半文件）。
+    2026-11 审计修复：不再把内存全量直接甩回盘上。多进程各自持旧全量再整表写回
+    会互相覆盖别的会话条目；改为按会话事务化更新——读盘上当前表 → 只替换/删除
+    session_id 这一条 → 原子写回；能加文件锁就加（见 _freezes_lock）。
+    急停纪律：坏全表旁路置位后拒写（首请求修改载荷前落盘失败 → fail-open 语义不变）。"""
+    global _freezes_bypass
+    if _freezes_bypass:
+        logger.debug("paperhermes: freeze persist refused — snapshot store in bypass")
+        return False
+    lock = _freezes_lock()
     tmp = None
     try:
-        payload = {"version": engine.SNAPSHOT_VERSION,
-                   "sessions": dict(_snapshots)}
+        try:
+            with open(_freezes_path(), encoding="utf-8") as f:
+                disk = json.load(f)
+        except FileNotFoundError:
+            disk = {}
+        except Exception as exc:
+            _freezes_bypass = True
+            logger.warning("paperhermes: freeze table unreadable at write time (%s) — "
+                           "坏全表置位急停旁路，本次及后续均拒写不重建", exc)
+            return False
+        if not isinstance(disk, dict):
+            disk = {}
+        sessions = disk.get("sessions")
+        sessions = dict(sessions) if isinstance(sessions, dict) else {}
+        if session_id:
+            if session_id in _snapshots:
+                sessions[session_id] = _snapshots[session_id]
+            else:
+                sessions.pop(session_id, None)   # rearm/丢弃场景：只删本会话这一条
+        payload = {"version": engine.SNAPSHOT_VERSION, "sessions": sessions}
         fd, tmp = tempfile.mkstemp(dir=_dir(), suffix=".freezes")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
@@ -353,6 +470,8 @@ def _persist_freezes() -> bool:
                 pass
         logger.warning("paperhermes: freeze persist failed (%s)", exc)
         return False
+    finally:
+        _freezes_unlock(lock)
 
 
 # ---------------------------------------------------------------- hint 文件（动态升档，30 天 TTL）
@@ -458,7 +577,7 @@ def _record_error(session_id: str, exc: Exception) -> None:
             snap["suggest_disable_next"] = True
             logger.warning("paperhermes: session %s hit %d consecutive errors — 建议下一会话"
                            "关闭修改类开关（本会话形态不变）", session_id, snap["error_streak"])
-            _persist_freezes()
+            _persist_freezes(session_id)
     except Exception:
         pass
 
@@ -484,6 +603,9 @@ def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: s
         return (new_req, counts, "fold" if new_req else "pass")
     _harvest_originals(request, api_mode)
     _load_freezes()
+    if _freezes_bypass:
+        # 坏全表急停旁路：不读、不重建、不修改载荷（真旁路，见 _load_freezes 注释）
+        return None, {}, "freezes-bypass"
     if session_id in _snapshot_bad:
         return None, {}, "snapshot-corrupt"
     snap = _snapshots.get(session_id)
@@ -492,7 +614,7 @@ def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: s
         if not stored_model:
             # 旧版快照/命令创建的占位快照没有 model 字段：补记一次，不重冻、不换形态
             snap["model"] = model
-            _persist_freezes()
+            _persist_freezes(session_id)
         elif stored_model != model:
             # 模型切换 = 前缀缓存失效 = 视为新会话（主人 2026-11-10 裁定）。
             # 重冻零成本，且让改过的配置/精简库在这里自然生效。
@@ -510,7 +632,7 @@ def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: s
             snap = engine.inert_snapshot(session_id, api_mode, st, model)
             snap["model_switches"] = _switch_counts.get(session_id, 0)
             _snapshots[session_id] = snap
-            _persist_freezes()
+            _persist_freezes(session_id)
             # 实机踩坑（2026-11-10 另一个会话）：手改磁盘 config.yaml 不热生效——插件宿主
             # 进程持启动时注入的 config snapshot；首个请求又把 OFF 态锁进快照，导致
             # "明明改了开关却一刀没砍"。把解法写进日志与面板，别让用户再去猜。
@@ -535,13 +657,13 @@ def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: s
                            "'hermes paperhermes compact-tools' to refresh",
                            len(plan["compact_stale"]), ", ".join(plan["compact_stale"][:8]))
         _snapshots[session_id] = snap
-        if plan["act"] and not _persist_freezes():
+        if plan["act"] and not _persist_freezes(session_id):
             # 先持久化才允许修改载荷：落盘失败 → fail-open，本轮原样发送
             del _snapshots[session_id]
             logger.warning("paperhermes: freeze snapshot persist failed — request untouched")
             return None, {}, "persist-failed-failopen"
         if not plan["act"]:
-            _persist_freezes()
+            _persist_freezes(session_id)
             return None, {}, "gate-closed"
     new_req, counts, _saved = engine.apply_snapshot(request, snap, api_mode)
     if counts.get("protocol_mismatch"):
@@ -561,8 +683,40 @@ def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: s
 
 
 # ---------------------------------------------------------------- M6 外置（spill）
+def _harden_spill_file(path: str) -> None:
+    """v0.5.6 审计修复：spill 载荷的平台权限。POSIX 侧权限在创建时由
+    O_CREAT|O_EXCL + 0o600 落定（见 _spill），这里只处理 Windows：icacls 断继承、
+    只授当前用户。失败必须如实 WARN——旧版 chmod 失败静默当没发生，而 Windows
+    上 chmod 本来就不管 ACL，等于从未收紧。"""
+    if os.name != "nt":
+        return
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    if not user:
+        logger.warning("paperhermes: spill ACL 收紧失败（环境里拿不到用户名），"
+                       "文件保留继承权限: %s", path)
+        return
+    try:
+        import subprocess
+        # 不用 text=True：中文 Windows 上 icacls 输出是 GBK，按 bytes 收回再宽容解码
+        r = subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:F" % user],
+                           capture_output=True, timeout=10)
+        if r.returncode != 0:
+            detail = ((r.stderr or b"") + (r.stdout or b"")).decode(
+                "utf-8", errors="replace").strip()[:200]
+            logger.warning("paperhermes: spill ACL 收紧失败 (icacls rc=%s): %s %s",
+                           r.returncode, path, detail)
+    except Exception as exc:
+        logger.warning("paperhermes: spill ACL 收紧不可用 (%s) — 文件保留继承权限: %s",
+                       exc, path)
+
+
 def _spill(snap: dict, sid: str, tool_name: str, text: str) -> str:
     st = snap.get("settings") or {}
+    # v0.5.6 审计修复：敏感度筛选在落盘函数内部再过一遍（配置排除的工具输出
+    # 绝不落盘），不依赖钩子层调用顺序——钩子改了/漏了也不会把敏感载荷写出去。
+    excl = {str(x) for x in (st.get("spill_exclude_tools") or [])}
+    if tool_name in excl:
+        return text
     head = max(0, int(st.get("spill_head_chars") or 4000))
     tail = max(0, int(st.get("spill_tail_chars") or 4000))
     if head + tail >= len(text):
@@ -578,14 +732,13 @@ def _spill(snap: dict, sid: str, tool_name: str, text: str) -> str:
     # 防路径穿越：最终路径必须仍在 spill 目录内
     if not path.startswith(os.path.abspath(os.path.join(_dir(), "spill")) + os.sep):
         return text
-    with open(path, "w", encoding="utf-8") as f:
+    # v0.5.6：创建时即落实权限（POSIX 0600 由 open 模式位落定，不存在先全量
+    # 落盘再收紧的窗口），Windows 紧接着 icacls 最小 ACL，失败如实日志。
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+    _harden_spill_file(path)
     omitted = len(text) - head - tail
-    # v0.5.5 卫生：spill 载荷可能含敏感输出，落盘后尽力收紧 0600（失败只当没发生）。
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
     return engine.spill_render(text[:head], text[-tail:] if tail else "", omitted, path)
 
 
@@ -618,7 +771,7 @@ def _meltdown(ctx, sid: str) -> str:
     if snap.get("melted"):
         return "paperhermes: 本会话已处于 meltdown 熔断态（急停不可撤销，新会话自动恢复）。"
     snap["melted"] = True
-    ok = _persist_freezes()
+    ok = _persist_freezes(sid)
     msg = "[PAPERHERMES] meltdown engaged (session=%s)" % sid
     _ctx_log(ctx, "INFO", msg)
     logger.info(msg)
@@ -683,11 +836,13 @@ def _panel(ctx, sid: str) -> str:
     lines.append("  keep_eager=%s keep_param_desc=%s spill_exclude=%s"
                  % (list(st["keep_eager"]), list(st["keep_param_desc"]),
                     list(st["spill_exclude_tools"])))
-    lines.append("  冻结快照=%d（committed=%d melted=%d 损坏旁路=%d） 信号会话=%d"
+    lines.append("  冻结快照=%d（committed=%d melted=%d 损坏旁路=%d） 信号会话=%d%s"
                  % (len(_snapshots),
                     sum(1 for s in _snapshots.values() if s.get("committed")),
                     sum(1 for s in _snapshots.values() if s.get("melted")),
-                    len(_snapshot_bad), len(_session_signals)))
+                    len(_snapshot_bad), len(_session_signals),
+                    "  ⛔ 坏全表急停旁路已置位（不再读写冻结表；删 session_freezes.json"
+                    "后重启解锁，见 README）" if _freezes_bypass else ""))
     if sid and sid in _snapshots:
         snap = _snapshots[sid]
         lines.append("  本会话：act=%s committed=%s melted=%s suggest_disable_next=%s "
@@ -929,10 +1084,13 @@ def _rearm(ctx, sid: str) -> str:
                 % REARM_WINDOW_SECONDS)
     _rearm_pending.pop(sid, None)
     _load_freezes()
+    # 急停旁路只限制"自动读写"；用户连续两次 rearm 是显式动作，允许解锁重建。
+    global _freezes_bypass
+    _freezes_bypass = False
     _snapshots.pop(sid, None)
     _snapshot_bad.discard(sid)
     _switch_counts.pop(sid, None)
-    ok = _persist_freezes()
+    ok = _persist_freezes(sid)
     msg = "[PAPERHERMES] rearm engaged (session=%s)" % sid
     _ctx_log(ctx, "INFO", msg)
     logger.info(msg)
@@ -1074,7 +1232,7 @@ def register(ctx) -> None:
                                                           session_id, model)
                 # v0.5.5 #7：一次成功请求清零 error_streak——「连续异常」的连续
                 # 语义回来了；5 次散布在各天的偶发异常不再误报 suggest_disable。
-                if action not in ("bypass-mode", "snapshot-corrupt"):
+                if action not in ("bypass-mode", "snapshot-corrupt", "freezes-bypass"):
                     try:
                         snap = _snapshots.get(session_id)
                         if snap is not None and snap.get("error_streak"):
@@ -1108,10 +1266,12 @@ def register(ctx) -> None:
             try:
                 sid = str(kw.get("session_id") or "")
                 _load_freezes()
+                if _freezes_bypass:
+                    return          # 坏全表急停旁路：不读不写不提交
                 snap = _snapshots.get(sid)
                 if snap is not None and not snap.get("committed"):
                     snap["committed"] = True
-                    _persist_freezes()
+                    _persist_freezes(sid)
                 if _observer is not None and bool(_get(ctx, "observe_composition")):
                     _observer.record_usage(str(kw.get("api_request_id") or ""), sid,
                                            str(kw.get("model") or ""), kw.get("usage"))
@@ -1128,6 +1288,8 @@ def register(ctx) -> None:
                 sid = str(kw.get("session_id") or "")
                 name = str(kw.get("tool_name") or "")
                 _load_freezes()
+                if _freezes_bypass:
+                    return None     # 坏全表急停旁路：结果原样，不外置不清理
                 snap = _snapshots.get(sid)
                 if snap is None or snap.get("melted"):
                     return None

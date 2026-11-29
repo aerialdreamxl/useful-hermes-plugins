@@ -24,12 +24,15 @@ guards, locks and approvals stay in force.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Callable
 
 from . import constants as C
+
+logger = logging.getLogger("plugin.hermes-dsh-simulator")
 
 
 @dataclass
@@ -293,6 +296,11 @@ def handle_editor(args: dict, kw: dict, fwd: Forwarders) -> str:
         return C.ERR_PATH_EMPTY
     if not os.path.isabs(path):
         return C.err_not_absolute(path)
+    # 入口先拒 NT/设备命名空间前缀：os.path.exists 对 \\?\UNC\... 的首次 stat
+    # 就会触发 SMB 认证（NTLM 泄漏），必须先于任何本机 stat 拦下（audit 2026-11-29）。
+    if _local_nt_namespace_error(path):
+        logger.info("dshsim editor: NT-namespace path refused at entry (%s)", path)
+        return C.err_not_exist(path)
     try:
         if command == "view":
             return _editor_view(args, path, fwd, kw)
@@ -312,6 +320,138 @@ def _join(parent: str, name: str) -> str:
 
 
 # -- view -------------------------------------------------------------------
+# 目录列举是插件唯一自实现的本机扫描（宿主 read_file 只发文件页，从不列目录）。
+# 宿主读守卫（tools/file_tools.read_file_tool：NT 设备命名空间 → 设备/proc
+# 黑名单 → Hermes 内部 denylist/凭据目录）覆盖不到这条路径，所以在插件入口显式
+# 复刻同一套原语（audit 2026-11-29）。宿主可导入时直接复用其函数；不可导入的
+# 测试/独立环境退化为本地最小实现，对 NT 前缀、/dev、/proc、凭据目录、.env
+# 一律拒绝（越权路径在入口就拒，不扫）。
+
+_NT_PREFIX_LOWER = ("\\??\\", "\\\\.\\", "\\\\?\\unc\\", "\\\\?\\globalroot\\")
+_BLOCKED_DEVICES = frozenset({
+    "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full",
+    "/dev/stdin", "/dev/tty", "/dev/console",
+})
+_PROC_TAIL = ("environ", "cmdline", "exe", "fd", "fdinfo", "maps",
+              "smaps", "mem", "pagemap", "coredump_filter")
+
+
+def _guard_host():
+    """宿主守卫原语，仅在本进程已加载宿主时取用（不拉起重运行时依赖）。"""
+    try:
+        from agent.file_safety import (  # type: ignore
+            get_nt_namespace_error, get_read_block_error, is_blocked_device_path,
+        )
+        return (get_nt_namespace_error, get_read_block_error, is_blocked_device_path)
+    except Exception:
+        return None
+
+
+def _local_nt_namespace_error(path: str) -> bool:
+    s = str(path).replace("/", "\\").lower()
+    return any(s.startswith(prefix) for prefix in _NT_PREFIX_LOWER)
+
+
+def _local_device_error(path: str) -> bool:
+    # 与宿主 is_blocked_device_path 同款 POSIX 写法，但把反斜杠先换成正斜杠：Windows 的
+    # normpath 会把 "/dev/zero" 扭成 "\\dev\\zero" 而漏掉，这里两侧都拦（fail-closed）。
+    normalized = str(path).replace("\\", "/")
+    parts = [seg for seg in normalized.split("/") if seg not in ("", ".")]
+    if normalized.startswith("//"):
+        parts.insert(0, "")
+    posix = "/" + "/".join(parts)
+    if posix in _BLOCKED_DEVICES or posix == "/dev":
+        return True
+    return posix.startswith("/proc/") and posix.rstrip("/").endswith(
+        tuple("/" + tail for tail in _PROC_TAIL))
+
+
+def _local_credential_error(path: str) -> bool:
+    # 兜底（宿主不可导入时）：凭据/内部目录集合镜像 agent/file_safety 的口径。
+    try:
+        import pathlib
+
+        resolved = str(pathlib.Path(str(path)).expanduser().resolve())
+    except Exception:
+        return True  # 解析不了的越权路径，拒绝（fail-closed）
+    name = pathlib.PurePosixPath(resolved.replace("\\", "/")).name.lower()
+    if name == ".env" or (name.startswith(".env.") and "example" not in name):
+        return True
+    roots = []
+    home = os.environ.get("HERMES_HOME")
+    if home:
+        roots.append(home)
+    try:
+        import pathlib as _pl
+
+        roots.append(str(_pl.Path("~/.hermes").expanduser()))
+    except Exception:
+        pass
+    try:
+        import pathlib as _p2
+
+        probe = os.path.normcase(str(_p2.Path(resolved).resolve()))
+    except Exception:
+        probe = os.path.normcase(resolved)
+    for root in roots:
+        try:
+            import pathlib as _p3
+
+            root_n = os.path.normcase(str(_p3.Path(root).expanduser().resolve()))
+        except Exception:
+            continue
+        if probe == root_n or probe.startswith(root_n + os.sep):
+            tail = probe[len(root_n):].replace(os.sep, "/").strip("/").lower()
+            parts = tail.split("/")
+            if ("mcp-tokens" in parts or "browser-profile" in parts
+                    or "vault" in parts or "webapp" in parts
+                    or "credentials" in parts or "secrets" in parts
+                    or ".hub" in parts):
+                return True
+    return False
+
+
+def _path_guard_error(path: str):
+    """目录扫描的越权判定：命中任一宿主读守卫等价规则时返回拒绝消息。"""
+    host = _guard_host()
+    if host is not None:
+        get_nt, get_block, is_device = host
+        try:
+            err = get_nt(path, verb="Access")
+            if err:
+                return err
+            if is_device(path) or is_device(os.path.expanduser(path)):
+                return "cannot list '%s': device or process path" % path
+            err = get_block(path)
+            if err:
+                return str(err)
+            try:
+                import pathlib
+
+                err = get_block(str(pathlib.Path(path).expanduser().resolve()))
+                if err:
+                    return str(err)
+            except Exception:
+                pass
+            return None
+        except Exception as exc:
+            logger.warning("dshsim view guard: host probe failed (%s); refusing", exc)
+            return "cannot list '%s': the host read guard could not be consulted" % path
+    if _local_nt_namespace_error(path):
+        return ("Access denied: '%s' uses a Windows NT/device namespace prefix; "
+                "it bypasses path normalization." % path)
+    if _local_device_error(path):
+        return "cannot list '%s': device or process path" % path
+    if _local_credential_error(path):
+        return ("cannot list '%s': this is a protected Hermes/credential location "
+                "and cannot be browsed" % path)
+    return None
+
+
+def _dir_refused(path: str, why: str) -> str:
+    logger.info("dshsim view: directory listing refused for %s (%s)", path, why)
+    return "cannot list directory \"%s\": %s" % (path, why)
+
 
 def _editor_view(args: dict, path: str, fwd: Forwarders, kw: dict) -> str:
     if not os.path.exists(path):
@@ -320,6 +460,10 @@ def _editor_view(args: dict, path: str, fwd: Forwarders, kw: dict) -> str:
         view_range = args.get("view_range")
         if view_range is not None:
             return "The `view_range` parameter is not allowed when `path` points to a directory."
+        # 目录列举走本机扫描，宿主读守卫覆盖不到：入口显式拒绝越权路径。
+        why = _path_guard_error(path)
+        if why:
+            return _dir_refused(path, why)
         return _dir_listing(path)
     if not os.path.isfile(path):
         return 'cannot view "%s": not a regular file or directory' % path
@@ -375,6 +519,9 @@ def _dir_listing(path: str) -> str:
             entries = list(os.scandir(dirpath))
         except OSError:
             return
+        # 宿主全量探针（get_read_block_error 带 resolve/凭据判定）对每个子项跑
+        # 一遍是有界的：扫描深度 ≤3 层、隐藏项/node_modules/__pycache__ 已排除、
+        # 输出截断 40000 字符，与宿主 search 的逐条 _allowed 同一量级。
         entries.sort(key=lambda entry: entry.name)
         for entry in entries:
             name = entry.name
@@ -385,8 +532,12 @@ def _dir_listing(path: str) -> str:
                 is_file = entry.is_file()
             except OSError:
                 is_dir = is_file = False
-            kind = "d" if is_dir else ("f" if is_file else "?")
             child = _join(dirpath, name)
+            # 逐项过一遍与宿主 search 的 _allowed 同款的守卫：被拦的条目既不列出
+            # 也不深入（audit 2026-11-29，本机扫描路径的守卫补齐）。
+            if _path_guard_error(child):
+                continue
+            kind = "d" if is_dir else ("f" if is_file else "?")
             rows.append("%s\t%s" % (kind, child))
             if is_dir and depth < 2:
                 visit(child, depth + 1)

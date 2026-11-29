@@ -42,10 +42,12 @@ def load_plugin():
 class FakeCtx:
     """Emulates ctx.get_config/set_config over a nested settings dict."""
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, state=None):
         self.settings = settings if settings is not None else {}
         self.registered = {"tts": [], "stt": [], "image": [], "web": []}
         self.writes = []
+        # 审计 2026-11-29：可选 ctx.state 面（插件自有持久 JSON，独立于配置保存链）
+        self.state = state
 
     def _walk(self, key, default):
         cur = self.settings
@@ -245,6 +247,172 @@ def main():
     tmpdir = os.path.join(os.environ.get("TMPDIR", r"D:/01-AI/Hermes-Agent/Data/cache/scratch"), "v053_tmp")
     os.makedirs(tmpdir, exist_ok=True)
     edit_mode_block.run(check, img, tmpdir)
+
+    # -- audit 2026-11-29: TP audio download hardening + settings seam -------
+    # 全部走受控假响应（fake httpx），零真实下载、零计费请求。
+    from dashscope_native import ds_voice_tp
+
+    class _FakeStreamResp:
+        def __init__(self, status=200, headers=None, chunks=None, stop=None):
+            self.status_code = status
+            self.headers = headers or {}
+            self._chunks = list(chunks or [])
+            self._stop = stop
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.closed = True
+            return False
+
+        def iter_bytes(self):
+            for c in self._chunks:
+                yield c
+
+    class _FakeHttpx:
+        def __init__(self, responders):
+            self.calls = []          # (url,) per stream open
+            self._responders = list(responders)
+
+        def stream(self, method, url, timeout=None, follow_redirects=False):
+            self.calls.append(url)
+            r = self._responders.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+    def dl(url, get=None, responders=None):
+        """受控假响应跑一遍 _bounded_audio_download；返回 (data, fake, httpx还原前异常)。"""
+        fake = _FakeHttpx(responders)
+        real = ds_voice_tp._require_httpx
+        ds_voice_tp._require_httpx = lambda: fake
+        try:
+            return ds_voice_tp._bounded_audio_download(url, get), fake
+        finally:
+            ds_voice_tp._require_httpx = real
+
+    def expect_raise(fn):
+        try:
+            fn()
+        except RuntimeError as exc:
+            return str(exc)
+        return None
+
+    # A1 白名单外域拒绝（形态合法、公网可解析的域名照样拦）
+    data, fake = dl("https://dashscope-file.example.aliyuncs.com/a.mp3",
+                    responders=[_FakeStreamResp(chunks=[b"MP3DATA"])])
+    check("A1 default allowlist accepts *.aliyuncs.com", data == b"MP3DATA", str(fake.calls))
+    err = expect_raise(lambda: dl("https://evil-example.com/a.mp3",
+                                  responders=[_FakeStreamResp(chunks=[b"EVIL"])]))
+    check("A1 off-allowlist host rejected", err is not None and "allowlist" in err, str(err))
+    # 后缀匹配不被 evilaliyuncs.com（无点前缀的伪装域）绕过
+    err = expect_raise(lambda: dl("https://evilaliyuncs.com/a.mp3",
+                                  responders=[_FakeStreamResp(chunks=[b"X"])]))
+    check("A1 suffix lookalike rejected", err is not None and "allowlist" in err, str(err))
+
+    # A2 每跳校验仍在：重定向落地的域也要过白名单 + 形态校验（私网字面量）
+    resp1 = _FakeStreamResp(status=302, headers={"location": "https://evil-example.com/b.mp3"})
+    err = None
+    fake = _FakeHttpx([resp1, _FakeStreamResp(chunks=[b"X"])])
+    real = ds_voice_tp._require_httpx
+    ds_voice_tp._require_httpx = lambda: fake
+    try:
+        err = expect_raise(lambda: ds_voice_tp._bounded_audio_download(
+            "https://dashscope.aliyuncs.com/a.mp3", None))
+    finally:
+        ds_voice_tp._require_httpx = real
+    check("A2 redirect off-allowlist rejected at hop",
+          err is not None and "allowlist" in err and len(fake.calls) == 1, f"{err} calls={len(fake.calls)}")
+    resp2 = _FakeStreamResp(status=302, headers={"location": "http://127.0.0.1/a.mp3"})
+    fake = _FakeHttpx([resp2, _FakeStreamResp(chunks=[b"X"])])
+    ds_voice_tp._require_httpx = lambda: fake
+    try:
+        err = expect_raise(lambda: ds_voice_tp._bounded_audio_download(
+            "https://dashscope.aliyuncs.com/a.mp3", None))
+    finally:
+        ds_voice_tp._require_httpx = real
+    check("A2 redirect to literal loopback rejected (shape gate kept)",
+          err is not None and "scheme/host policy" in err and len(fake.calls) == 1, str(err))
+    # 多跳白名单内的重定向照常成功
+    data, fake = dl("https://dashscope.aliyuncs.com/a.mp3", responders=[
+        _FakeStreamResp(status=302, headers={"location": "https://bucket.oss-cn-beijing.aliyuncs.com/b.mp3"}),
+        _FakeStreamResp(chunks=[b"OK"])])
+    check("A2 in-allowlist redirect chain works", data == b"OK" and len(fake.calls) == 2, str(fake.calls))
+
+    # A3 流式超限额立即中断（Content-Length 缺失/说谎时仍要截断）
+    big = _FakeStreamResp(headers={}, chunks=[b"z" * 4096] * 8)
+    g_small = lambda k, d=None: (4000 if k == "voice.tp.download_max_bytes" else d)
+    err = None
+    fake = _FakeHttpx([big])
+    real = ds_voice_tp._require_httpx
+    ds_voice_tp._require_httpx = lambda: fake
+    try:
+        err = expect_raise(lambda: ds_voice_tp._bounded_audio_download(
+            "https://dashscope.aliyuncs.com/a.mp3", g_small))
+    finally:
+        ds_voice_tp._require_httpx = real
+    check("A3 streamed over-limit aborts", err is not None and "size limit" in err, str(err))
+    check("A3 abort mid-stream (connection closed)", len(fake.calls) == 1 and big.closed is True,
+          f"calls={len(fake.calls)} closed={big.closed}")
+    pre = _FakeStreamResp(headers={"content-length": "999999"}, chunks=[])
+    fake = _FakeHttpx([pre])
+    ds_voice_tp._require_httpx = lambda: fake
+    try:
+        err = expect_raise(lambda: ds_voice_tp._bounded_audio_download(
+            "https://dashscope.aliyuncs.com/a.mp3", g_small))
+    finally:
+        ds_voice_tp._require_httpx = real
+    check("A3 content-length precheck rejects", err is not None and "size limit" in err, str(err))
+    # 白名单可配置：settings 覆盖默认后缀；显式空列表=全部拒绝
+    ok = ds_voice_tp._audio_host_allowed("https://mymirror.example.net/a.mp3", ["example.net"])
+    check("A3 custom download_hosts honored", ok)
+    pol = ds_voice_tp._download_policy(lambda k, d=None: {"voice.tp.download_hosts": []}.get(k, d))
+    check("A3 empty allowlist = deny-all", pol[0] == [])
+    data, fake = dl("https://mirror.example.net/a.mp3",
+                    get=lambda k, d=None: (["example.net"] if k == "voice.tp.download_hosts" else d),
+                    responders=[_FakeStreamResp(chunks=[b"M"])])
+    check("A3 custom host list downloads via getter", data == b"M")
+    # TokenPlanTTS 默认 getter 必须携带设置通道（tp_tts2 用自定义白名单直连假响应可下载）
+    tp_tts2 = ds_voice_tp.TokenPlanTTS(
+        lambda k, d=None: {"voice.tp.download_hosts": ["mirror.example.net"]}.get(k, d))
+    data = None
+    fake = _FakeHttpx([_FakeStreamResp(chunks=[b"T"])])
+    real = ds_voice_tp._require_httpx
+    ds_voice_tp._require_httpx = lambda: fake
+    try:
+        data = tp_tts2._getter("https://mirror.example.net/a.mp3")
+    finally:
+        ds_voice_tp._require_httpx = real
+    check("A3 provider getter honors tp settings", data == b"T", str(data))
+
+    # A4 设置接缝：向导旧快照回卷 t2i.models 后，插件 state 镜像兜底
+    from dashscope_native import ds_image as _dsi
+
+    class FakeState:
+        def __init__(self):
+            self.store = {}
+        def get(self, key, default=None):
+            return self.store.get(key, default)
+        def set(self, key, value):
+            self.store[key] = value
+
+    st = FakeState()
+    p = _dsi.BailianImageGenProvider(lambda k, d=None: d, state=st)
+    saved = p._fetch_live_models
+    p._fetch_live_models = lambda: [{"id": "wan2.7-image", "display": "Wan", "strengths": "", "price": ""}]
+    p._enrich = lambda ms: ms
+    p.list_models()  # discover default-on：刷新 -> settings + state 双写
+    check("A4 refresh mirrors to plugin state",
+          st.store.get(_dsi.BailianImageGenProvider._STATE_KEY) == [
+              {"id": "wan2.7-image", "display": "Wan", "strengths": "", "price": ""}], str(st.store))
+    # 模拟向导收尾用旧快照把 settings 的 t2i.models 抹回 []：state 不受保存链影响
+    p2 = _dsi.BailianImageGenProvider(lambda k, d=None: d, state=st)
+    p2._fetch_live_models = lambda: None  # 断网/无 key：必须靠存量
+    ids = [m["id"] for m in p2.list_models()]
+    check("A4 snapshot-rollback no longer wipes catalog", ids == ["wan2.7-image"], str(ids))
+    p._fetch_live_models = saved
 
     # -- live probes (keys read from .env in-process, never printed) ---------
     if os.environ.get("DSN_SKIP_LIVE") != "1" and os.path.exists(ENV_FILE):

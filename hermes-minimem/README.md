@@ -96,6 +96,8 @@ sidecar 上限压到 10——服务端 20 条整批会随机 500 "Receive batchi
 - 后端依赖缺失且 `allow_pm_install: false`：明确报错提示，不自动装包。
 - **sidecar 子进程只拿到白名单环境变量**：`PATH`/`SYSTEMROOT`/`TEMP`/`USERPROFILE`/`APPDATA`/`PYTHONUTF8` 这类系统键 + 代理与 CA（`HTTP(S)_PROXY`/`SSL_CERT_FILE`/`HF_ENDPOINT`，模型下载需要）+ `HERMES_*` 命名空间。`OPENAI_API_KEY`、`DASHSCOPE_API_KEY`、`HF_TOKEN` 等一律不透传——embedding key 走请求 JSON 里的 `worker_config` 显式给。以前是 `dict(os.environ)` 全量继承，等于把宿主全部密钥交给 pip 装进来的第三方包。
 - **只有主会话（`agent_context == "primary"`）才做 MEMORY.md/USER.md 镜像同步**：cron、子代理、flush 上下文都不写库（Hermes 自己的 provider 契约就是这么要求的）。CLI 的只读命令（stats/search）不再顺带触发一次嵌入。
+- **镜像内容会离开本机（隐私边界，审计 2026-11）**：`openai` / `dashscope` 后端下，送往嵌入端点的文本 = MEMORY.md/USER.md 的镜像条目 + `on_memory_write` 队列条目 + 每次检索/回忆的 query 文本。本地内置记忆**入库前一律先脱敏**：优先调用宿主 `agent.redact.redact_for_egress`（与宿主日志脱敏同一套 secret 规则，fail-closed），叠加本插件的补充规则（裸大陆手机号、邮箱）；宿主模块不可导入时退回插件内置最小规则集（`sk-*`、GitHub/Slack token、AWS AKIA、`Bearer`、`api_key=/password=` 赋值、手机号、邮箱 → `[redacted:*]` 占位符）。SQLite 入库文本与嵌入发送文本都是脱敏后的版本，原文不出进程。局限：脱敏是正则形状匹配，不是语义识别——写在记忆里、长得不像凭据的秘密（人名、住址、明文短句）不会被遮蔽；`local` 后端不发网络，但同样入库脱敏文本（两库一致性优先）。
+- **镜像写队列可靠性（审计 2026-11）**：嵌入失败项有界重试——同一项最多重试 `MINIMEM_MIRROR_MAX_RETRIES` 次（环境变量，默认 3，未超限仍放回队首保持顺序）；超限项移入失败集合：追加写 `$HERMES_HOME/hermes-minimem/mirror_failures.jsonl`（id+原因+次数+脱敏文本预览），随后队列继续处理后续事件，不再被坏项压住；`minimem_stats` 的 `mirror_failures` / `mirror_failures_recent` / `mirror_failure_file` 可观察。进程退出路径尽力 flush：`shutdown()` 与 atexit 兜底把未处理队列写入 `mirror_pending.jsonl`（取走即出队，不会落两遍），下次启动由 primary 上下文接回。已知局限：进程被强杀（kill -9 / 断电）时最后一批未 flush 的队列仍可能丢；失败集合上限保留最近 100 条内存记录（JSONL 文件只追加不清理，需要人工/外部轮转）。
 - `recent()` 按解析后的时间戳排序，不再用 `created` 文本列做字典序比较（`+0800` 与 `+0000` 混存时文本序会把 10:00+0800 排到 04:00Z 前面）。代价是 `recent()` 变全表扫，仅在 stats/最后写入时间这类低频路径调用。
 
 ## 结构
@@ -131,5 +133,6 @@ sidecar 上限压到 10——服务端 20 条整批会随机 500 "Receive batchi
 ## 验收与实测
 
 设计契约、逐条裁定与验收标准（v0.7 15 条 + v0.8 A16–A22）见同目录 `PROMPT.md`
-（第 11/14 节）。离线测试套件在开发工作区，未随本仓库发布；真实 DashScope /
+（第 11/14 节）。`tests/test_mirror_fixes.py`（unittest，零第三方依赖、假嵌入后端不发网络）
+覆盖 2026-11 审计两项修复：镜像脱敏、写队列有界重试/失败隔离/退出落盘。真实 DashScope /
 本地 fastembed 烟测结论以 PROMPT.md 的实测记录为准。

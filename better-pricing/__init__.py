@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 PLUGIN_DIR = Path(__file__).resolve().parent
-_cfg_cache: Dict[str, Any] = {"path": "", "mtime": 0.0, "data": None}
+_cfg_cache: Dict[str, Any] = {"path": "", "mtime": 0.0, "data": None, "issues": ()}
 
 # ---------------------------------------------------------------------------
 # 配置加载（mtime 热重载：改 yaml 即时生效）
@@ -78,8 +78,84 @@ def load_config(force: bool = False) -> Optional[dict]:
     except Exception as exc:
         logger.warning("better-pricing: config read failed %s: %s", path, exc)
         return _cfg_cache["data"]
-    _cfg_cache.update(path=str(path), mtime=mtime, data=data)
+    issues = _validate_config(data)
+    for msg in issues:
+        logger.warning("better-pricing: 价目表结构 %s: %s", path, msg)
+    _cfg_cache.update(path=str(path), mtime=mtime, data=data, issues=tuple(issues))
     return data
+
+
+# 价目表条目字段完整性（2026-11-29 审计）：坏条目只告警不崩——报表照出、该条目按
+# 无价目/缺省值处理，绝不因为一行写歪就让整个计费台罢工。
+_VALID_CALCULATES = ("token", "calls", "free")
+
+
+def _validate_config(data: dict) -> List[str]:
+    """逐条检查 price_list 字段结构；返回人话问题清单（空 = 结构没问题）。"""
+    issues: List[str] = []
+    mode = str(data.get("native_report") or "USD").lower()
+    if mode not in ("usd", "raw", "disable"):
+        issues.append("native_report={} 不认识（可用 USD | raw | disable），按 USD 处理".format(
+            data.get("native_report")))
+    plist = data.get("price_list")
+    if plist is None:
+        return issues
+    if not isinstance(plist, dict):
+        return ["price_list 不是 mapping，整表按无价目处理"]
+    for key, entry in plist.items():
+        if not isinstance(entry, dict):
+            issues.append("条目 {} 不是 mapping（{}），跳过".format(key, type(entry).__name__))
+            continue
+        if entry.get("calculates") is None:
+            issues.append("条目 {} 未写 calculates（默认按 token）".format(key))
+        elif str(entry.get("calculates")).lower() not in _VALID_CALCULATES:
+            issues.append("条目 {} calculates={} 不认识（可用 token | calls | free），按 token 处理".format(
+                key, entry.get("calculates")))
+        calc = str(entry.get("calculates") or "token").lower()
+        if calc != "free":
+            if entry.get("multiply") is None:
+                issues.append("条目 {} 缺 multiply（不折美元、不计入等值）".format(key))
+            elif not _is_numeric(entry.get("multiply")):
+                issues.append("条目 {} multiply={} 不是数值（按 0 处理）".format(key, entry.get("multiply")))
+            if entry.get("currency") in (None, ""):
+                issues.append("条目 {} 缺 currency（报表币种显示为 ?）".format(key))
+        models = entry.get("models")
+        if models is None:
+            continue
+        if not isinstance(models, dict):
+            issues.append("条目 {} models 不是 mapping（该条目按无模型处理）".format(key))
+            continue
+        for m, price in models.items():
+            if price is None:
+                continue  # 显式空值 = 该模型无价目，是合法状态（find_entry 已按未命中处理）
+            if calc == "token" and not isinstance(price, dict):
+                issues.append("条目 {} 模型 {} 的价不是 mapping（token 应写 {{input,output,...}}，按无价目处理）".format(key, m))
+            elif calc == "token" and isinstance(price, dict):
+                for f in ("input", "output", "cache", "cache_read", "cache_write"):
+                    if f in price and price[f] is not None and not _is_numeric(price[f]):
+                        issues.append("条目 {} 模型 {} 的 {} 单价 {} 不是数值（按 0 计）".format(key, m, f, price[f]))
+            elif calc == "calls" and not _is_numeric(price):
+                issues.append("条目 {} 模型 {} 的每次调用价 {} 不是数值（按无价目处理）".format(key, m, price))
+    return issues
+
+
+def _is_numeric(v: Any) -> bool:
+    """能否当数值用（bool/None/文本都不算价目里的合法数值）。"""
+    if v is None or isinstance(v, bool):
+        return False
+    try:
+        float(v)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _as_float(v: Any, default: float = 0.0) -> float:
+    """坏条目防御：数值字段写成非数值 → 取默认值，只告警不崩。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
 
 
 def _provider_keys(billing_provider: str) -> Tuple[str, ...]:
@@ -94,8 +170,11 @@ def _provider_keys(billing_provider: str) -> Tuple[str, ...]:
 
 
 def _list_price(entry: dict, model: str) -> Any:
-    """在 entry["models"] 里查该模型价：先精确、再大小写不敏感；查不到返回 None。"""
-    models = entry.get("models") or {}
+    """在 entry["models"] 里查该模型价：先精确、再大小写不敏感；查不到返回 None。
+    models 写成非 mapping（坏条目）同样返回 None，由 _validate_config 告警，绝不崩。"""
+    models = entry.get("models")
+    if not isinstance(models, dict):
+        return None
     price = models.get(model)
     if price is None:
         price = {str(k).lower(): v for k, v in models.items()}.get((model or "").lower())
@@ -105,37 +184,21 @@ def _list_price(entry: dict, model: str) -> Any:
 def find_entry(cfg: dict, billing_provider: str, model: str) -> Optional[dict]:
     """返回 {entry, key, price}；price=None 只出现在 calculates=free 的条目（free 提供商
     不要求列模型）。有价目条但没列该模型 → 视为未命中返回 None，绝不返回 price=None：
-    上层会把它算成 0 元并计入“有价”，是把无价目静默核销成免费（N26）。也不跨提供商
-    借价（宁可显示“无价目”，错价比 0 元更难发现）。
-    提供商键完全未命中时退一级：模型价目全局唯一 → 也算命中（billing_provider 的
-    `custom:标签` 后缀与价目表键经常对不上，模型名是唯一可靠的兜底）。"""
+    上层会把它算成 0 元并计入“有价”，是把无价目静默核销成免费（N26）。
+    绝不跨提供商借价，也绝不按模型名全表兜底（F17）：不同线路同名模型的记账口径
+    （币种/汇率/单位）互不相通，借来的价错得比“无价目”更难发现。provider 键完全不
+    命中 → 返回 None，上层走宿主默认口径（不把缺价当零，也不拿别家同名模型价）。"""
     plist = cfg.get("price_list") or {}
-    matched = False
     for key in _provider_keys(billing_provider):
         entry = plist.get(key)
         if not isinstance(entry, dict):
             continue
-        matched = True
         price = _list_price(entry, model)
         if price is None and (entry.get("calculates") or "").lower() != "free":
             continue  # 有价目但缺这个模型：不猜价，按未命中处理
         return {"entry": entry, "key": key, "price": price}
-    if matched:
-        # 提供商条目存在却没列这个模型：直接无价目。此处若继续走下面的全局兜底，
-        # 就会拿别家（如 token-plan）的价目给本家账单定价——错价比 0 元更难发现。
-        return None
-    # 兜底：按模型名全表搜（多提供商重价 → 不猜，视为未命中）
-    found = []
-    for key, entry in plist.items():
-        if not isinstance(entry, dict):
-            continue
-        price = _list_price(entry, model)
-        if price is None:
-            continue  # yaml 里写了模型但价为空（`model:` 无值）不算有价目
-        found.append((key, entry, price))
-    if len(found) == 1:
-        key, entry, price = found[0]
-        return {"entry": entry, "key": key, "price": price}
+    # 到这里：提供商条目存在却没列这个模型，或提供商键完全不命中（F17）。两种都是
+    # 无价目——绝不按模型名去全表借价，上层（报表/回报）走宿主默认口径。
     return None
 
 # ---------------------------------------------------------------------------
@@ -149,15 +212,15 @@ def native_cost(entry: dict, price: Any, counts: Dict[str, int]) -> float:
     if calc == "free":
         return 0.0
     if calc == "calls":
-        per_call = float(price) if isinstance(price, (int, float)) else \
-            float(price.get("call", price.get("input", 0)) or 0) if isinstance(price, dict) else 0.0
+        per_call = _as_float(price) if isinstance(price, (int, float)) else \
+            _as_float(price.get("call", price.get("input", 0))) if isinstance(price, dict) else 0.0
         return per_call * int(counts.get("api_call_count", 0) or 0)
     if not isinstance(price, dict):
         return 0.0
-    inp = float(price.get("input", 0) or 0)
-    out = float(price.get("output", 0) or 0)
-    cache_r = float(price.get("cache", price.get("cache_read", 0)) or 0)
-    cache_w = float(price.get("cache_write", cache_r) or 0)
+    inp = _as_float(price.get("input"))
+    out = _as_float(price.get("output"))
+    cache_r = _as_float(price.get("cache", price.get("cache_read")))
+    cache_w = _as_float(price["cache_write"]) if "cache_write" in price else cache_r
     return (inp * int(counts.get("input_tokens", 0) or 0)
             + out * int(counts.get("output_tokens", 0) or 0)
             + cache_r * int(counts.get("cache_read_tokens", 0) or 0)
@@ -315,7 +378,7 @@ def build_report(raw_args: str = "") -> str:
             entry, price = hit["entry"], hit["price"]
             calc = (entry.get("calculates") or "token").lower()
             currency = str(entry.get("currency") or "?")
-            mult = float(entry.get("multiply") or 0)
+            mult = _as_float(entry.get("multiply"))
             native = native_cost(entry, price, a)
             # 自有界面：永远按配置币种显示；USD 换算只发生在向 Hermes 报账时
             if calc != "free" and price is None:
@@ -378,7 +441,7 @@ def _pricing_from_config(model: str, provider: Optional[str], usage: Any) -> Opt
         return None
     entry, price = hit["entry"], hit["price"]
     calc = (entry.get("calculates") or "token").lower()
-    mult = float(entry.get("multiply") or 0)
+    mult = _as_float(entry.get("multiply"))
     if calc != "free" and (price is None or mult <= 0):
         return None  # 缺模型价 / 独立体系：不回报，走原逻辑
     counts = {
@@ -512,6 +575,9 @@ def _cli_handler(args) -> int:
             return 1
         plist = cfg.get("price_list") or {}
         print("配置 OK: {}".format(path))
+        issues = _cfg_cache.get("issues") or _validate_config(cfg)
+        for msg in issues:
+            print("  [告警] {}".format(msg))
         print("native_report={} · 提供商 {} 个:".format(cfg.get("native_report"), len(plist)))
         for key, entry in plist.items():
             if isinstance(entry, dict):

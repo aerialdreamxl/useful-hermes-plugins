@@ -97,6 +97,11 @@ config_schema:
     label: ASR 后台最长等待秒数
     description: 后台线程最多等多久（默认 7200）
     default: 7200
+  asr_result_hosts:
+    type: str
+    label: 转写结果/临时上传允许域
+    description: 逗号分隔的域名后缀白名单（HTTPS only）；结果下载不带 API Key，重定向逐跳校验
+    default: aliyuncs.com
   omni_model:
     type: str
     label: Qwen-Omni 模型

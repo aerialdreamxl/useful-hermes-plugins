@@ -1,5 +1,5 @@
 name: web-bing-search
-version: 1.3.1
+version: 1.5
 description: "Bing HTML direct-crawl search provider (primp TLS impersonation, multi-variant parser, subprocess isolation). No API key."
 author: AerialdreamXL
 kind: backend

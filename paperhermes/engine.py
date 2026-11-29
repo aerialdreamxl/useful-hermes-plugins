@@ -244,62 +244,73 @@ def _enum_survives(node: dict, folded: str) -> bool:
 
 def collect_param_folds(schema: dict, max_chars: int,
                         keep_params: frozenset = frozenset()) -> tuple[dict, int]:
-    """递归收集 schema 内可折的 description：返回 ({参数名: 折叠文本}, saved_chars)。
+    """递归收集 schema 内可折的 description：返回 ({完整字段路径: 折叠文本}, saved_chars)。
     只读 description 字符串；type/properties/required/enum/default/$ref/items/
     anyOf/allOf/oneOf/additionalProperties 等结构与语义键一律不进入返回值。
-    同名嵌套参数共享一条目（keep_params 同名全保留的镜像语义）。"""
+    v0.5.6 审计修复：键=完整字段路径（如 opts.properties.limit），不再按裸参数名
+    setdefault——同名嵌套字段（两个 "mode"）各存各的折叠文本，绝不互相顶替；
+    枚举保护逐节点独立重验。keep_params 按末段参数名豁免（配置面 tool.param 语义不变）。"""
     folds: dict[str, str] = {}
     saved = 0
 
-    def walk(node: Any, pname: str) -> None:
+    def walk(node: Any, path: str, pname: str) -> None:
         nonlocal saved
         if isinstance(node, dict):
             for k, v in node.items():
                 if k == "description" and isinstance(v, str):
-                    if pname and pname not in keep_params and len(v) >= _DESC_MIN:
+                    if path and path not in folds and pname not in keep_params \
+                            and len(v) >= _DESC_MIN:
                         f = fold_description(v, max_chars)
                         if len(f) < 0.8 * len(v) and _enum_survives(node, f):
-                            folds.setdefault(pname, f)
+                            folds[path] = f
                             saved += len(v) - len(f)
                     continue
                 if k == "properties" and isinstance(v, dict):
                     for pk, pv in v.items():
-                        walk(pv, str(pk))
+                        spk = str(pk)
+                        walk(pv, (path + ".properties." + spk) if path else spk, spk)
                 elif isinstance(v, (dict, list)):
-                    walk(v, pname)
+                    walk(v, path + "." + k if path else k, pname)
         elif isinstance(node, list):
-            for x in node:
-                walk(x, pname)
+            for i, x in enumerate(node):
+                walk(x, path + "." + str(i) if path else "", pname)
 
-    walk(schema, "")
+    walk(schema, "", "")
     return folds, saved
 
 
-def apply_param_folds(schema: dict, folds: dict) -> dict:
-    """把 collect_param_folds 的结果套回 schema：仅替换同名参数的 description，
-    其余字节不动。folds 为空→原对象。"""
+def apply_param_folds(schema: dict, folds: dict) -> tuple[dict, int]:
+    """把 collect_param_folds 的结果按完整字段路径套回 schema：仅替换路径一致的
+    description（逐节点重验枚举保护），其余字节不动。folds 为空→原对象。
+    第二返回值 n = 实际发生替换的节点数（同文/更长/枚举不幸存均不计）。"""
     if not folds:
-        return schema
+        return schema, 0
+    n = 0
 
-    def walk(node: Any, pname: str) -> Any:
+    def walk(node: Any, path: str) -> Any:
+        nonlocal n
         if isinstance(node, dict):
             out = {}
             for k, v in node.items():
-                if k == "description" and isinstance(v, str) and pname in folds \
-                        and len(folds[pname]) < len(v):
-                    out[k] = folds[pname]
+                if k == "description" and isinstance(v, str) and path in folds \
+                        and len(folds[path]) < len(v) and _enum_survives(node, folds[path]):
+                    out[k] = folds[path]
+                    n += 1
                 elif k == "properties" and isinstance(v, dict):
-                    out[k] = {pk: walk(pv, str(pk)) for pk, pv in v.items()}
+                    out[k] = {pk: walk(pv, (path + ".properties." + str(pk)) if path
+                                       else str(pk)) for pk, pv in v.items()}
                 elif isinstance(v, (dict, list)):
-                    out[k] = walk(v, pname)
+                    out[k] = walk(v, path + "." + k if path else k)
                 else:
                     out[k] = v
             return out
         if isinstance(node, list):
-            return [walk(x, pname) for x in node]
+            return [walk(x, path + "." + str(i) if path else "")
+                    for i, x in enumerate(node)]
         return node
 
-    return walk(schema, "")
+    new = walk(schema, "")
+    return new, n
 
 
 def split_keep_param_entries(entries) -> dict:
@@ -555,7 +566,7 @@ def plan_session(request: dict, api_mode: str, st: dict, model: str,
                     pf, s = collect_param_folds(sch, max_chars,
                                                 frozenset(kp_map.get(name, ())))
                     if pf:
-                        folded_params[name] = pf
+                        folded_params[name] = dict(pf)
                         est_params += s
         except Exception:
             continue
@@ -683,10 +694,12 @@ def apply_snapshot(request: dict, snap: dict, api_mode: str):
                 if pm:
                     sch = _schema_of(ntd, api_mode)
                     if sch:
-                        new_sch = apply_param_folds(sch, pm)
-                        if new_sch is not sch:
+                        # v0.5.6 审计修复：计数只统计实际发生替换的节点（旧版按折叠
+                        # 集长度计，套用落空/枚举拦下时虚报省量）
+                        new_sch, nrep = apply_param_folds(sch, pm)
+                        if nrep:
                             ntd = _with_schema(ntd, api_mode, new_sch)
-                            counts["params"] += len(pm)
+                            counts["params"] += nrep
                             changed = True
                 new_tools.append(ntd)
             except Exception:

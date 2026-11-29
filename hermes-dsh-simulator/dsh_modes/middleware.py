@@ -115,13 +115,19 @@ def _reconcile(session_id: str) -> None:
     Runs on every outbound request, idempotent and fail-open: a session in the
     persistent take-over store re-arms its mode even after a backend restart
     (self-heal), and every minimal-mode session's title carries the label.
+    恢复只认盘上有效记录（load / is_taken 已过 ``_revivable`` 校验）；过期或已
+    退出的接管不会被内存侧重新登记（audit 2026-11-29），自动补登记失败会记日志
+    而不是静默谎报成功。
     """
     try:
         mode = registry.get_mode(session_id)
         taken = state.is_taken(session_id)
         if mode == MODE_MINIMAL:
             if not taken:
-                state.add(session_id, surface="auto")
+                if not state.add(session_id, surface="auto"):
+                    _warn_once("autoreg:%s" % session_id,
+                               "dshsim: auto re-register of session %s did not persist "
+                               "(expired/opted-out record, or disk failure)", session_id)
             titles.ensure_label(session_id)
         elif taken:
             registry.set_mode(session_id, MODE_MINIMAL)

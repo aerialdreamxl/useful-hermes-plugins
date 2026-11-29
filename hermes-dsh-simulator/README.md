@@ -21,7 +21,8 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 - 每接管一个会话，其会话 ID 持久化登记在 `$HERMES_HOME/dshsim-sessions.json`；插件注册时**自动重新武装**清单内的全部会话——桌面后端重启后接管不再丢失（中间件每请求自愈模式与标签）。
 - 被接管的会话，其**会话名**自动带 `[DSHSIM] ` 前缀（写入宿主 `state.db` 标题，桌面侧栏即时刷新；标题尚未生成的全新会话等下轮请求补标）。
 - `optout` 反向清理：模式、清单条目、`[DSHSIM]` 标全部移除。
-- **接管有 TTL（默认 7 天）**：清单条目按 `enabled_at`/`created`/`updated_at` 判定，过期的在加载时丢弃、`hydrate` 逐条跳过——重启不再把一周前的"换脑"状态静默还原。没有可解析时间戳的条目保留（格式故障不该导致接管丢失）。
+- **接管有 TTL（默认 7 天）+ 有效性标记**：清单条目按 `enabled_at`/`created`/`updated_at` 判定，过期的在加载时丢弃、`hydrate` 逐条跳过——重启不再把一周前的"换脑"状态静默还原。`optout` 采用墓碑写法（条目改为 `active: false` 再落盘），恢复路径（load/hydrate/中间件自动补登记）一律校验该标记：已退出的接管既不会被重启复活，也不会被内存侧旧记录补回；只有用户显式 `/dshsim minimal` 能重新激活同一会话键。
+- **落盘失败如实报**：`/dshsim minimal` 与 `optout` 都以持久化结果为准——写盘失败时返回 ⚠️ 警告文案（本会话即时生效/已退出，但重启不续管/可能复活），不再谎报"已登记持久化清单"；`add`/`remove` 的返回值即盘上真相，写失败必打日志。
 - **清单读写是跨进程串行的**：`dshsim-sessions.json` 的读-改-写拿进程内 RLock + OS 字节区间锁（Windows `msvcrt.locking` / POSIX `flock`，2s 死线，进程崩溃由 OS 释放），写临时名带 pid+uuid 后 `os.replace`。并发 `add`/`remove` 不再互相覆盖（实测反证：无锁路径 400 条丢 336）。
 - **编辑器预检不再自己读文件**：`view`/`edit`/`insert` 的字节全部经宿主 `read_file` 分页取回，宿主的读取闸（路径守卫、行截断、脱敏）无法被绕过；宿主返回截断/脱敏页时按"不精确"处理（edit 放弃本地唯一性预检改交给宿主 patch，insert 走单行锚点或明确拒绝），绝不基于残页做判断。非 UTF-8 文件（GBK/ANSI）现在明确报 `file is not valid UTF-8 text (maybe GBK/ANSI); convert it first`，不再误报"不是常规文件"。
 
@@ -77,7 +78,7 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 | DSH 面 | Hermes 底层 | 说明 |
 |---|---|---|
 | `bash{command}` | `terminal`（`timeout=300`，对齐 DSH `timeoutMs: 300000`） | 结果渲染为 DSH 格式：`输出\n[Command finished with exit code N]`；超时输出 DSH 超时块；工具级错误透传 Hermes 文案 |
-| `str_replace_editor view` | `read_file`（守卫/追踪）+ 本地原文重渲染 | 文件：DSH `cat -n` 风格（6 位右对齐行号 + 双空格）；目录：DSH 两层过滤清单（隐藏项/node_modules/__pycache__ 排除、按路径排序） |
+| `str_replace_editor view` | `read_file`（守卫/追踪）+ 本地原文重渲染 | 文件：DSH `cat -n` 风格（6 位右对齐行号 + 双空格）；目录：DSH 两层过滤清单（隐藏项/node_modules/__pycache__ 排除、按路径排序）——目录扫描是插件唯一自实现的本机路径，入口与逐条目都过宿主读守卫等价检查（NT 命名空间/设备/凭据目录拒绝，audit 2026-11-29） |
 | `str_replace_editor create` | `write_file` | 已存在文件按 DSH 规则先拒 |
 | `str_replace_editor str_replace` | `patch(replace)` | 本地预检逐字匹配 + 唯一性（行号与 DSH 一致）；通过才转发变更 |
 | `str_replace_editor insert` | `read_file`（分页补齐整读基线）→ `write_file` | 满足 Hermes 写守卫的“整读基线”；守卫拒绝时透传其文案 |
@@ -85,7 +86,7 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 **机制本体**有三块，缺一不可：
 
 1. **请求侧替换**：minimal 模式激活时，出站载荷的工具列表被**整体替换**为两枚（上表），模型从第一帧起就看不见两枚之外的工具——不是"看着一堆、拦掉多数"。
-2. **会话侧注入**：宿主在**回程**会拿 `agent.valid_tool_names`（来自 agent 自身的工具快照，与出站载荷无关）校验每次调用名，光换载荷赢不了这道闸——把 `bash` / `str_replace_editor` 的 wire 定义**注入活体 agent**（`agent.tools` + `valid_tool_names`，幂等，每轮请求自愈），直呼两枚工具才真的可执行。注册侧的不可见性与可执行性由此解耦：`check_fn` 只关"暴露"、从不拦"调用"。
+2. **会话侧注入**：宿主在**回程**会拿 `agent.valid_tool_names`（来自 agent 自身的工具快照，与出站载荷无关）校验每次调用名，光换载荷赢不了这道闸——把 `bash` / `str_replace_editor` 的 wire 定义**注入活体 agent**（`agent.tools` + `valid_tool_names`，幂等，每轮请求自愈），直呼两枚工具才真的可执行。注入按**单项授权**（audit 2026-11-29 收紧）：`bash` 仅在宿主 `terminal` 活在该会话工具面时注入，`str_replace_editor` 仅在宿主文件工具在面时注入，一项获授权不连带另一项；工具面读不出来或为空（未知）一律拒绝注入。注册侧的不可见性与可执行性由此解耦：`check_fn` 只关"暴露"、从不拦"调用"。
 3. **执行侧兜底**：万一出现两枚之外的调用（模型幻觉等异常情况），`pre_tool_call` 会拒绝执行——正常流程永远触发不到它，非 minimal 会话完全不碰。
 
 ## 会话解析与门控
@@ -100,7 +101,7 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 2. **缓存标记行为**：Bedrock 的 `cachePoint` 标记在 system / tools 里保留；Anthropic 侧原 system 的 `cache_control` 块标记在覆写时不保留；OpenAI 系（chat / codex）的 `prompt_cache_key` 保持宿主原值。
 3. **Moonshot/Kimi 的 chat 会话**：工具 schema 先过宿主的 K 家消毒再发出。
 4. **Bedrock 非工具模型**：不加 `toolConfig`，只覆写 system，并告警一次。
-5. 接管**已持久化**：登记在 `dshsim-sessions.json` 的会话在插件注册时自动续管。彻底退出请对目标会话执行 `/dshsim optout`（或删除清单文件后重启）。
+5. 接管**已持久化**：登记在 `dshsim-sessions.json` 的会话在插件注册时自动续管（仅 TTL 内、`active` 有效的条目）。彻底退出请对目标会话执行 `/dshsim optout`——它写入 `active: false` 墓碑，重启不会复活（删除清单文件后重启亦可）。持久化写失败会如实报出（⚠️ 文案），此时接管只在本进程生效。
 6. gateway（Feishu 等）面的会话解析目前为实验性质；桌面端 / CLI 为原生支持。
 7. `bash` 底层为每次独立命令环境；DSH 文案里的“persistent”措辞系逐字还原。
 8. 视图/列表截断默认 40000 字符（可通过环境变量 `HERMES_DSHSIM_MAX_OUTPUT_CHARS` 调整）。

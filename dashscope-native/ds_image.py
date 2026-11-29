@@ -235,12 +235,35 @@ def _fetch_doc_enrichment(model_id: str) -> Dict[str, str]:
 
 class BailianImageGenProvider(ImageGenProvider):
     def __init__(self, get_setting: SettingGetter, *, tp: bool = False,
-                 set_setting: Optional[Callable[[str, Any], None]] = None) -> None:
+                 set_setting: Optional[Callable[[str, Any], None]] = None,
+                 state: Optional[Any] = None) -> None:
         self._get = get_setting
         self._set = set_setting  # official writer for persisting refreshed t2i.models
+        # 审计 2026-11-29：插件自有 state（ctx.state，profile 目录独立 JSON）。
+        # settings 写回可能被向导的旧快照回卷抹掉；state 不在全局配置保存链上，
+        # 作镜像兜底——读写都是单键原子操作，失败只降级不报错。
+        self._state = state
         self._tp = tp
         self._cache: Optional[List[Dict[str, Any]]] = None
         self._cache_at: float = 0.0
+
+    _STATE_KEY = "t2i_mode…list"
+
+    def _state_models(self) -> Any:
+        if self._state is None:
+            return (None)
+        try:
+            return self._state.get(self._STATE_KEY)
+        except Exception:
+            return (None)
+
+    def _save_state_models(self, models: List[Dict[str, Any]]) -> None:
+        if self._state is None:
+            return
+        try:
+            self._state.set(self._STATE_KEY, models)
+        except Exception:
+            pass  # state mirror is best-effort; never break the picker
 
     @property
     def name(self) -> str:
@@ -267,6 +290,11 @@ class BailianImageGenProvider(ImageGenProvider):
 
     def _stored_models(self) -> List[Dict[str, Any]]:
         raw = self._get("t2i.models", [])
+        if not raw and bool(self._get("t2i.discover_models", True)):
+            # 审计 2026-11-29：向导旧快照回卷可能抹掉 settings 里的 t2i.models，
+            # 回落插件自有 state（不在全局配置保存链上，天然抗回卷）。
+            # discover_models=false 是"冻结存量"的用户意愿，此时不复活镜像。
+            raw = self._state_models()
         if not isinstance(raw, list):
             return ([])
         out = []
@@ -353,6 +381,11 @@ class BailianImageGenProvider(ImageGenProvider):
                         self._set("t2i.models", live)  # persist via official writer
                     except Exception:
                         pass  # persistence failure must not break the picker
+                # 审计 2026-11-29：同步镜像进插件 state（单键原子写，独立于
+                # 宿主全局配置保存链）——向导旧快照把 t2i.models 抹回 [] 时，
+                # _stored_models 从 state 兜底，目录不再被静默清零。
+                if live != stored:
+                    self._save_state_models(live)
                 return (live)
         except Exception:
             pass  # fetch failure must never break the picker/registration
@@ -623,7 +656,15 @@ def register(ctx) -> None:
     """Register each enabled variant (PROMPT.md §1 matrix)."""
     getter: SettingGetter = lambda k, d=None: ctx.get_config(k, d)  # noqa: E731
     setter = lambda k, v: ctx.set_config(k, v)  # noqa: E731
+    # 插件 state（ctx.state = PluginState；隔离宿主 ctx 可能没有该属性——取不到
+    # 就 None，目录镜像兜底自然降级为纯 settings 路径）。审计 2026-11-29。
+    try:
+        state = getattr(ctx, "state", None)
+        if state is not None and not (hasattr(state, "get") and hasattr(state, "set")):
+            state = None
+    except Exception:
+        state = None
     if bool(ctx.get_config("t2i.enabled", True)):
-        ctx.register_image_gen_provider(BailianImageGenProvider(getter, tp=False, set_setting=setter))
+        ctx.register_image_gen_provider(BailianImageGenProvider(getter, tp=False, set_setting=setter, state=state))
     if bool(ctx.get_config("t2i.enabled_tp", True)):
-        ctx.register_image_gen_provider(BailianImageGenProvider(getter, tp=True, set_setting=setter))
+        ctx.register_image_gen_provider(BailianImageGenProvider(getter, tp=True, set_setting=setter, state=state))

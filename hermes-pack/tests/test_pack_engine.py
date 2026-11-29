@@ -1,0 +1,186 @@
+# -*- coding: utf-8 -*-
+"""hermes-pack 回归测试（2026-11-29 审计）：隔离假树对照预演输出、ZIP 内容、清单。
+
+只用 stdlib unittest（宿主 venv 无 pytest）。假树与输出 ZIP 全部写在 scratch
+（默认 D:\\01-AI\\Hermes-Agent\\Data\\cache\\scratch，可用 HERMES_PACK_TEST_SCRATCH
+覆盖），绝不碰真实 Data 内容。
+"""
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import uuid
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+
+# 插件目录直接进 sys.path：pack_engine 是独立模块（无包依赖）
+_PLUGIN_DIR = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_DIR))
+import pack_engine  # noqa: E402
+
+SCRATCH = Path(os.environ.get("HERMES_PACK_TEST_SCRATCH")
+               or r"D:\01-AI\Hermes-Agent\Data\cache\scratch")
+
+
+def _mk(home: Path, rel: str, text: str = "x"):
+    p = home / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def _args(home: Path, out: Path, **kw):
+    a = SimpleNamespace(home=str(home), output=str(out), dry_run=False,
+                        store=True, force=False,
+                        no_default_excludes=False, include_secrets=False,
+                        exclude_file=None)
+    for k, v in kw.items():
+        setattr(a, k, v)
+    return a
+
+
+class FakeHome(unittest.TestCase):
+    """每个用例一棵全新假树：假记忆、假凭据、假可再生目录、普通件。"""
+
+    def setUp(self):
+        self.root = SCRATCH / f"hermes-pack-test-{uuid.uuid4().hex[:8]}"
+        self.home = self.root / "home"
+        self.home.mkdir(parents=True)
+        # 假记忆（默认不排除——审计核心事实）
+        _mk(self.home, "memories/MEMORY.md", "fake memory")
+        _mk(self.home, "memories/USER.md", "fake user")
+        # 假可再生环境（默认不排除）
+        _mk(self.home, "environments/gateway-ui-qt/env.json", "{}")
+        # 普通件
+        _mk(self.home, "skills/demo/SKILL.md", "demo skill")
+        _mk(self.home, "plugins/other/plugin.yaml", "name: other")
+        _mk(self.home, "notes/keyboard.txt", "keyboard is not a key")
+        # 假凭据/数据库（默认必须排除）
+        _mk(self.home, ".env", "API_KEY=***")
+        _mk(self.home, "auth.json", "{}")
+        _mk(self.home, "config.yaml", "provider: fake")
+        _mk(self.home, "state.db", "fake db")
+        _mk(self.home, "state.db-wal", "fake wal")
+        _mk(self.home, "cache/scratch_token.json", "cached")
+        self.out = self.root / "out.zip"
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def _run(self, **kw):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = pack_engine.package_main(_args(self.home, self.out, **kw))
+        return rc, buf.getvalue()
+
+
+class TestDefaults(FakeHome):
+    def test_dry_run_lists_items_and_sensitive(self):
+        """预演输出：具体收录项清单 + 敏感命中告警（memories/、environments/、密钥字样）。"""
+        rc, out = self._run(dry_run=True)
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.out.exists(), "dry-run 不得写任何文件")
+        # 收录清单里要有具体条目，不只计数
+        self.assertIn("+ memories/MEMORY.md", out)
+        self.assertIn("+ environments/gateway-ui-qt/env.json", out)
+        self.assertIn("+ skills/demo/SKILL.md", out)
+        # 敏感告警：记忆/环境命中逐条列出
+        self.assertIn("敏感命中告警", out)
+        # keyboard 不是 key：单词边界不该把它列进告警（进全量清单是正常的）
+        warn_block = out.split("预演收录清单")[0]
+        self.assertNotIn("notes/keyboard.txt", warn_block)
+        # 排除掉的敏感件不会出现在清单里
+        self.assertNotIn("+ .env", out)
+        self.assertNotIn("+ auth.json", out)
+        self.assertNotIn("+ config.yaml", out)
+        self.assertNotIn("+ state.db", out)
+
+    def test_db_hint_via_negation_rules(self):
+        """! 规则救回 *.db 后，dry-run 要提示宿主 hermes backup 一致性快照。"""
+        ex = self.root / "mine.txt"
+        ex.write_text("!*.db\n!*.db-wal\n", encoding="utf-8")
+        rc, out = self._run(dry_run=True, exclude_file=str(ex))
+        self.assertEqual(rc, 0)
+        self.assertIn("+ state.db", out)
+        self.assertIn("hermes backup", out)
+
+    def test_package_zip_and_manifest(self):
+        """实际 ZIP 内容与清单：清单来自已成功写入条目，memories 进包、凭据不进。"""
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.out.exists())
+        with zipfile.ZipFile(self.out) as zf:
+            names = set(zf.namelist())
+            self.assertIn("memories/MEMORY.md", names)
+            self.assertIn("memories/USER.md", names)
+            self.assertIn("environments/gateway-ui-qt/env.json", names)
+            self.assertIn("skills/demo/SKILL.md", names)
+            for secret in (".env", "auth.json", "config.yaml",
+                           "state.db", "state.db-wal", "cache/scratch_token.json"):
+                self.assertNotIn(secret, names, f"{secret} 不应进包")
+            m = json.loads(zf.read("_hermes-pack-manifest.json").decode("utf-8"))
+            # 清单=实写集合（含 manifest 自身以外的全部）
+            self.assertEqual(set(m["entries"]), names - {"_hermes-pack-manifest.json"})
+            self.assertEqual(m["file_count"], len(m["entries"]))
+            self.assertEqual(m["missing_count"], 0)
+            self.assertEqual(m["missing_sample"], [])
+
+    def test_write_path_sensitive_warning(self):
+        rc, out = self._run()
+        self.assertIn("敏感命中告警", out)
+        self.assertIn("memories/MEMORY.md", out)
+
+
+class TestMissingExitCode(FakeHome):
+    def test_unreadable_returns_4_and_manifest_excludes(self):
+        """扫描期读失败（模拟占用/蒸发）：退出码非 0，清单不含缺项、missing_sample 含之。"""
+        real_lstat = os.lstat
+
+        def flaky_lstat(path, *a, **kw):
+            if Path(str(path)).name == "SKILL.md":
+                raise OSError(13, "Permission denied (simulated)")
+            return real_lstat(path, *a, **kw)
+
+        pack_engine.os.lstat = flaky_lstat
+        try:
+            rc, out = self._run()
+        finally:
+            pack_engine.os.lstat = real_lstat
+        self.assertEqual(rc, 4)
+        self.assertIn("[缺项] skills/demo/SKILL.md", out)
+        self.assertTrue(self.out.exists(), "包本身应完整可解")
+        with zipfile.ZipFile(self.out) as zf:
+            names = set(zf.namelist())
+            self.assertNotIn("skills/demo/SKILL.md", names)
+            m = json.loads(zf.read("_hermes-pack-manifest.json").decode("utf-8"))
+            self.assertIn("skills/demo/SKILL.md", m["missing_sample"])
+            self.assertEqual(m["missing_count"], 1)
+            self.assertNotIn("skills/demo/SKILL.md", m["entries"])
+            self.assertEqual(m["file_count"], len(m["entries"]))
+
+    def test_clean_run_still_zero(self):
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+
+
+class TestSensitiveUnit(unittest.TestCase):
+    def test_word_boundary(self):
+        mem_env, keyword, dbs = pack_engine.sensitive_rels([
+            "memories/MEMORY.md", "environments/a/b.json",
+            "notes/keyboard.txt", "plugins/monkey/run.py",
+            "config/api_token.json", "secrets/blob.txt", "vault/state.db",
+        ])
+        self.assertEqual(mem_env, ["memories/MEMORY.md", "environments/a/b.json"])
+        self.assertIn("config/api_token.json", keyword)
+        self.assertIn("secrets/blob.txt", keyword)
+        self.assertNotIn("notes/keyboard.txt", keyword)
+        self.assertNotIn("plugins/monkey/run.py", keyword)
+        self.assertEqual(dbs, ["vault/state.db"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

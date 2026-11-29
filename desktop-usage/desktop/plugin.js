@@ -1,5 +1,5 @@
 /**
- * desktop-usage v0.4 — DSH-style usage board for Hermes Desktop.
+ * desktop-usage v0.5 — DSH-style usage board for Hermes Desktop.
  * The home board stays in the React-owned composer contribution and is
  * positioned above the composer only while the normal greeting is present.
  * Usage ranking keeps distinct routes and displays configured provider labels.

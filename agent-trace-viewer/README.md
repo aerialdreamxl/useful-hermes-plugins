@@ -35,6 +35,6 @@ GET /api/plugins/agent-trace-viewer/sessions/{id}/export
 
 ## 设计边界
 
-- **严格只读**：数据库以只读模式打开，任何写操作都不存在；归档/删除会话请用 Hermes 原生命令。
+- **严格只读**：数据库以真只读连接打开（`file:` URI + `mode=ro`，不加 `immutable=1` 以兼容 WAL 库），任何写操作都不存在；归档/删除会话请用 Hermes 原生命令。
 - `state.db` 不可读时返回 503，不会崩服务。
 - 导出内容包含工具调用原文与系统提示词——发布/分享导出文件前注意自查敏感信息。

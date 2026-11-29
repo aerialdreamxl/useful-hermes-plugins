@@ -10,7 +10,10 @@ $HERMES_HOME/session-hold/state.json + frozen/<sha1>.json):
   hands the SAME request to the provider. The model sees one slow call — no
   wrap-up message, no resume note, no trace of the pause. If the process dies
   while parked, the durable snapshot lets /unhold after a restart replay frame
-  1 byte-exactly via the `llm_request` middleware.
+  1 with the frozen message rows byte-exactly via the `llm_request` middleware
+  (the request envelope/params are rebuilt live — this is a message replay,
+  not a verbatim request restore). Records age out: a held/park entry older
+  than freeze.HELD_MAX_AGE_SECS is expired and never re-parks/replays again.
 - TOOL-BLOCK (v1, fallback): used when park is disabled (config), the request
   is not snapshot-safe, or a replay episode hit an anomaly. `pre_tool_call`
   blocks tools with a wrap-up directive; /unhold kicks a continuation turn whose
@@ -43,8 +46,7 @@ except ImportError:  # pragma: no cover
 PLUGIN_ID = "session-hold"
 logger = logging.getLogger(f"hermes.plugins.{PLUGIN_ID}")
 
-_ARM_TTL_SECS = 8 * 3600  # an armed-but-never-fired hold expires so a stale
-                          # /hold can't booby-trap tomorrow's new work
+# 过期机（armed TTL + held 老化界限）单一事实来源在 freeze.is_expired
 
 HOLD_MESSAGE = (
     "\u23f8 SESSION HOLD \u2014 the user paused this session with /hold. This tool call "
@@ -106,14 +108,9 @@ def _load() -> None:
             for k, v in raw.items():
                 if isinstance(k, str) and isinstance(v, dict):
                     _state[k] = v
-        # Expire stale arms restored from a previous run.
-        now = time.time()
-        changed = False
-        for k, v in list(_state.items()):
-            if v.get("phase") == "armed" and now - float(v.get("armed_at") or 0) > _ARM_TTL_SECS:
-                _state.pop(k)
-                changed = True
-        if changed:
+        # 过期机（统一状态机，freeze.is_expired）：armed 从未触发超时 +
+        # held/park 老化界限，一并清理（本进程仍有 parked 线程的键跳过）。
+        if _freeze.reap_expired(_state):
             _persist_locked()
     except FileNotFoundError:
         pass
@@ -124,12 +121,10 @@ def _load() -> None:
 def _entry(key: str) -> Optional[dict]:
     with _lock:
         _load()
-        e = _state.get(key)
-        if e and e.get("phase") == "armed" and time.time() - float(e.get("armed_at") or 0) > _ARM_TTL_SECS:
-            _state.pop(key)
+        # 老化界限：过期记录不再用于重挂/状态展示，统一清理（活动 parked 除外）
+        if _freeze.reap_expired(_state, _SNAPSTORE):
             _persist_locked()
-            return None
-        return e
+        return _state.get(key)
 
 # ---------------------------------------------------------- session key resolve
 
@@ -261,6 +256,9 @@ def _turn_keys(task_id: str = "", session_id: str = "") -> Tuple[str, ...]:
 def _lookup_entry(keys: Tuple[str, ...]) -> Optional[dict]:
     with _lock:
         _load()
+        # 过期机同样作用于钩子路径：老化记录不再命中（本进程 parked 线程持有的键除外）
+        if _freeze.reap_expired(_state, _SNAPSTORE):
+            _persist_locked()
         for k in keys:
             if (e := _state.get(k)):
                 return e
@@ -273,12 +271,8 @@ def _make_pre_tool_call() -> Callable[..., Optional[dict]]:
                        **_: Any) -> Optional[dict]:
         try:
             with _lock:
-                _load()
-                e = None
-                for k in _turn_keys(task_id, session_id):
-                    if (cand := _state.get(k)):
-                        e = cand
-                        break
+                # 过期机走 _lookup_entry 统一入口：老化记录不再命中钩子
+                e = _lookup_entry(_turn_keys(task_id, session_id))
                 if not e:
                     return None
                 phase = e.get("phase")
@@ -312,12 +306,8 @@ def _make_pre_llm_call() -> Callable[..., Optional[dict]]:
         try:
             note = ""
             with _lock:
-                _load()
-                e = None
-                for k in _turn_keys(task_id, session_id):
-                    if (cand := _state.get(k)):
-                        e = cand
-                        break
+                # 过期机统一入口（老化记录先清再查，不再驱动钩子）
+                e = _lookup_entry(_turn_keys(task_id, session_id))
                 if e is None:
                     return None
                 # remember a compact task anchor for hold/resume messages
@@ -394,6 +384,14 @@ def _kick_cli(key: str, note: str) -> bool:
     q = getattr(cli, "_pending_input", None) if cli is not None else None
     try:
         if q is not None:
+            # 目标绑定校验：CLI 队列属于 cli.session_id 这个会话。若 /unhold 的
+            # 目标键与之不符，绝不把续跑提示静默塞进别的会话——返回 False 让
+            # 调用方退回 _flag_resume_note（按正确的 key 落账，等目标会话自己触发）。
+            cli_key = str(getattr(cli, "session_id", "") or "")
+            if cli_key and key and cli_key != key:
+                logger.warning("%s: cli kick refused for %s (cli session is %s)",
+                               PLUGIN_ID, key, cli_key)
+                return False
             q.put(note)
             return True
     except Exception as exc:  # noqa: BLE001
@@ -478,6 +476,10 @@ def _make_hold_command() -> Callable[[str], str]:
                 _load()
                 e = _state.setdefault(key, {})
                 e.pop("resume_note", None)  # a fresh arm starts clean; don't strand a stale continuation
+                # 时间戳卫生：新挂起不得继承上一轮的 held_at/parked_at/replay，
+                # 否则老化界限会把新记录误判过期（或让旧快照冒名复活）
+                for stale in ("held_at", "parked_at", "replay", "last_tool", "park_expired"):
+                    e.pop(stale, None)
                 e.update(phase="armed", armed_at=time.time(), armed_kind=kind, mode="park")
                 _persist_locked()
             return (f"\u23f8 Hold armed on {key}. The session pauses at the next API call "
@@ -488,6 +490,8 @@ def _make_hold_command() -> Callable[[str], str]:
             _load()
             e = _state.setdefault(arg, {})
             e.pop("resume_note", None)
+            for stale in ("held_at", "parked_at", "replay", "last_tool", "park_expired"):
+                e.pop(stale, None)  # 同上：重挂不继承旧时间戳/旧回放标记
             e.update(phase="armed", armed_at=time.time(), armed_kind="explicit", mode="park")
             _persist_locked()
         return f"\u23f8 Hold armed on {arg}."
@@ -502,9 +506,13 @@ def _make_unhold_command() -> Callable[[str], str]:
             return "\u26a0 could not resolve the session; pass /unhold <session_key>."
         with _lock:
             _load()
+            # 过期机统一入口：老化记录先清（含其快照），再判定
+            if _freeze.reap_expired(_state, _SNAPSTORE):
+                _persist_locked()
             e = _state.get(key)
             if not e or (e.get("phase") not in {"armed", "held"} and not e.get("resume_note")):
-                return f"\u25cf no active hold on {key}."
+                return (f"\u25cf no active hold on {key} (an expired pause, if there was "
+                        f"one, was cleaned up — the session runs normally).")
             was = e.get("phase")
             had_note = bool(e.get("resume_note"))
             task_note = str(e.get("task_note") or "")
@@ -531,13 +539,25 @@ def _make_unhold_command() -> Callable[[str], str]:
                     " and the paused request resumes automatically." + tail)
             srv = _tui_server()
             if srv is not None and _kick_tui(srv, key, note):
-                return (f"\u25b6 {key} resumed — the frozen API call replays on the next "
-                        "turn; the model sees one continuous run.")
+                # 诚实措辞：回放的是冻结的会话消息序列（messages/input），
+                # 模型/工具等请求参数按当前会话重建——不是原请求逐字恢复。
+                return (f"\u25b6 {key} resumed — the frozen conversation replays on the next "
+                        "turn (message rows byte-exact; live model/tool params). The model "
+                        "should see one continuous run.")
             # no live session: replay still fires when the user opens the chat
             # and sends ANYTHING (frame 1 = frozen + their message).
             return (f"\u25b6 {key}: replay armed. Open the session and send anything — "
-                    "the paused request resumes seamlessly (your message is kept).")
-        # 3) v1 tool-block semantics (or armed-never-fired): clear + kick note.
+                    "the frozen conversation messages resume seamlessly (your message is "
+                    "kept). Note: only the message rows are replayed, not the exact request.")
+        # 3) v1 tool-block semantics (armed-never-fired, park without a usable
+        # snapshot, or an expired record): clear + kick note.
+        missing_snap = bool(e and e.get("phase") == "held"
+                            and e.get("mode", "park") == "park"
+                            and not _freeze.PARKS.has_parked(key))
+        if missing_snap:
+            # 缺快照（从未落盘/已过期被清扫）：诚实提示，不假装能逐字恢复
+            logger.info("%s: no usable snapshot for %s; degrading to continuation turn",
+                        PLUGIN_ID, key)
         note = _resume_note(task_note)
         with _lock:
             e = _state.get(key)
@@ -547,14 +567,22 @@ def _make_unhold_command() -> Callable[[str], str]:
                 _persist_locked()
         srv = _tui_server()
         if srv is not None and _kick_tui(srv, key, note):
-            return f"\u25b6 Hold released \u2014 {key} is resuming now (no typing needed)."
+            extra = (" Note: no usable snapshot was found, so this resumes as a "
+                     "continuation turn, not a byte-exact request restore."
+                     if missing_snap else "")
+            return f"\u25b6 Hold released \u2014 {key} is resuming now (no typing needed).{extra}"
         if _kick_cli(key, note):
-            return f"\u25b6 Hold released \u2014 continuation queued; CLI will run it as soon as it accepts input."
+            return (f"\u25b6 Hold released \u2014 continuation queued; CLI will run it as soon as "
+                    f"it accepts input." + (" (No snapshot to replay — this is a fresh "
+                    "continuation, not an exact restore.)" if missing_snap else ""))
         _flag_resume_note(key, note)
         verb = "was already released" if had_note else f"{was} cleared"
+        snap_note = (" No usable snapshot exists for this pause, so the resume is a "
+                     "continuation turn with the reconstructed history — not a "
+                     "byte-exact request restore." if missing_snap else "")
         return (f"\u25b6 {verb}. No live session found to auto-kick \u2014 the continuation is "
                 "queued as a one-shot: the next message in this session resumes the held work "
-                "automatically (open the chat and send anything, e.g. `/unhold` again).")
+                f"automatically (open the chat and send anything, e.g. `/unhold` again).{snap_note}")
     return _unhold
 
 # ------------------------------------------------------------------ register
@@ -567,8 +595,14 @@ def register(ctx) -> None:
     ctx.register_hook("pre_llm_call", _make_pre_llm_call())
     ctx.register_hook("post_api_request", _make_post_api_request())
     _freeze.set_agent_finder(_find_agent)
-    # load()-time TTL housekeeping for frozen/: expired orphans (a snapshot
-    # whose session never came back) are reaped here, throttled per process.
+    # load()-time TTL housekeeping: expired orphans in frozen/ (a snapshot
+    # whose session never came back) are reaped here, throttled per process;
+    # expired armed/held records are dropped from the durable state first so
+    # an aged hold can neither re-park nor leave its snapshot behind.
+    with _lock:
+        _load()
+        if _freeze.reap_expired(_state, _SNAPSTORE):
+            _persist_locked()
     _SNAPSTORE.sweep()
     ctx.register_middleware(
         "llm_execution",

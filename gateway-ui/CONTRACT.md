@@ -51,6 +51,8 @@ gateway-ui/
   "repo": "<home>/hermes-agent",
   "version": "0.23.1",
   "pet": {"enable-pet": false, "slug": "", "scale": 0.7, "roam": true, "topmost": true},
+  "approval": {"approval_endpoint": "ipc-endpoint-or-empty"},  // approval_host.worker_meta 原样
+  "approval_endpoint": "ipc-endpoint-or-empty",  // 顶层镜像（与子块同值，worker 回退用）
   "restart_cmd": ["<python>", "-m", "hermes_cli.main", "gateway", "restart"],
   "stop_cmd":    ["<python>", "-m", "hermes_cli.main", "gateway", "stop"],
   "cwd": "<repo>",
@@ -502,6 +504,12 @@ pending 全量快照（present 登记/注销时重写）：
 ```
 - worker 按钮点击 → 命名管道/AF_UNIX 一次性发送；**审批决定不落共享目录**——
   旧 approval_resp.json 任何同用户进程都能伪造放行（审计 D1，已根除）。
+- 端点层级（audit2026-1，见 §3）：supervisor 把 approval_host.worker_meta() 写进
+  `approval` 子块并镜像顶层 `approval_endpoint`；worker 弹窗按「approval 子块优先、
+  顶层回退」解析。端点解析为空 → 拒发（视同失败），绝不静默丢决策。
+- 送达时序（audit2026-2）：**发送成功（宿主回执 ok=true）才标已答+收窗**；发送失败/
+  异常 → 弹窗维持可重试（倒计时行红色提示「发送失败，请点击重试」，再点即重发），
+  宿主已判/撤销仍经 approval_withdrawn.jsonl 收窗。
 - 握手 token 由 Supervisor 经 spawn stdin 单传，不进 tray_meta.json、不进总线。
 - 宿主 `_receive_ipc` 五重校验（client PID=租约 pid + 租约新鲜 + token + spawn_token
   + digest），过验入内存决定表，present 轮询（0.25s）一次性消费 →

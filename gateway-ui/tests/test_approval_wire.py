@@ -21,10 +21,13 @@ BUS.mkdir(parents=True, exist_ok=True)
 
 # IPC 替身：approval_popup 里的 from approval_ipc import ... 命中此处（main 测试专用，
 # 真 IPC 往返由 test_approval_host 覆盖）。记录每次点击载荷。
+# audit2026-3：替身校验端点——弹窗必须把 supervisor 写进 tray_meta 的端点原样送达
+# （approval 子块优先、顶层回退，见 CONTRACT §3/§11.2），空端点=发不出=缺陷复发。
 SENT = []
 class _FakeClient:
     @staticmethod
     def send(endpoint, payload, timeout=1.5):
+        assert endpoint, "approval endpoint must be resolved before send"
         SENT.append({"endpoint": endpoint, "payload": payload})
         return {"ok": True}
 import types as _types
@@ -44,7 +47,11 @@ def ck(name, ok):
 
 
 def reset(approval_cfg=None):
-    m.META = {"bus_dir": str(BUS), "hermes_home": str(BUS)}
+    # audit2026-3：META 带 approval 子块端点（supervisor 现行写法）+ 顶层镜像键，
+    # 点击用例必须验证真实端点随请求送达（层级统一，见 CONTRACT §3/§11.2）。
+    m.META = {"bus_dir": str(BUS), "hermes_home": str(BUS),
+              "approval": {"approval_endpoint": "ipc://fake-ep"},
+              "approval_endpoint": "ipc://fake-ep"}
     m.PET["approval_mgr"] = None
     m.PET["approval_cfg"] = {} if approval_cfg is None else dict(approval_cfg)
     m.SETTINGS["view_mtime"] = 0.0
@@ -119,6 +126,39 @@ app.processEvents()
 ck("A2: click never writes approval_resp", not (BUS / "approval_resp.json").exists())
 ck("A2: click ZERO settings_req", not (BUS / "settings_req.json").exists())
 ck("A2: click sent via IPC", len(SENT) == 1 and SENT[0]["payload"]["choice"] == "once")
+# audit2026-3：端点层级回归——弹窗必须解析出 supervisor 写的端点（子块优先、顶层回退）
+ck("wire: click carries resolved endpoint", bool(SENT) and SENT[0]["endpoint"] == "ipc://fake-ep")
+mgr._write_resp("r1", "d-r1", "once")
+ck("wire: approval sub-block takes priority", SENT[-1]["endpoint"] == "ipc://fake-ep")
+m.META.pop("approval_endpoint")
+mgr._write_resp("r1", "d-r1", "once")
+ck("wire: sub-block only still resolves", SENT[-1]["endpoint"] == "ipc://fake-ep")
+m.META["approval_endpoint"] = "ipc://top-fallback-ep"
+m.META["approval"] = {}
+mgr._write_resp("r1", "d-r1", "once")
+ck("wire: top-level fallback used", SENT[-1]["endpoint"] == "ipc://top-fallback-ep")
+m.META.pop("approval_endpoint")
+m.META["approval"] = {}
+ok_no_ep = mgr._write_resp("r1", "d-r1", "once")
+ck("wire: no endpoint -> send refused, not crash", ok_no_ep is False)
+# audit2026-2：发送失败 → 弹窗维持可重试（不标已答、不收窗）
+reset({"popup_enabled": True})
+write_req("r1")
+m._sync_approval()
+mgr2 = m.PET["approval_mgr"]
+mgr2._write_resp = lambda rid, digest, choice: False   # 模拟 IPC 发送失败
+win = mgr2.popups["r1"]
+win.buttons["once"].click()
+app.processEvents()
+ck("retry: failed send keeps popup tracked", "r1" in mgr2.popups)
+ck("retry: failed send not marked answered", "r1" not in mgr2._answered)
+ck("retry: popup shows retry hint", "重试" in win.lbl_countdown.text())
+win.retry_hint(); win._tick_countdown()
+ck("retry: hint survives countdown tick", "重试" in win.lbl_countdown.text())
+mgr2._write_resp = lambda rid, digest, choice: True    # 宿主恢复
+win.buttons["once"].click()
+app.processEvents()
+ck("retry: success then closes popup", "r1" not in mgr2.popups and "r1" in mgr2._answered)
 
 # ==================================== 样例钩子 ====
 reset({"popup_enabled": False})   # 门控关也能弹样例

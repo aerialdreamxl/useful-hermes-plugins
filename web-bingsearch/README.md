@@ -1,4 +1,4 @@
-# web-bingsearch — Bing HTML 直采搜索后端（v1.4）
+# web-bingsearch — Bing HTML 直采搜索后端（v1.5）
 
 把 **Microsoft Bing 的公开搜索结果页**（`cn.bing.com/search`，纯 HTML）直接转化为 Hermes 的原生搜索后端：无 API Key、无第三方聚合、零账号——发请求拿结果，纯白嫖路线。
 
@@ -13,6 +13,7 @@
 - **v1.3**（2026-11-12）：还原 v1.2 架构 + 三目标升级（客户端选型/伪装层/跨变体解析器）+ 子进程隔离 + settings 开关。v1.0 的 RSS 函数全部保留在源码但不接线。
 - **v1.3.1**（2026-11-12 晚）：质量实测驱动的蜜罐回退大修——CJK 边界分词+品牌型号合并（RTX 5090→RTX5090）、纯中文长句前3字兜底候选、高置信度垃圾判定器（标识符全灭/覆盖率<1/3）、选词逆长度评分。回退默认改为开。8 查询出厂实测 48/68 相关、6/8 真结果（v1.3 默认仅 12/70）。
 - **v1.4**（2026-11-16）：安全与健壮性收口——extract 通道也进子进程隔离（原先只有 search 隔离，一个卡死的 URL 能冻住网关）、extract 入口加 scheme/私网校验（SSRF 闸）、零命中从"静默成功空表"改为 `success:false`（可用 `allow_empty` 回退）、显式 `0` 超时不再被 `or default` 吞掉、结果缓存读改写同锁、容量闸改 while 收敛。
+- **v1.5**（2026-11-29 审计修复）：SSRF 闸 fail-closed + DNS 地址钉定——域名解析失败/超时不再放行（老逻辑 gaierror→判公网，等于"判不了=随便抓"）；解析加受控超时（隐式键 `dns_timeout_secs`，默认 5s）；校验后解析出的已验 IP 经进程内 pin 代理固定连接（primp 只连代理、永不二次解析），Host 头/SNI 保持原域名，DNS rebinding 的 TOCTOU 窗口关闭；`BING_ALLOW_PRIVATE_FETCH=1` 显式豁免时退回 v1.4 直连行为。版本号同时收口（plugin.yaml 此前停在 1.3.1）。
 
 ## 安装与启用（依赖走 Hermes PM 新格式）
 
@@ -37,7 +38,9 @@
 - **伪装层**：伪装头（MUID/随机 Accept-Language/Sec-Fetch）防御性保留——实测无质量增益，只降封禁概率。**首页预热默认关**——实测触发富页面变体（体积 3-4 倍、h2 锚点几乎全灭、结果数不增），推翻 v1.1「预热有益」。
 - **蜜罐仍在**：2026-11-12 实测 HTML 通道长查询仍会返回「含查询词但全是泛泛热门页」的第二副面孔（如 fix 词典页）。垃圾检测器验货；可选截词回退（默认关，见下表）。
 
-## Settings 开关（Settings→Plugins 面板，plugins.entries.web-bing-search.settings）
+## Settings 开关（Settings→Plugins 面板，plugins.entries.<启用 key>.settings）
+
+启用 key 即 `plugins.enabled` 里那一行；本插件嵌在分类目录下，实际写的是 `plugins.entries.custom-plugins/web-bingsearch.settings`（不是 manifest name `web-bing-search`）。
 
 缺键由 register 时逐键自动补齐（走官方 writer）；你显式存的 ""/false/0 不会被覆盖。
 
@@ -50,7 +53,8 @@
 | `cache_ttl_secs` | 300 | 缓存有效期（秒） | — | 仅 result_cache 开时生效 |
 | `search_timeout_secs` | 45 | 子进程墙钟上限（含退避重试） | 冷连接 5s+退避最坏 ~30s | 太小会误杀慢查询；超时 terminate→kill 并报错 |
 | `honeypot_truncation_fallback` | **true**（v1.3.1 起） | 判垃圾时降档：截3词→最值钱单词→纯中文长句前3字 | 三轮实测：关=12/70 相关，开=53/78；蜜罐不止打长查询，3-4词也给首词homepage垃圾 | 开了长查询质量稳，代价是垃圾查询多几秒+查询语义被削；显式关=不截词原教旨，长查询可能拿泛泛结果 |
-| `extract_timeout_secs` | 30 | extract 每个 URL 的墙钟上限（秒） | 子进程冷启动 ≈2.2s，30s 足够 | 手写键（未进 config_schema，面板不显示）：`plugins.entries.web-bing-search.settings.extract_timeout_secs` |
+| `extract_timeout_secs` | 30 | extract 每个 URL 的墙钟上限（秒） | 子进程冷启动 ≈2.2s，30s 足够 | 手写键（未进 config_schema，面板不显示）：`plugins.entries.custom-plugins/web-bingsearch.settings.extract_timeout_secs` |
+| `dns_timeout_secs` | 5 | SSRF 闸域名解析的线程超时上限（秒） | 解析挂起=整条 extract 卡死，受控超时后 fail-closed 拒绝 | v1.5 手写键（未进 config_schema）：同目录 settings 下加 `dns_timeout_secs` |
 | `allow_empty` | **false** | 解析出 0 条时的语义 | v1.3 静默返回 `success:true` + 空表，模型以为"网上没有" | 手写键：默认改为 `success:false` + `error:"no results parsed"`，让上游知道是解析/封禁失败而不是真没结果；显式 true 恢复旧行为 |
 
 ## extract 说明
@@ -58,7 +62,7 @@
 按 URL 抓原始 HTML 直接回 `raw_content`（伪装版：桌面指纹+伪装头+Bing Referer），不做正文解析。模型通常能自己啃 HTML，但 token 消耗比正经阅读器后端大。单个 URL 失败只标记该项 `error`，不整批失败。**返回纯列表**（包 success/data 外壳会炸掉 web_extract 消费端）。
 
 - **每个 URL 一个一次性子进程**（受 `subprocess_isolation` 管）：primp 持 GIL 卡住时父进程能硬超时击杀，一次慢 URL 不会冻住网关。代价是每 URL 多一次 python 冷启动（≈2.2s），批量的延迟随之线性上升。
-- **入口 URL 校验（SSRF 闸）**：只放行 `http/https`；scheme 检查不受环境放行变量影响；host 取 `urlsplit().hostname`，标准 IP 与 DNS 全部解析结果检查，无法解析的域名不因 DNS 失败而一律拒绝。loopback / 私网 / link-local / 保留段 / `localhost` / 短数字 IP 一律拒绝，确实要抓内网时设 `BING_ALLOW_PRIVATE_FETCH=1`。请求完成后还会复查 primp 返回的最终 URL，以覆盖重定向到受限地址的情况。
+- **入口 URL 校验（SSRF 闸，v1.5 收口）**：只放行 `http/https`；scheme 检查不受环境放行变量影响；host 取 `urlsplit().hostname`，标准 IP 与 DNS 全部解析结果检查。**解析失败/超时=拒绝（fail-closed）**，不再有"判不了就放行"的口子。loopback / 私网 / link-local / 保留段 / `localhost` / 短数字 IP 一律拒绝，确实要抓内网时设 `BING_ALLOW_PRIVATE_FETCH=1`（显式豁免同时退回直连不钉定行为）。**地址钉定**：闸门解析验公开的 IP 会登记进进程内一次性 pin 代理，primp 只连该代理、永不自己二次解析——校验地址与实际连接地址同源，DNS rebinding（校验后换 IP）被挡死；Host/SNI 仍是原域名，HTTPS 证书校验不受影响。逐跳手动跟随重定向，每跳重过闸门再登记新钉。
 
 ## 合法合规提示
 

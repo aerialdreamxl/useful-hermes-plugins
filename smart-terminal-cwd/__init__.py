@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -67,6 +68,19 @@ _PLACEHOLDERS = {".", "auto", "cwd", "launch"}
 # 用 _register_session_cwd 重新注册 overrides，冲掉我们的值）廉价地重新断言。
 _pinned: Dict[str, str] = {}
 _pin_lock = threading.Lock()
+
+# 审计修复 (c) 2026-11-29：检测到会话内显式换目录（cd/pushd/os.chdir）后，该键进
+# _released——本会话不再重申自动目录。守卫只该修复"宿主把我们的值冲回启动目录"
+# 这一种漂移；用户合法的 cd 之后，每次重申都是把会话拖回初始值。
+# _cd_pending：cd 命令先记账，下一轮守卫确认记录真的离开钉值才释放——命令可能
+# 失败/被拒（记录没动），此时撤销记账恢复重申，而不是让位给一条没发生的 cd。
+_released: Dict[str, str] = {}
+_cd_pending: set = set()
+
+# 显式换目录指纹：终端命令以 cd/pushd/Set-Location 开头或接在 &&/;/| 之后；
+# execute_code 里是 os.chdir( 或 %cd 魔法。命中即走让位流程（见 _released）。
+_CD_CMD_RE = re.compile(r"(?:^|[;&|]\s*)(?:cd|pushd|Set-Location)(?:\s|$)", re.IGNORECASE)
+_CODE_CHDIR_RE = re.compile(r"os\.chdir\s*\(|^\s*%cd\b", re.IGNORECASE | re.MULTILINE)
 
 # 原位写回自检哨兵（N34）：核心若改为返回副本，只报一条 error，不刷屏、不抛异常。
 _wb_alerted = False
@@ -90,12 +104,97 @@ _cwd_note_sent: Dict[str, str] = {}
 # 会话内的 cd 由 _resolve_command_cwd 在**更后一步**按 session_key 处理，不受影响。
 
 
-def _backend_is_local(ctx: Any) -> bool:
-    """仅 local 后端干预：docker/ssh 等后端里宿主路径不存在（terminal_tool 会消毒或
-    报 exit 125），钉了也是错的。ctx.get_config 只见本插件 settings 子树，读不到全局
-    terminal.backend；运行时的权威载体是 TERMINAL_ENV 环境变量（config→env 桥接产物）。"""
+_tg_probe: list = []  # [] 未探过 / [None] 不在进程内 / [module] 可用（热路径一次探测）
+
+
+def _tg_server() -> Any:
+    """带缓存地取 tui_gateway.server 模块引用。失败导入不进 sys.modules，
+    纯 CLI 进程里每次守卫都重试导入是热路径纯浪费，故只探一次（模块函数内
+    import 的风格保留，缓存的是结果）。"""
+    if not _tg_probe:
+        try:
+            from tui_gateway import server as _srv  # noqa: PLC0415 - 进程内才有
+            _tg_probe.append(_srv)
+        except Exception:  # noqa: BLE001
+            _tg_probe.append(None)
+    return _tg_probe[0]
+
+
+def _profile_backend(profile_home: Any) -> str:
+    """会话所绑 profile 的终端后端（local/docker/ssh/...）。复用宿主 tui_gateway 的
+    权威解析（session_workdir._bound_terminal_backend：命名 profile 读它自己的策略，
+    一个多路复用 gateway 里绝不把启动 profile 的后端漏进命名 profile）。
+    tui_gateway 不在进程内（纯 CLI）或解析失败 → 空串 = 无从得知。"""
+    try:
+        _srv = _tg_server()
+        fn = getattr(_srv, "_bound_terminal_backend", None) if _srv else None
+        if callable(fn):
+            return str(fn(profile_home) or "").strip().lower()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _launch_backend() -> str:
+    """启动进程（宿主本身）的终端后端：config→env 桥接产物 TERMINAL_ENV 优先，
+    落空补读 terminal.backend —— in-process gateway 不做该 env 桥接，纯读
+    TERMINAL_ENV 会把 docker 会话误判成 local（session_workdir._effective_terminal_backend
+    同款阶梯）。读不到一律空串（按 local 处理，与旧行为一致）。"""
     be = (os.environ.get("TERMINAL_ENV") or "").strip().lower()
-    return not be or be == "local"
+    if be:
+        return be
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly() or {}
+        term = cfg.get("terminal") if isinstance(cfg.get("terminal"), dict) else {}
+        return str((term or {}).get("backend") or "").strip().lower()
+    except Exception:  # noqa: BLE001 - 读不到配置不干预判断本身
+        return ""
+
+
+def _keys_profile_home(keys) -> Any:
+    """从本批会话键找 tui_gateway 活会话记录的 profile_home（无记录/无字段 → None，
+    即按启动 profile 解析）。_sessions 的真实键是 sid，记录里带 session_key 字段——
+    直取与线性扫描两形态都试（同 _session_record_for 的键阶梯）。"""
+    try:
+        _srv = _tg_server()
+        sessions = getattr(_srv, "_sessions", None) if _srv else None
+        if not isinstance(sessions, dict):
+            return None
+        if isinstance(keys, str):
+            keys = {keys}  # 单键直传（守卫路径）：否则迭代会逐字符拆解
+        for key in keys:
+            k = str(key)
+            bare = k.split(":", 1)[1] if k.startswith("session:") else k
+            rec = sessions.get(bare) or sessions.get(k)
+            if rec is None:
+                for s in sessions.values():
+                    if isinstance(s, dict) and str(s.get("session_key") or "") in (k, bare):
+                        rec = s
+                        break
+            if isinstance(rec, dict) and rec.get("profile_home"):
+                return rec.get("profile_home")
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _backend_is_local_for(keys) -> bool:
+    """审计修复 (b) 2026-11-29：所有写入口共享的**按会话**本地后端判断。
+    一个 gateway 进程多路复用多种 profile/后端（会话后端≠进程后端）时，进程级
+    TERMINAL_ENV 会误报 local，把宿主路径钉进 ssh/docker 会话（terminal_tool
+    消毒或 exit 126/125，钉了必错）。优先解析会话所绑 profile 的后端；
+    tui_gateway 不在（纯 CLI 进程）时才退回进程后端。"""
+    be = _profile_backend(_keys_profile_home(keys))
+    if be:
+        return be == "local"
+    return _launch_backend() in ("", "local")
+
+
+def _launch_backend_is_local() -> bool:
+    """on_session_start 的起点闸门：会话记录可能尚未注册（钩子跑在宿主之前），
+    此时只有进程后端可用；随后 _apply 会按解析到的会话键复核并让位。"""
+    return _launch_backend() in ("", "local")
 
 
 def _surface(ctx_platform: str = "", module_hint: str = "") -> str:
@@ -295,7 +394,7 @@ def _verify_inplace_writeback(key: str, target: str) -> None:
     )
 
 
-def _apply(keys, cwd: Path) -> None:
+def _apply(keys, cwd: Path, force: bool = False) -> Optional[str]:
     """把这些会话键的默认目录钉到 *cwd*。双载体（理由见模块 docstring）：
     - ``record_session_cwd``：terminal 的 ``get_session_cwd(task_id)`` 档 +
       execute_code 子内核 ladder 第一站（code_execution_env.py:262；v0.23.1 在 :297）；
@@ -308,12 +407,24 @@ def _apply(keys, cwd: Path) -> None:
     （原位改即生效；v0.21.3 注释在 :447，v0.23.1 本体 :615-630 docstring）。key 需 raw 与
     collapse 两形态各查一次。显式工作区保护：会话记录 explicit_cwd 为真 → 整键放弃
     （见 _is_explicit_workspace）。原位写回是否真落地由 _verify_inplace_writeback 回读。
+
+    审计修复 2026-11-29（所有写入口共用本函数，判定只此一份）：
+    - (b) 按会话复核本地后端：会话绑到 ssh/docker 等远端后端时拒绝钉宿主路径，
+      不再只信进程级 TERMINAL_ENV（多路复用 gateway 里进程后端 ≠ 会话后端）；
+    - (c) force=False（自动路径：会话起点钉默认、守卫重申）遇 _released 键让位——
+      会话已显式换目录，本会话不再重申自动值；force=True（/terminal-cwd 与
+      terminal_cwd 工具的显式切换）按用户意图接管，清除让位状态；
+    - (c) 拒写时返回人话原因而不是静默 return，调用方负责如实反馈。
     """
     if isinstance(keys, str):
         keys = {keys}
     keys = {str(k) for k in keys if str(k or "").strip()}
-    if not keys or not cwd.is_dir():
-        return
+    if not keys:
+        return None
+    if not cwd.is_dir():
+        return f"目标目录不存在或已失效 → {cwd}"
+    if not _backend_is_local_for(keys):
+        return "该会话绑定非 local 终端后端（宿主路径在远端不存在），不钉目录"
     target = str(cwd)
     from tools.terminal_tool import record_session_cwd, resolve_task_overrides
 
@@ -323,7 +434,19 @@ def _apply(keys, cwd: Path) -> None:
         def _resolve_container_task_id(k):  # pragma: no cover - 老版本兜底
             return k
 
-    for key in keys:
+    with _pin_lock:
+        live = {k for k in keys if force or k not in _released}
+        if force:
+            for k in keys:
+                _released.pop(k, None)
+                _cd_pending.discard(k)
+    skipped = keys - live
+    if skipped and not force:
+        logger.debug("%s: keys %s released by an explicit cd; not re-asserting", PLUGIN_ID, sorted(skipped))
+    if not live:
+        return None  # 自动路径全部让位（force 路径 live==keys，不可能到这里）
+    protected_keys = set()
+    for key in live:
         protected = False
         for lk in {key, str(_resolve_container_task_id(key))}:
             if _is_explicit_workspace(lk):
@@ -342,11 +465,16 @@ def _apply(keys, cwd: Path) -> None:
                 # N34 哨兵：第一次真实写回后立刻回读，核心改返副本时这里留下 error。
                 _verify_inplace_writeback(lk, target)
         if protected:
+            protected_keys.add(key)
             logger.debug("%s: key %s owns an explicit session workspace; leaving it alone", PLUGIN_ID, key)
             continue
         record_session_cwd(key, target)
         with _pin_lock:
             _pinned[key] = target
+    if protected_keys and protected_keys == live and force:
+        return ("该会话有宿主登记的显式工作区（explicit_cwd），本插件按红线不覆盖；"
+                f"如需切换请用宿主的工作区选择器（钉值 {target} 未写入）")
+    return None
 
 
 def _cli_ref_session_key() -> str:
@@ -379,8 +507,12 @@ def _session_key(task_id: str = "") -> str:
 def _make_on_session_start(ctx: Any) -> Callable[..., None]:
     def _on_session_start(session_id: str = "", platform: str = "", task_id: str = "", **_: Any) -> None:
         try:
-            if not _backend_is_local(ctx):
-                return  # docker/ssh 等远端后端：宿主路径注进去只会触发消毒/报错，不干预
+            # 审计修复 (a)：默认值只在会话尚无显式目录时生效。会话已有宿主登记的
+            # explicit_cwd（桌面挑选/恢复的工作区）或已记录的换目录状态 → 让位，
+            # 起点钉值不得压过用户/宿主已定的目录。
+            if not _launch_backend_is_local():
+                return  # 进程后端非 local：宿主路径注进去只会触发消毒/报错，不干预
+                        # （会话级复核在 _apply 里，按解析到的键再判一次）
             surface = _surface(platform)
             target = _surface_default_dir(ctx, surface)
             if target is None:
@@ -389,7 +521,18 @@ def _make_on_session_start(ctx: Any) -> Callable[..., None]:
             # 用审批 contextvar（terminal_tool.py:1229 → v0.23.1 :1528-1530）。轮内两者
             # 通常同源，但不赌——都钉。
             keys = {_session_key(session_id), str(task_id or session_id or "")}
-            _apply(keys, target)
+            if any(_is_explicit_workspace(k) for k in keys):
+                logger.info("%s: session %s already owns an explicit workspace; default not applied",
+                            PLUGIN_ID, sorted(keys))
+                return
+            with _pin_lock:
+                already = any(k in _pinned or k in _released for k in keys)
+            if already:
+                return  # 会话已有状态（重入/重注册）：显式 cd 让位状态与既有钉值不被起点改写
+            err = _apply(keys, target)
+            if err:
+                logger.info("%s: on_session_start not applied: %s", PLUGIN_ID, err)
+                return
             logger.info("%s: pinned %s (%s) cwd -> %s", PLUGIN_ID, sorted(keys), surface, target)
         except Exception as exc:  # noqa: BLE001 - 绝不让钩子砸穿会话
             logger.warning("%s: on_session_start failed: %s", PLUGIN_ID, exc)
@@ -403,8 +546,15 @@ def _make_pre_tool_call(ctx: Any) -> Callable[..., Any]:
     register_task_env_overrides，把我们 on_session_start 钉的值冲回“进程级默认”。
     这里在每次 terminal/execute_code 前查一次 dict（O(1)），发现值漂移就补写。
     只补 _pinned 里存在的 key —— 未被本插件管理的会话零开销直通。
+
+    审计修复 (c) 2026-11-29：漂移有两种，只修宿主冲值那一种。
+    - 宿主冲值：记录==钉值、overrides 带回启动目录 → 补写 overrides（旧逻辑）。
+    - 用户显式换目录：本次调用带 cd 指纹，或记录已离开钉值且此前记过 cd →
+      键进 _released，本会话不再重申自动目录（记录是上条命令的真实落点，
+      重申会把合法 cd 改回初始值）。cd 命令可能失败没挪动记录，故先入
+      _cd_pending、下一轮确认记录真的离开钉值才释放；没挪动则本轮照旧补写。
     """
-    def _guard(tool_name: str = "", task_id: str = "", **_: Any) -> None:
+    def _guard(tool_name: str = "", task_id: str = "", args: Any = None, **_: Any) -> None:
         if tool_name not in {"terminal", "execute_code"}:
             return None
         try:
@@ -413,20 +563,61 @@ def _make_pre_tool_call(ctx: Any) -> Callable[..., Any]:
                     return None
                 key = _session_key(task_id)
                 want = _pinned.get(key)
+                released = key in _released
             if not want:
                 return None
+            # (c) 已让位给显式 cd：不再重申。
+            if released:
+                return None
+            # (b) 重申也按会话复核后端：会话中途绑到远端 profile 时自动值不再适用。
+            if not _backend_is_local_for(key):
+                return None
             from tools.terminal_tool import get_session_cwd, resolve_task_overrides
-            if get_session_cwd(key) == want:
-                try:
-                    ov = resolve_task_overrides(key)
-                except Exception:  # noqa: BLE001
-                    ov = None
-                # 只看值：桌面 _register_session_cwd 冲值后 overrides 带着
-                # 启动目录回来（无论 source 是 "process" 还是 "session"），
-                # 只要 cwd 不等于 want 就构成压制，必须补写。
-                if isinstance(ov, dict) and ov.get("cwd") == want:
-                    return None  # 记录在位且无压制 → 无需动作
-            _apply(key, Path(want))
+            recorded = get_session_cwd(key)
+            try:
+                ov = resolve_task_overrides(key)
+            except Exception:  # noqa: BLE001
+                ov = None
+            # 只看值：桌面 _register_session_cwd 冲值后 overrides 带着
+            # 启动目录回来（无论 source 是 "process" 还是 "session"）。
+            ov_cwd = str(ov.get("cwd") or "") if isinstance(ov, dict) else ""
+            no_carrier = not isinstance(ov, dict) or not ov  # 空 dict/None = 无注册记录
+            with _pin_lock:
+                pending = key in _cd_pending  # 上轮 cd 的记账（本轮先读后写）
+            cd_now = False
+            if isinstance(args, dict):
+                probe = str(args.get("command") or args.get("code") or "")
+                cd_now = bool((_CD_CMD_RE.search(probe) if tool_name == "terminal"
+                               else _CODE_CHDIR_RE.search(probe)))
+            # 让位判据（记录已离开钉值，且漂移不是宿主冲值）：
+            #  - 上轮记过 cd（本轮命令自己带 cd 指纹不算：命令还没执行，
+            #    记录挪走必是**之前**的动作，故 cd_now 只记账不判让位）；或
+            #  - 载体证据：overrides 仍停在钉值（宿主 _register_session_cwd 冲值时
+            #    两载体同写，绝不会出现"记录≠钉值、overrides==钉值"），或 overrides
+            #    根本没注册（local 后端的宿主冲值必经 register_task_env_overrides）。
+            #    这两种组合只有真实 cd/换目录能造成。
+            left = bool(recorded) and not _same_cwd(recorded, want)
+            if left and (pending or ov_cwd == want or no_carrier):
+                with _pin_lock:
+                    _cd_pending.discard(key)
+                    _released[key] = str(recorded)
+                logger.info("%s: key %s cd-ed to %s; auto-pin stands down for this session",
+                            PLUGIN_ID, key, recorded)
+                return None
+            if pending:
+                # 上轮 cd 未兑现（命令失败/被拒，记录还在钉值上）：撤销记账，恢复守护。
+                with _pin_lock:
+                    _cd_pending.discard(key)
+            if cd_now:
+                with _pin_lock:
+                    _cd_pending.add(key)
+            if (recorded == want or (recorded and _same_cwd(recorded, want))) and ov_cwd == want:
+                return None  # 双载体在位 → 无需动作
+            err = _apply(key, Path(want))
+            if err:
+                # 审计修复 (c)：重申被拒（目录失效/后端漂移）不留静默——便签与钉值
+                # 都该知道自动目录已经不成立，日志是唯一可观测面（钩子不能改结果）。
+                logger.info("%s: re-assert skipped for key %s: %s", PLUGIN_ID, key, err)
         except Exception as exc:  # noqa: BLE001
             logger.debug("%s: pre_tool_call re-assert failed: %s", PLUGIN_ID, exc)
         return None
@@ -448,9 +639,12 @@ def _make_pre_llm_call(ctx: Any) -> Callable[..., Any]:
     def _note(*, task_id: str = "", conversation_history: Any = None, **_: Any) -> Any:
         try:
             with _pin_lock:
-                want = _pinned.get(_session_key(task_id))
-            if not want:
-                return None  # 本插件未接管该会话 → 无漂移可言
+                key = _session_key(task_id)
+                want = _pinned.get(key)
+                # 审计修复 (c)：会话已让位给显式 cd → 便签不能说"命令均以钉值为准"，
+                # 那正是把用户合法 cd 改回初始值的提示词版本。
+                if not want or key in _released:
+                    return None  # 本插件未接管（或已让位）该会话 → 无漂移可言
             from agent.runtime_cwd import resolve_agent_cwd
             prompt_cwd = resolve_agent_cwd()
             if not prompt_cwd or _same_cwd(prompt_cwd, want):
@@ -544,6 +738,11 @@ def _effective_cwd_report(key: str, surface: str) -> str:
         parts.append(f"会话内 cd 状态: {rec}")
     pinned = _pinned.get(key)
     parts.append(f"smart-terminal-cwd 钉值: {pinned or '无'}")
+    with _pin_lock:
+        released_by = _released.get(key)
+    if released_by:
+        parts.append(f"已让位给会话内显式换目录 → {released_by}（本会话不再重申自动值；"
+                     "如需重新接管用 /terminal-cwd <路径>）")
     try:
         from agent.runtime_cwd import resolve_agent_cwd
         pcwd = str(resolve_agent_cwd())
@@ -571,7 +770,11 @@ def _set_session_cwd(raw_path: str, task_id: str = "") -> str:
     if p is None:
         return f"[{PLUGIN_ID}] 拒绝：目录不存在或无法解析 → {raw_path!r}（本工具不创建目录，请用真实存在的路径）"
     key = _session_key(task_id)
-    _apply(key, p)
+    # 显式切换按用户意图执行（force：覆盖 cd 让位状态、清掉 pending 记账），
+    # 拒写原因由 _apply 如实带回，不静默。
+    err = _apply(key, p, force=True)
+    if err:
+        return f"[{PLUGIN_ID}] 切换失败：{err}"
     return f"[{PLUGIN_ID}] 会话 {key} 的默认终端目录已切换 → {p}"
 
 
@@ -579,9 +782,11 @@ def _clear_session_cwd(task_id: str = "") -> str:
     key = _session_key(task_id)
     with _pin_lock:
         had = _pinned.pop(key, None)
-    if had is None:
+        released = _released.pop(key, None)
+        _cd_pending.discard(key)
+    if had is None and released is None:
         return f"[{PLUGIN_ID}] 会话 {key} 没有本插件的钉值，无需清除（已生效的会话记录/overrides 保持原样）。"
-    return (f"[{PLUGIN_ID}] 已停止接管会话 {key}（原钉值 {had}）。"
+    return (f"[{PLUGIN_ID}] 已停止接管会话 {key}（原钉值 {had or released}）。"
             "注意：本会话内已写入的会话记录不会回退；新开会话将按表面配置重新接管。")
 
 
@@ -656,6 +861,10 @@ def _tool_handler(args: Dict[str, Any], task_id: str = "", **_: Any) -> str:
             msg = _effective_cwd_report(_session_key(task_id), _surface())
         else:
             msg = _set_session_cwd(path, task_id)
+        # 审计修复 (c)：切换被拒（目录失效/后端不符/宿主显式工作区）如实 ok:false，
+        # 不静默报成功。
+        if msg.startswith(f"[{PLUGIN_ID}] 切换失败") or msg.startswith(f"[{PLUGIN_ID}] 拒绝"):
+            return json.dumps({"ok": False, "detail": msg}, ensure_ascii=False)
         return json.dumps({"ok": True, "detail": msg}, ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001 - 工具层错误以结构化返回，不抛出
         return json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)

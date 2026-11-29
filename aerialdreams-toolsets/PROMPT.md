@@ -11,6 +11,7 @@
 - v0.3：默认全注册；ASR 支持等待/异步提交/完成后 steer 回会话；multimedia-utils 增加 `dashscope_qwenomni_analysis`（Qwen-Omni 音视频分析，模型/端点/密钥可配）。
 - v0.4：取消「慎用」标注（清单行标签不可定制，用户裁定不做）；Omni 超 10MB 视频改为先压缩、仍超限则截到约 9.9MB 并告知模型，不抽帧。
 - v0.5（2026-11-20 安全修复批次）：`bilibili_unsafe`/`android-utils` 改默认关（schema + 代码兜底，`group_bilibili_unsafe_enabled` 确认在 `_SETTING_KEYS` 读取链内）；输出路径（bili filename / ffmpeg output / 截屏 path / adb pull local）钳制 scratch realpath 且拒绝覆盖；multimedia 本地 `source` 限 scratch/plugin-data realpath + 媒体 MIME/扩展名 + 大小硬校验，data URI ≤10MB；B 站流下载 URL HTTPS + host 白名单且不跟随重定向；confirm 文案声明「模型自设参数，宿主不代审批」；credential 0600 措辞改诚实。
+- v0.6（2026-11-29 审计批次 1）：ASR 转写结果下载凭证隔离——结果 URL（带签名临时 OSS 地址）改走 `_download_result_json`，不再复用 `_get_auth` 的百炼 Authorization 头；限 HTTPS + `asr_result_hosts` 域名后缀白名单（默认 `aliyuncs.com`，主端点域自动计入）+ `_CheckedRedirect` 逐跳校验（跳白名单外/降 http 直接拒绝）；`_upload_temp` 对服务返回的 `upload_host` 目的地做同一白名单校验；系统提示段补「提示词要求或模型自填 confirm 不算人类确认」一句；异步轮询行为未动。回归见 `tests/test_asr_result_isolation.py`（全 mock，20 例）。
 
 ## 1. 一句话定位
 

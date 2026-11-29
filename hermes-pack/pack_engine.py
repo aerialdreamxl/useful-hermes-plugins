@@ -182,9 +182,56 @@ def _is_link_or_junction(path: Path) -> bool:
     return os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path)
 
 
+# ── 敏感命中告警（2026-11-29 审计）──
+# 黑名单语义的另一面：没点名的都进包。memories/MEMORY.md、memories/USER.md
+# 这类 Markdown 记忆和 environments/ 不在默认排除内（只有 *.db 记忆库被杀）。
+# 预演/打包时把这些具体列出来给人过目——告警不改行为，只让人看见。
+SENSITIVE_DIRS = ("memories/", "environments/")
+# 单词边界匹配，避免 keyboard/monkey 这类假阳性；这是告警清单，不是排除规则。
+SENSITIVE_WORD_RE = re.compile(
+    r"(^|[^a-z0-9])(key|keys|token|tokens|secret|secrets|password|passwd|credential|credentials|apikey|api_key)([^a-z0-9]|$)")
+DB_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm")
+
+
+def sensitive_rels(rels):
+    """把收录清单切成三组：(记忆/可再生环境命中, 密钥字样命中, 数据库命中)。"""
+    mem_env, keyword, dbs = [], [], []
+    for rel in rels:
+        low = rel.lower()
+        if low.startswith(SENSITIVE_DIRS):
+            mem_env.append(rel)
+        if SENSITIVE_WORD_RE.search(low):
+            keyword.append(rel)
+        if low.endswith(DB_SUFFIXES):
+            dbs.append(rel)
+    return mem_env, keyword, dbs
+
+
+def report_sensitive(rels, will_pack: bool):
+    """打印具体敏感收录项（预演/打包共用），零命中时一个字不多说。"""
+    mem_env, keyword, dbs = sensitive_rels(rels)
+    if not (mem_env or keyword or dbs):
+        return
+    tag = "即将进包" if will_pack else "将被收录"
+    if mem_env or keyword:
+        print(f"[hermes-pack] 敏感命中告警（默认黑名单不排除，{tag}，分享前请人工核对包内容）：")
+    for label, hits in (("记忆/可再生环境", mem_env), ("密钥字样路径", keyword)):
+        if not hits:
+            continue
+        print(f"    [{label}] {len(hits)} 项:")
+        for r in sorted(hits)[:30]:
+            print(f"      - {r}")
+        if len(hits) > 30:
+            print(f"      ...+{len(hits) - 30}")
+    if dbs:
+        print(f"[hermes-pack] 检测到 {len(dbs)} 个 SQLite 库随包进 zip（示例 {sorted(dbs)[0]}）。")
+        print("[hermes-pack]   涉活跃数据库时，优先用宿主 `hermes backup` 的一致性快照（热拷 WAL 可能撕裂）；本工具仅提示，不改行为。")
+
+
 def collect(home: Path, bl: Blacklist, out_path: Path):
-    """遍历 home，黑名单剪枝。返回 (files, skipped_dirs, total_bytes)。"""
-    files, skipped = [], []
+    """遍历 home，黑名单剪枝。返回 (files, skipped_dirs, total_bytes, unreadable)。
+    unreadable：扫描期 lstat 就读不到的相对路径（缺项，影响退出码）。"""
+    files, skipped, unreadable = [], [], []
     total = 0
     out_resolved = out_path.resolve() if out_path else None
     for dirpath, dirnames, filenames in os.walk(home, topdown=True, followlinks=False):
@@ -223,8 +270,10 @@ def collect(home: Path, bl: Blacklist, out_path: Path):
                 total += st.st_size
                 files.append(f)
             except OSError:
+                # 扫描期就读不到：这是缺项，不能只进 skipped 计数——要影响退出码
+                unreadable.append(rel)
                 skipped.append(rel + " (stat 失败)")
-    return files, skipped, total
+    return files, skipped, total, unreadable
 
 
 def package_main(args) -> int:
@@ -280,7 +329,7 @@ def package_main(args) -> int:
         print(f"[hermes-pack] 提示：{why}，忽略。")
 
     t0 = time.time()
-    files, skipped, total_bytes = collect(home, bl, out_path if not args.dry_run else None)
+    files, skipped, total_bytes, unreadable = collect(home, bl, out_path if not args.dry_run else None)
     scan_s = time.time() - t0
 
     print(f"[hermes-pack] home   = {home}")
@@ -294,6 +343,14 @@ def package_main(args) -> int:
             print(f"    ...+{len(dirs_skipped)-25}")
 
     if args.dry_run:
+        # 预演要给具体收录项清单，不只计数（审计 2026-11-29）：先敏感告警，再全量清单。
+        report_sensitive((_rel(f, home) for f in files), will_pack=False)
+        rels = sorted(_rel(f, home) for f in files)
+        print(f"[hermes-pack] 预演收录清单（{len(rels)} 项）:")
+        for r in rels[:200]:
+            print(f"    + {r}")
+        if len(rels) > 200:
+            print(f"    ...+{len(rels) - 200} 项未列出")
         print("[hermes-pack] dry-run 结束，未写任何文件。")
         return 0
 
@@ -310,47 +367,63 @@ def package_main(args) -> int:
         print(f"[hermes-pack] 目标不可写: {out_path}（{exc}）")
         return 2
     mode = zipfile.ZIP_STORED if args.store else zipfile.ZIP_DEFLATED
-    manifest = {
-        "tool": "hermes-pack", "pack_version": 1,
-        "source_home": str(home), "hostname": socket.gethostname(),
-        "os": os.name, "python": sys.version.split()[0],
-        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "file_count": len(files), "raw_bytes": total_bytes,
-        "gateway_was_running": bool(running),
-        "include_secrets": bool(args.include_secrets),
-        "no_default_excludes": bool(args.no_default_excludes),
-    }
+    # 敏感命中告警：默认黑名单不排除 memories/、environments/，这里把具体进包项列出来（审计 2026-11-29）
+    report_sensitive((_rel(f, home) for f in files), will_pack=True)
     written = 0
     vanished = 0
+    written_rels = []  # 清单只记真正写进 zip 的条目，不是预定集合（审计 2026-11-29）
+    missing_rels = []
     t1 = time.time()
     with reserved, zipfile.ZipFile(reserved, "w", mode, allowZip64=True, compresslevel=6 if mode == zipfile.ZIP_DEFLATED else None) as zf:
-        zf.writestr("_hermes-pack-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for f in files:
             try:
                 st = os.lstat(f)
                 if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
                     vanished += 1
+                    missing_rels.append(_rel(f, home))
                     if vanished <= 10:
                         print(f"  [跳过] {f.name}: 链接（写入前复查）")
                     continue
                 zf.write(f, _rel(f, home))
             except (FileNotFoundError, zipfile.BadZipFile) as exc:
                 # 扫描与写入之间文件消失/被重写（临时件轮换、SQLite checkpoint）。
-                # 个别文件蒸发不构成损坏——计数继续，别拖垮整包。
+                # 个别文件蒸发不构成损坏——计数继续，别拖垮整包。但缺项要进清单与退出码。
                 vanished += 1
+                missing_rels.append(_rel(f, home))
                 if vanished <= 10:
                     print(f"  [跳过] {f.name}: {type(exc).__name__}（竞态蒸发）")
                 continue
             except OSError as exc:
                 # 占用/权限/尺寸中途变化：同样计数跳过，不拖垮整包
                 vanished += 1
+                missing_rels.append(_rel(f, home))
                 if vanished <= 10:
                     print(f"  [跳过] {f.name}: {exc}")
                 continue
             written += 1
+            written_rels.append(_rel(f, home))
             if written % 2000 == 0:
                 pct = written / max(1, len(files)) * 100
                 print(f"  ... {written}/{len(files)} ({pct:.0f}%) {f.name}")
+        # 清单在写入循环之后生成：file_count 与实际条目对齐（审计 2026-11-29）
+        manifest = {
+            "tool": "hermes-pack", "pack_version": 1,
+            "source_home": str(home), "hostname": socket.gethostname(),
+            "os": os.name, "python": sys.version.split()[0],
+            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "file_count": written, "raw_bytes": total_bytes,
+            "gateway_was_running": bool(running),
+            "include_secrets": bool(args.include_secrets),
+            "no_default_excludes": bool(args.no_default_excludes),
+            "missing_count": vanished + len(unreadable),
+            "missing_sample": (unreadable + missing_rels)[:20],
+            "entries": written_rels,
+        }
+        zf.writestr("_hermes-pack-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    if unreadable:
+        print(f"[hermes-pack] 扫描期读失败 {len(unreadable)} 项（清单 missing_sample 前 20 条）：")
+        for r in unreadable[:10]:
+            print(f"  [缺项] {r}")
     if vanished:
         print(f"[hermes-pack] 竞态跳过 {vanished} 个文件（gateway 在跑时属预期；正式打包请先停服务）")
     zip_bytes = out_path.stat().st_size
@@ -359,4 +432,8 @@ def package_main(args) -> int:
     print(f"[hermes-pack] [OK] {out_path}")
     print(f"[hermes-pack]   {written+1} 条目 / {zip_bytes/1073741824:.2f} GB（压缩率 {ratio:.0f}%），扫描 {scan_s:.0f}s + 写入 {dur:.0f}s")
     print(f"[hermes-pack]   恢复端：解压到目标机 HERMES_HOME 后先跑 environment-migration-remap（.env/config.yaml 绝对路径重映射），再启动 Hermes。")
+    if missing_rels or unreadable:
+        # 缺项不再静默成功（审计 2026-11-29）：包是完整的，但内容有洞，退出码 4 让脚本能裁定。
+        print(f"[hermes-pack] 注意：{len(missing_rels) + len(unreadable)} 个收录项未进包（见上），退出码 4。")
+        return 4
     return 0

@@ -133,6 +133,7 @@ class Supervisor:
         import sys
         self.bus_dir.mkdir(parents=True, exist_ok=True)
         keep = ("PATH", "SYSTEMROOT", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "COMSPEC")
+        approval_block = self.approval_meta_fn() or {}
         meta = {
             "gateway_pid": os.getpid(),
             "spawn_token": self.spawn_token,
@@ -146,7 +147,11 @@ class Supervisor:
             "restart_cmd": [sys.executable, "-m", "hermes_cli.main", "gateway", "restart"],
             "stop_cmd": [sys.executable, "-m", "hermes_cli.main", "gateway", "stop"],
             "cwd": str(self.repo),
-            "approval": self.approval_meta_fn(),
+            "approval": approval_block,
+            # audit2026-1 层级统一：approval_host.worker_meta 返回 {"approval_endpoint":...}
+            # 落在 approval 子块里，而 worker 弹窗按顶层读取。宿主侧同写两处（顶层镜像），
+            # worker 侧「approval 子块优先、顶层回退」——新旧 meta 都能取到端点。
+            "approval_endpoint": str(approval_block.get("approval_endpoint") or ""),
             "env": {**{k: v for k, v in os.environ.items() if k in keep},
                     "PYTHONPATH": str(self.repo)},
         }

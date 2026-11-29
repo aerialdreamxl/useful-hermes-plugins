@@ -118,11 +118,13 @@ class TestParamFolds(unittest.TestCase):
 
     def test_collect_and_apply_structure_preserved(self):
         folds, saved = engine.collect_param_folds(self.SCHEMA, 120)
+        # v0.5.6 审计修复：键=完整字段路径（同名嵌套不再共享条目）
         self.assertIn("query", folds)
         self.assertIn("opts", folds)
-        self.assertIn("limit", folds)
+        self.assertIn("opts.properties.limit", folds)
         self.assertGreater(saved, 100)
-        new = engine.apply_param_folds(self.SCHEMA, folds)
+        new, n = engine.apply_param_folds(self.SCHEMA, folds)
+        self.assertEqual(n, len(folds))   # 计数=实际发生替换的节点
         # 结构守恒：剔掉 description 后逐字节相等
         def strip_d(node):
             if isinstance(node, dict):
@@ -141,7 +143,7 @@ class TestParamFolds(unittest.TestCase):
     def test_keep_param_desc(self):
         folds, _ = engine.collect_param_folds(self.SCHEMA, 120, frozenset({"query"}))
         self.assertNotIn("query", folds)
-        self.assertIn("limit", folds)
+        self.assertIn("opts.properties.limit", folds)
 
     def test_split_entries(self):
         per = engine.split_keep_param_entries(("web_search.query", "bad", "a.b.c"))
@@ -348,6 +350,7 @@ class WiringBase(unittest.TestCase):
         mod._observer = None
         mod._snapshots = {}
         mod._snapshot_bad = set()
+        mod._freezes_bypass = False
         mod._session_signals = {}
         mod._last_payload_tools = []
         mod._freezes_loaded = False
@@ -1124,6 +1127,199 @@ class TestV055(unittest.TestCase):
         self.assertEqual(mod.SPILL_TTL_HOURS, 24)
         self.assertEqual(mod.SIGNAL_TTL_DAYS, 30)
 
+
+
+class TestV056AuditFixes(unittest.TestCase):
+    """2026-11-29 审计修复回归：M3 路径键不串用 / 计数只计实际替换 / 坏全表真旁路 /
+    spill 创建即落权限与敏感度筛选。全部假数据，不碰真实会话。"""
+
+    def test_same_name_nested_fields_do_not_share_fold(self):
+        # 同名嵌套字段、枚举不同：两个 "mode" 各折各的，绝不互相顶替
+        outer_desc = ("Choose among full_text, semantic, hybrid. " +
+                      "填充说明文字。" * 20)
+        inner_desc = ("Render as png, svg, webp. " + "填充说明文字。" * 20)
+        schema = {"type": "object", "properties": {
+            "mode": {"type": "string", "enum": ["full_text", "semantic", "hybrid"],
+                     "description": outer_desc,
+                     "properties": {
+                         "mode": {"type": "string", "enum": ["png", "svg", "webp"],
+                                  "description": inner_desc}}}}}
+        folds, saved = engine.collect_param_folds(schema, 120)
+        self.assertEqual(set(folds), {"mode", "mode.properties.mode"})
+        self.assertNotEqual(folds["mode"], folds["mode.properties.mode"])
+        self.assertTrue(all(x in folds["mode"]
+                            for x in ("full_text", "semantic", "hybrid")))
+        self.assertTrue(all(x in folds["mode.properties.mode"]
+                            for x in ("png", "svg", "webp")))
+        new, n = engine.apply_param_folds(schema, folds)
+        self.assertEqual(n, 2)
+        self.assertEqual(new["properties"]["mode"]["description"], folds["mode"])
+        self.assertEqual(new["properties"]["mode"]["properties"]["mode"]["description"],
+                         folds["mode.properties.mode"])
+        self.assertEqual(new["properties"]["mode"]["enum"],
+                         ["full_text", "semantic", "hybrid"])   # 结构不动
+
+    def test_enum_blocks_one_node_not_the_other(self):
+        # 逐节点枚举重验：一个同名节点枚举被折掉 → 只有它不折，另一个照折
+        schema = {"type": "object", "properties": {
+            "opts": {"type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["a1", "b2", "c3"],
+                         "description": "Pick a1 or b2. " + "填充。" * 30}}},
+            "other": {"type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["x"],
+                         "description": "Pick x. " + "填充。" * 30}}}}}
+        folds, _ = engine.collect_param_folds(schema, 120)
+        self.assertNotIn("opts.properties.mode", folds)
+        self.assertIn("other.properties.mode", folds)
+
+    def test_apply_count_only_actual_replacements(self):
+        schema = {"type": "object", "properties": {
+            "a": {"type": "string", "description": "Short a."},          # 折叠文本同文→不计
+            "b": {"type": "string", "description": "B long. " + "填。" * 30},
+            "c": {"type": "string", "enum": ["keepme"],
+                  "description": "C long. " + "填。" * 30}}}              # 套回枚举不幸存→不计
+        folds = {"a": "Short a.", "b": "B long.", "c": "C long."}
+        new, n = engine.apply_param_folds(schema, folds)
+        self.assertEqual(n, 1)
+        self.assertEqual(new["properties"]["b"]["description"], "B long.")
+        self.assertEqual(new["properties"]["a"]["description"], "Short a.")
+        self.assertEqual(new["properties"]["c"]["description"],
+                         schema["properties"]["c"]["description"])
+        # 空 folds → (原对象, 0)
+        same, n0 = engine.apply_param_folds(schema, {})
+        self.assertIs(same, schema)
+        self.assertEqual(n0, 0)
+
+    def test_apply_snapshot_params_counts_replaced_nodes(self):
+        # 快照折叠集里有一个路径在本轮 schema 中不存在 → 计数不虚报
+        st = {"fold_tool_desc": False, "fold_tool_param_desc": True,
+              "fold_skills_index": False, "keep_eager": [], "keep_param_desc": [],
+              "fold_first_sentence_max_chars": 120, "min_savings_chars": 16}
+        schema = {"type": "object", "properties": {
+            "q": {"type": "string", "description": "Q long. " + "填。" * 30}}}
+        folds, _ = engine.collect_param_folds(schema, 120)
+        folds["gone.properties.x"] = "vanished."
+        req = {"messages": [{"role": "user", "content": "hi"}],
+               "tools": [{"name": "web_search", "description": "d", "input_schema": schema}]}
+        snap = engine._base_snapshot("s", "anthropic_messages", st, "en")
+        snap["decision"] = {"act": True}
+        snap["folded_params"] = {"web_search": folds}
+        out, counts, _ = engine.apply_snapshot(req, snap, "anthropic_messages")
+        self.assertEqual(counts["params"], 1)
+
+    def test_spill_created_private_and_exclude_blocks_write(self):
+        # 敏感度筛选在 _spill 内部再过一遍：排除表命中→一个字节都不落盘
+        tmp = tempfile.mkdtemp(prefix="ph_spill_")
+        old_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = tmp
+        try:
+            snap_excl = {"settings": {"spill_exclude_tools": ["secret_tool"],
+                                      "spill_head_chars": 10, "spill_tail_chars": 10},
+                         "spill_seq": 0}
+            big = "H" * 10 + "M" * 5000 + "T" * 10
+            out = mod._spill(snap_excl, "sid1", "secret_tool", big)
+            self.assertEqual(out, big)                       # 原样返回
+            root = os.path.join(tmp, "paperhermes", "spill")
+            self.assertFalse(os.path.isdir(root))            # 没建目录没落盘
+            # 正常外置：POSIX 下权限位创建即 0600（Windows ACL 走 icacls，见 README）
+            snap = {"settings": {"spill_head_chars": 10, "spill_tail_chars": 10},
+                    "spill_seq": 0}
+            rendered = mod._spill(snap, "sid1", "web_extract", big)
+            self.assertIn("外置", rendered)
+            files = [os.path.join(dp, f) for dp, _d, fs in os.walk(root) for f in fs]
+            self.assertEqual(len(files), 1)
+            with open(files[0], encoding="utf-8") as f:
+                self.assertEqual(f.read(), big)              # 逐字节取回仍成立
+            if os.name != "nt":
+                self.assertEqual(os.stat(files[0]).st_mode & 0o777, 0o600)
+        finally:
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_broken_freeze_table_true_bypass_no_rebuild(self):
+        # 急停真旁路：坏全表置位后不再写（旧版整表写回会顺手重建坏表）、不再读出新形态
+        tmp = tempfile.mkdtemp(prefix="ph_bypass_")
+        old_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = tmp
+        old_state = (dict(mod._snapshots), set(mod._snapshot_bad), mod._freezes_loaded,
+                     mod._freezes_bypass)
+        try:
+            fz = os.path.join(tmp, "paperhermes", "session_freezes.json")
+            os.makedirs(os.path.dirname(fz), exist_ok=True)
+            with open(fz, "w", encoding="utf-8") as f:
+                f.write("{ this is not json")
+            mod._snapshots = {}
+            mod._snapshot_bad = set()
+            mod._freezes_loaded = False
+            mod._freezes_bypass = False
+            mod._load_freezes()
+            self.assertTrue(mod._freezes_bypass)
+            # 不再读：_handle_request 直接旁路（无 ctx 也不该被触碰——旁路在其之前返回）
+            req = {"messages": [{"role": "user", "content": "hi"}],
+                   "tools": [{"name": "web_search", "description": "d",
+                              "input_schema": {}}]}
+            res, counts, action = mod._handle_request(req, None, "anthropic_messages",
+                                                      "sb1", "gpt-4o")
+            self.assertIsNone(res)
+            self.assertEqual(action, "freezes-bypass")
+            # 不再写：persist 拒写且坏表字节不变
+            mod._snapshots["sb1"] = {"session_id": "sb1", "decision": {"act": True}}
+            self.assertFalse(mod._persist_freezes("sb1"))
+            with open(fz, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{ this is not json")
+        finally:
+            mod._snapshots, mod._snapshot_bad = old_state[0], old_state[1]
+            mod._freezes_loaded, mod._freezes_bypass = old_state[2], old_state[3]
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_transactional_persist_keeps_other_sessions(self):
+        # 按会话事务化：本进程没有别会话的条目，写回不得把它从盘上抹掉（旧版整表替换会）
+        tmp = tempfile.mkdtemp(prefix="ph_txn_")
+        old_home = os.environ.get("HERMES_HOME")
+        os.environ["HERMES_HOME"] = tmp
+        old_state = (dict(mod._snapshots), set(mod._snapshot_bad), mod._freezes_loaded,
+                     mod._freezes_bypass)
+        try:
+            other = {"session_id": "other", "decision": {"act": True}, "melted": False,
+                     "committed": True}
+            path = mod._freezes_path()
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"version": engine.SNAPSHOT_VERSION, "sessions":
+                           {"other": other}}, f, ensure_ascii=False)
+            mod._snapshots = {"mine": {"session_id": "mine", "decision": {"act": False},
+                                       "melted": False, "committed": False}}
+            mod._freezes_loaded = True
+            mod._freezes_bypass = False
+            self.assertTrue(mod._persist_freezes("mine"))
+            with open(path, encoding="utf-8") as f:
+                sessions = json.load(f)["sessions"]
+            self.assertIn("other", sessions)     # 别进程/别会话条目保留
+            self.assertIn("mine", sessions)
+            # 再删本会话（rearm 场景），other 仍在
+            mod._snapshots = {}
+            self.assertTrue(mod._persist_freezes("mine"))
+            with open(path, encoding="utf-8") as f:
+                sessions = json.load(f)["sessions"]
+            self.assertIn("other", sessions)
+            self.assertNotIn("mine", sessions)
+        finally:
+            mod._snapshots, mod._snapshot_bad = old_state[0], old_state[1]
+            mod._freezes_loaded, mod._freezes_bypass = old_state[2], old_state[3]
+            if old_home is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = old_home
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestV055Cli(WiringBase):

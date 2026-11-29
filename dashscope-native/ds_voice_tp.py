@@ -53,8 +53,14 @@ DEFAULT_HOST = "https://token-plan.cn-beijing.maas.aliyuncs.com"  # v0.5: owner 
 TTS_PATH = "/api/v1/services/audio/tts/SpeechSynthesizer"
 ASR_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 TIMEOUT_S = 300  # docs script timeout
-AUDIO_DOWNLOAD_MAX_BYTES = 50_000_000
+# 审计 2026-11-29：限额可被 voice.tp.download_max_bytes 覆盖；默认 100MB
+# 且改为流式边读边计数（超限立即断连，不整包缓冲）。
+AUDIO_DOWNLOAD_MAX_BYTES = 100_000_000
 AUDIO_DOWNLOAD_MAX_REDIRECTS = 3
+# 可信 HTTPS 下载域后缀白名单默认值（以包内既有域名常量为线索：
+# dashscope / dashscope-intl / *.maas / token-plan / OSS 都在 aliyuncs.com 下）。
+# 可被 voice.tp.download_hosts 覆盖；显式空列表=全部拒绝（DIY：存空即用户意愿）。
+DEFAULT_DOWNLOAD_HOSTS = ("aliyuncs.com",)
 FALLBACK_KEY_ENV = "ANTHROPIC_AUTH_TOKEN"  # docs script fallback env name
 # F20：ANTHROPIC_AUTH_TOKEN 是 Anthropic 侧凭证，不是 Token Plan 凭证。
 # 默认**不**拿它给 Token Plan 网关做 Bearer（凭证跨服务复用）；只有显式设
@@ -221,40 +227,90 @@ def _check_audio_url_allowed(url: str) -> bool:
         return False
 
 
-def _bounded_audio_download(url: str) -> bytes:
+def _download_policy(get_setting: Optional[SettingGetter]) -> tuple:
+    """(可信下载域后缀列表, 流式字节上限)。settings 可配，缺省用常量。
+
+    审计 2026-11-29：域名白名单补齐"未经地址解析校验的域名照常放行"的缺口
+    ——形态校验（_check_audio_url_allowed）保留，域名还须落在可信后缀内。
+    voice.tp.download_hosts 显式存空列表=全部拒绝（DIY：存空即用户意愿）；
+    键缺失（None）才回落默认后缀。
+    """
+    hosts = [h.lower() for h in DEFAULT_DOWNLOAD_HOSTS]
+    max_bytes = AUDIO_DOWNLOAD_MAX_BYTES
+    if get_setting is not None:
+        raw = get_setting("voice.tp.download_hosts", None)
+        if raw is not None:
+            if isinstance(raw, str):
+                raw = [h for h in re.split(r"[,\s]+", raw) if h]
+            hosts = [
+                str(h).strip().lower().lstrip(".") for h in (raw or []) if str(h).strip()
+            ]
+        try:
+            value = int(get_setting("voice.tp.download_max_bytes", AUDIO_DOWNLOAD_MAX_BYTES))
+            if value > 0:
+                max_bytes = value
+        except (TypeError, ValueError):
+            pass
+    return (hosts, max_bytes)
+
+
+def _audio_host_allowed(url: str, hosts: List[str]) -> bool:
+    """host 落在可信后缀内才放行：完全相等或以 '.后缀' 结尾（防 evilaliyuncs.com）。"""
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(str(url or "").strip()).hostname or "").rstrip(".").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    return any(host == h or host.endswith("." + h) for h in hosts if h)
+
+
+def _bounded_audio_download(url: str, get_setting: Optional[SettingGetter] = None) -> bytes:
     httpx = _require_httpx()
+    hosts, max_bytes = _download_policy(get_setting)
     current = str(url or "").strip()
     for _ in range(AUDIO_DOWNLOAD_MAX_REDIRECTS + 1):
         if not _check_audio_url_allowed(current):
             raise RuntimeError("audio download URL rejected by scheme/host policy")
-        resp = httpx.get(current, timeout=TIMEOUT_S, follow_redirects=False)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location = resp.headers.get("location") or ""
-            if not location:
-                raise RuntimeError("audio download redirect has no location")
-            from urllib.parse import urljoin
-            current = urljoin(current, location)
-            continue
-        if resp.status_code >= 400:
-            raise RuntimeError(f"audio download failed: {resp.status_code}")
-        content_length = resp.headers.get("content-length")
-        try:
-            if content_length and int(content_length) > AUDIO_DOWNLOAD_MAX_BYTES:
-                raise RuntimeError("audio download exceeds size limit")
-        except ValueError:
-            pass
-        data = resp.content
-        if len(data) > AUDIO_DOWNLOAD_MAX_BYTES:
-            raise RuntimeError("audio download exceeds size limit")
-        return data
+        # 审计 2026-11-29：每跳都要再过白名单（重定向落地域同样受控）
+        if not _audio_host_allowed(current, hosts):
+            raise RuntimeError("audio download host not in trusted download allowlist")
+        # 审计 2026-11-29：stream + iter_bytes 边读边计数，超限异常穿透 with
+        # 立即断连——不再 resp.content 整包缓冲（Content-Length 可缺可假）。
+        with httpx.stream("GET", current, timeout=TIMEOUT_S, follow_redirects=False) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location") or ""
+                if not location:
+                    raise RuntimeError("audio download redirect has no location")
+                from urllib.parse import urljoin
+                current = urljoin(current, location)
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"audio download failed: {resp.status_code}")
+            content_length = resp.headers.get("content-length")
+            try:
+                if content_length and int(content_length) > max_bytes:
+                    raise RuntimeError("audio download exceeds size limit")
+            except ValueError:
+                pass
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError("audio download exceeds size limit")
+                chunks.append(chunk)
+            return b"".join(chunks)
     raise RuntimeError("audio download exceeded redirect limit")
 
 
-def make_getter() -> Getter:
+def make_getter(get_setting: Optional[SettingGetter] = None) -> Getter:
     """Default downloader for the time-limited output.audio.url."""
 
     def get(url: str) -> bytes:
-        return _bounded_audio_download(url)
+        return _bounded_audio_download(url, get_setting)
 
     return get
 
@@ -286,7 +342,8 @@ class TokenPlanTTS(TTSProvider):
     ) -> None:
         self._get = get_setting
         self._poster = poster or make_poster(get_setting)
-        self._getter = getter or make_getter()
+        # getter 拿到设置通道：下载域白名单/限额走 voice.tp.* 可配（审计 2026-11-29）
+        self._getter = getter or make_getter(get_setting)
 
     # -- catalog / availability -------------------------------------------
     def is_available(self) -> bool:

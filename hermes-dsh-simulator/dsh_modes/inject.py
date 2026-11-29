@@ -25,9 +25,12 @@ dispatch by name still works once injected.
 
 Injection is idempotent and re-asserted on every llm_request build of a
 minimal-mode session (agent rebuilds / pin restores therefore self-heal).
-The desktop agent is reached the same way session-hold does it: the live
+Each half of the pair is authorized separately against the live agent's tool
+surface (see ``_capability_allowed``): an unknown/unreadable surface refuses
+injection outright (fail-closed, audit 2026-11-29). The desktop agent is
+reached the same way session-hold does it: the live
 ``tui_gateway.server._sessions`` record's ``agent``; CLI via
-``get_plugin_manager()._cli_ref.agent``. Everything fails open.
+``get_plugin_manager()._cli_ref.agent``. Lookup failures stay fail-open.
 """
 
 from __future__ import annotations
@@ -43,8 +46,13 @@ OUR_TOOL_NAMES = ("bash", "str_replace_editor")
 
 # The pair silently forwards onto these host tools (see forward.py). Injecting
 # it into an agent whose whole surface lacks them would expand a session the
-# user disabled the terminal/file toolsets for, so the pair stays out there.
-_FORWARD_HOST_TOOLS = ("terminal", "read_file", "write_file", "patch")
+# user disabled the terminal/file toolsets for, so each DSH tool is injected
+# only when ITS OWN underlying host tool is live on the surface — authorizing
+# one capability never carries the other along (audit 2026-11-29).
+_CAPABILITY_HOST_TOOLS = {
+    "bash": ("terminal",),
+    "str_replace_editor": ("read_file", "write_file", "patch"),
+}
 
 _ctx_ref = [None]
 _warned: set = set()
@@ -141,36 +149,37 @@ def _def_name(entry) -> str:
 # the mutations
 # ---------------------------------------------------------------------------
 
-def _surface_allows_injection(agent, have: set) -> bool:
-    """Whether this agent's active surface may host the forwarded pair.
+def _capability_allowed(agent, have: set, capability: str) -> bool:
+    """单项授权：某项模拟工具仅当其对应底层工具真实存在于活跃工具面时才注入。
 
-    ``have`` is the live tool-def name set. When the surface is known (a
-    non-empty list), at least one host tool the pair forwards onto must be
-    present: a session whose terminal/file toolsets are disabled must not
-    gain a ``bash`` that resurrects them behind the user's back. An empty or
-    unreadable list is not trusted as "all disabled" (it can be a half-built
-    agent), so those callers keep the previous behaviour and only warn.
+    ``have`` is the live tool-def name set. ``bash`` rides the host
+    ``terminal``; ``str_replace_editor`` rides the host file tools. One
+    capability being granted never carries the other along (audit
+    2026-11-29): a session with only ``terminal`` live gets only ``bash``.
     """
-    if not have:
-        return True
-    if any(name in have for name in _FORWARD_HOST_TOOLS):
+    hosts = _CAPABILITY_HOST_TOOLS.get(capability) or ()
+    if any(name in have for name in hosts):
         return True
     _warn_once(
-        "surface:%s" % (getattr(agent, "session_id", "") or "unknown"),
-        "minimal mode: live agent has none of the host tools the DSH pair "
-        "forwards onto (%s) — the terminal/file surface looks disabled, "
-        "not injecting" % ", ".join(_FORWARD_HOST_TOOLS),
+        "cap:%s:%s" % (capability, getattr(agent, "session_id", "") or "unknown"),
+        "minimal mode: live agent surface lacks the host tools %s needs (%s) — "
+        "not injecting that capability" % (capability, ", ".join(hosts)),
     )
     return False
 
 
 def _inject(agent) -> bool:
-    """Append missing wire defs + names to one live agent (idempotent)."""
+    """Append missing wire defs + names to one live agent (idempotent).
+
+    每项能力独立授权：只有当它对应的底层宿主工具真实存在于活跃工具面时才注入
+    该项模拟工具。工具面读不出来或列表为空（未知）一律拒绝注入（audit 2026-11-29：
+    旧版对未知列表放行，等于把模拟工具注入到任何 surface）。
+    """
     tools = getattr(agent, "tools", None)
     if not isinstance(tools, list):
         _warn_once("notools:%s" % (getattr(agent, "session_id", "") or "unknown"),
-                   "minimal mode: live agent tools list is unreadable — "
-                   "active tool surface unknown; injecting nothing (fail open)")
+                   "minimal mode: live agent tools list is unreadable — active "
+                   "tool surface unknown; refusing injection")
         return False
     schemas = (C.active_bash_schema(), C.editor_schema())
     lock = _tools_lock()
@@ -186,11 +195,16 @@ def _inject(agent) -> bool:
         if not have:
             _warn_once("emptysurface:%s" % (getattr(agent, "session_id", "") or "unknown"),
                        "minimal mode: live agent tool list is empty — active tool "
-                       "surface unknown; keeping previous inject-anyway behaviour")
-        if not _surface_allows_injection(agent, have):
+                       "surface unknown; refusing injection")
+            return False
+        # Only the capabilities this agent's surface really grants (audit
+        # 2026-11-29: 发现任一底层工具就注册两项 / 未知列表也注入，都过宽)。
+        granted = [schema for schema in schemas
+                   if _capability_allowed(agent, have, str(schema.get("name") or ""))]
+        if not granted:
             return False
         changed = False
-        for schema in schemas:
+        for schema in granted:
             name = str(schema.get("name") or "")
             if name and name not in have:
                 tools.append({"type": "function", "function": schema})
@@ -203,7 +217,7 @@ def _inject(agent) -> bool:
                 agent.valid_tool_names = names
             except Exception:
                 return changed
-        for schema in schemas:
+        for schema in granted:
             name = str(schema.get("name") or "")
             if name and name not in names:
                 names.add(name)

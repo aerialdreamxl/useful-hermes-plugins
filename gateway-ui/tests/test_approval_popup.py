@@ -50,6 +50,10 @@ def _fake_send(endpoint, payload, timeout=1.5):
 
 ap.ApprovalResponseClient = type("R", (), {"send": staticmethod(_fake_send)})
 
+# audit2026-3：管理器替身 meta 带 approval 子块端点（supervisor 现行层级，
+# 顶层镜像由 test_approval_wire 覆盖）——空端点会被弹窗拒发（audit2026-2 失败路径）。
+META_EP = {"approval": {"approval_endpoint": "ipc://fake-ep"}}
+
 
 def make_req(rid="r1", choices=("once", "session", "always", "deny"), expires=None):
     return {"request_id": rid, "digest": "d-" + rid, "command": "rm -rf /x",
@@ -131,7 +135,7 @@ win3.close()
 
 # ==================================================== 管理器 ====
 clean()
-mgr = ap.ApprovalPopupManager({}, BUS, get_cfg=lambda: {"popup_enabled": True},
+mgr = ap.ApprovalPopupManager(META_EP, BUS, get_cfg=lambda: {"popup_enabled": True},
                               get_screen_rect=screen_rect, animate=False)
 write_req([make_req("r1")])
 mgr.sync()
@@ -146,7 +150,7 @@ mgr._get_cfg = lambda: {"popup_enabled": True}
 
 # 多条堆叠 + 折叠角标（>4）
 clean()
-mgr = ap.ApprovalPopupManager({}, BUS, get_cfg=lambda: {"popup_enabled": True},
+mgr = ap.ApprovalPopupManager(META_EP, BUS, get_cfg=lambda: {"popup_enabled": True},
                               get_screen_rect=screen_rect, animate=False)
 write_req([make_req(f"r{i}") for i in range(6)])
 mgr.sync()
@@ -161,7 +165,7 @@ ck("mgr: newest slot0", newest._slot == 0)
 
 # 点击注入 → resp 写入 + 收窗 + answered
 clean()
-mgr = ap.ApprovalPopupManager({}, BUS, get_cfg=lambda: {"popup_enabled": True},
+mgr = ap.ApprovalPopupManager(META_EP, BUS, get_cfg=lambda: {"popup_enabled": True},
                               get_screen_rect=screen_rect, animate=False)
 write_req([make_req("r1")])
 mgr.sync()
@@ -186,7 +190,7 @@ ck("mgr: answered cleared after host consume", "r1" not in mgr._answered)
 
 # resp 修剪：host 已消费的旧条目下次写入时剔除
 clean()
-mgr = ap.ApprovalPopupManager({}, BUS, get_cfg=lambda: {"popup_enabled": True},
+mgr = ap.ApprovalPopupManager(META_EP, BUS, get_cfg=lambda: {"popup_enabled": True},
                               get_screen_rect=screen_rect, animate=False)
 write_req([make_req("r1"), make_req("r2")])
 mgr.sync()
@@ -200,7 +204,7 @@ ck("mgr: shared resp file still absent", not (BUS / "approval_resp.json").exists
 
 # withdrawn 收窗
 clean()
-mgr = ap.ApprovalPopupManager({}, BUS, get_cfg=lambda: {"popup_enabled": True},
+mgr = ap.ApprovalPopupManager(META_EP, BUS, get_cfg=lambda: {"popup_enabled": True},
                               get_screen_rect=screen_rect, animate=False)
 write_req([make_req("r1")])
 mgr.sync()

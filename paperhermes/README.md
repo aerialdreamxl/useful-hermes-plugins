@@ -7,7 +7,8 @@
 - **M1/M3**：外发 `tools` 数组里各工具的 `description` 与参数 schema 内的 `description` 字符串折为首句摘要（默认 ≤120 字符）。**v0.5.3 起两条硬约束**：①首句之后凡是带 `must/never/do not/always/only/必须/禁止/务必/严禁` 等标记的句子必须保留（受 `rule_budget` 封顶 260 字符），安全与纪律规则不再被折掉；②参数 schema 带 `enum` 时，折叠文本必须仍含全部枚举字面量，否则该参数不折（`lcm_grep.mode` 的 full_text/semantic/hybrid 差异不会再消失）。JSON Schema 的结构与语义（type/properties/required/enum/default/$ref）一字不动，工具照常调，全量描述随时可经注册表回读。
 - **v0.5.4 技能主动发现提示**（`inject_skill_search_hint`，默认关）：只要本会话折叠实际介入，就在 system 多注入一句「开工前主动 `skills_list` 搜索、`skill_view` 加载」的行为指令。触发条件是**插件介入**，不是「技能索引被折」——实机 `local-62d0334f…` / `global:glm-5.3-flash` 会话里技能索引一条没砍（`folded_skills=0`），模型仍没主动找技能，缺的是行为提醒而非索引内容。中文 113 字符 / 英文 325 字符，纯支出，不额外折任何东西。实机 78,351 字符载荷接线实测：开提示后 61,903 字符，回收从 16,563 降到 16,448，**每请求多 115 字符**；告知行只注入一次（哨兵去重）。
 - **v0.5.5 CLI 防误触**：`hermes paperhermes` 无子命令时只打印用法，不再默认跑 compact-tools 批处理（此前的行为一次误触就烧 21 批辅助调用并整库重写摘要库）；`hermes paperhermes stats` 现在会实际打印账本（此前静默无输出）。
-- **v0.5.5 资源卫生**（评审 #1/#2/#3/#6/#7）：spill 文件 24 小时惰性清理（on_session_end 节流 1 小时；删的是超龄文件，绝不动活跃内容）；observe.log 超 10 MB 轮转为 `.1`（保留一份，轮转失败仅继续追加）；`hermes paperhermes stats` CLI 子命令补上（与 `/paperhermes stats` 同一账本）；`fold_skills_dynamic`/`fold_skills_trigger_only` 开着而 `fold_skills_index` 没开时注册期 WARN 一次；`error_streak` 在成功请求后清零，「连续异常」语义恢复。仍未做：跨进程快照锁（#4）、hint 锁（#5）、transform 冲突检测（#10）——见 PROMPT.md 补遗。
+- **v0.5.5 资源卫生**（评审 #1/#2/#3/#6/#7）：spill 文件 24 小时惰性清理（on_session_end 节流 1 小时；删的是超龄文件，绝不动活跃内容）；observe.log 超 10 MB 轮转为 `.1`（保留一份，轮转失败仅继续追加）；`hermes paperhermes stats` CLI 子命令补上（与 `/paperhermes stats` 同一账本）；`fold_skills_dynamic`/`fold_skills_trigger_only` 开着而 `fold_skills_index` 没开时注册期 WARN 一次；`error_streak` 在成功请求后清零，「连续异常」语义恢复。仍未做：hint 锁（#5）、transform 冲突检测（#10）——见 PROMPT.md 补遗。
+- **2026-11-29 审计修复（本版本标记 v0.5.6，代码 VERSION 未动）**：①M3 折叠集按**完整字段路径**收集与套回，同名嵌套参数不再串用彼此的折叠文本，枚举保护在套回时逐节点独立重验，`params` 计数只统计实际发生替换的节点；②M6 spill **创建时即落实平台权限**（POSIX 0600 模式位 + Windows icacls 最小 ACL，失败如实 WARN），敏感度筛选（`spill_exclude_tools`）下沉到落盘函数内部，落点与分享包排除策略见「盘外落点」；③冻结表改为**按会话事务化更新**（读盘→只动本会话条目→整表原子替换保留）+ `session_freezes.lock` 跨进程写锁（尽力而为），坏全表**急停真旁路**（置位后不再读写该快照文件，rearm/删文件重启才解锁）。
 - **M2/M7**：system prompt 的 `## Skills` 区块里低频类目降为名字行（M2）或保留触发句（M7）。技能名全部在场。**v0.5.3 起按净益取舍**：折出来的字符不够付告知行就不折、也不注入告知行（实机触发句档折 1 行省 32 字符却注入 148 字符告知，净亏已消除）。
 - **M5/M6**：工具结果的可选项——JSON 去格式化、ANSI/进度条噪音清理、超大结果外置到本地文件（头尾保留+完整可取回）。terminal 工具结果**永远不处理**（宿主已渲染）。外置阈值默认 20,000（宿主 terminal 输出上限是 50,000，阈值设 50,000 等于永不触发）。这三项只受各自开关控制，不随折叠净益门联动。
 
@@ -61,9 +62,12 @@ v0.4 实测（M1+M2，作者固定面 30-64 工具 + 至多 163 技能，七模�
 $HERMES_HOME/paperhermes/observe.log          # M0/M0.5 观测账（JSONL）
 $HERMES_HOME/paperhermes/session_hints.json   # M2 动态集（30 天 TTL）
 $HERMES_HOME/paperhermes/session_freezes.json # 冻结快照（删了=活跃会话本回合起重定型，谨慎）
+$HERMES_HOME/paperhermes/session_freezes.lock # 冻结表跨进程写锁（0 字节占位，可随手删）
 $HERMES_HOME/paperhermes/tool_compact.json    # M8 摘要库（可整删；删后自动退回首句折叠）
 $HERMES_HOME/paperhermes/spill/               # M6 外置原文（按会话子目录；可整删）
 ```
+
+spill 落点与清理（v0.5.6 审计修复）：M6 外置文件写的是**完整原始结果**，可能含敏感输出。权限在**创建时**落实——POSIX 由 `O_CREAT|O_EXCL` + 0600 模式位落定（不存在先全量可读写再收紧的窗口）；Windows 写完立即 `icacls /inheritance:r /grant:r <当前用户>:F` 断继承只授本人，失败**如实 WARN**（不静默）。清理：24 小时 TTL 惰性删（on_session_end 节流 1 小时，见 v0.5.5），整目录 `spill/` 可随时手删。**打包/分享本插件目录或迁移 HERMES_HOME 时务必排除 `spill/` 与 `session_freezes.json`**——前者是完整工具输出原文，后者含会话载荷摘要，都不属于分享包。
 
 快照清理：宿主没有"删除会话"语义，插件只在用户主动清理状态目录时删快照；`/paperhermes` 面板显示快照数量与体积。
 
@@ -77,8 +81,12 @@ $HERMES_HOME/paperhermes/spill/               # M6 外置原文（按会话子�
 
 ## 已知局限
 
-- 绝对冻结的代价：同会话改开关无法热生效。三条出路：开新会话、切换一次模型（v0.5.1 自动重冻，缓存本来就没了）、或连续两次 `/paperhermes rearm`；急用零干预用 meltdown。插件宿主进程在启动时持有配置快照，直接手改磁盘 `config.yaml` 不热生效，仍需重启或走上面三条路。
+- 绝对冻结的代价：同会话改开关无法热生效。三条出路：开新会话、切换一次模型（v0.5.1 自动重冻，缓存本来就没了）、或连续两次 `/paperhermes rearm`；急用零干预用 meltdown。插件宿主进程在启动时持有配置快照，直接手改磁盘 `config.yaml` 不热生效，仍需重启或走上面三条路。**已有会话的冻结规则更改同样不会自动刷新旧快照**（开关写回 config 只是让新会话/重冻会话看到新值）——要么重启 Hermes 桌面端再开新会话，要么用上面三条出路，没有"自动刷新旧快照"这回事。
+- **v0.5.6 审计修复的升级副作用（一次性）**：M3 折叠集从裸参数名改为完整字段路径（同名嵌套不再串用别人的折叠文本）。旧盘上快照里的裸名条目只有顶层参数还能按路径命中，嵌套条目套不中 → 该参数本轮按原文发送。此前被套用的多半是**错位文本**，退回原文是纠错而非退化，代价是那次请求前缀缓存失效。逐枚举字面量的保护现在在**套回时**也对每个节点独立重验。
+- 坏全表急停旁路：`session_freezes.json` 整体不可读/结构不对时置位旁路，本进程**不再读也不再写**该文件（旧版只记日志、后续整表写回会顺手重建坏表——旁路成空话，已修）。解锁的显式出路：删 `session_freezes.json` 后重启；连续两次 `/paperhermes rearm` 只在表**可解析但结构畸形**时能真正重建落盘——坏 JSON 连 rearm 也会拒写并提示落盘失败，仍需删文件。
+- 冻结表的跨进程一致性（尽力而为）：v0.5.6 把"内存全量整表写回"改为按会话事务化更新（读盘当前表 → 只动本会话条目 → 原子替换整文件；整表原子替换保留，防半文件），并加 `session_freezes.lock` 跨进程写锁（Windows `msvcrt.locking` / POSIX `fcntl.flock`）。局限：锁等待 2 秒超时后**无锁继续**（只 WARN），且"读表→写表"之间别进程刚写入的同一会话条目仍可能被本会话的内存版覆盖——多宿主进程同时操作**同一 session_id** 不属于当前设计场景，跨进程互相抹掉**其他会话**条目的旧缺陷已消除。hint 文件（`session_hints.json`）仍是全量写回、无锁。
 - codex_responses / bedrock 旁路（不可测=不实现）。
 - M3 填参质量、M6 召回率、M7 触发句召回三项 A/B 未跑，对应开关默认 false 且面板不推荐。**v0.5.4 技能主动发现提示同样未过 A/B**：它只改一句指令的措辞，是否真能提升小模型的技能命中率需要同会话 5 轮对比验证，不能当已验收结论。M3 的枚举保留规则（v0.5.3）只是消除"折掉枚举导致盲选"这一类隐性错误，不等于填参质量已验。
+- spill 权限：Windows 侧 icacls 调用失败（无权限/杀软拦截）时文件保留继承 ACL 并如实 WARN，不会静默；极端环境下载荷可能仍以继承权限存在，敏感场景请直接关 `spill_large_tool_results` 并用 `spill_exclude_tools` 点名排除。
 
 完整设计契约与逐条裁定见同目录 `PROMPT.md`（v0.5.5）。

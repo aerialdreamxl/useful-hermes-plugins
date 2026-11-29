@@ -14,7 +14,7 @@ Hermes 内置计费只认 OpenRouter、内置快照表和端点自报价格三�
 ## 价目表格式（`better-pricing.yaml`）
 
 ```yaml
-native_report: USD        # 向 Hermes 报账的方式：USD | native | disable
+native_report: USD        # 向 Hermes 报账的方式：USD | raw | disable
 price_list:
   custom:dashscope-token-plan:     # key = state.db 里的 billing_provider 原文
     calculates: token              # token | calls | free
@@ -38,11 +38,11 @@ price_list:
 
 | 字段 | 说明 |
 |---|---|
-| `native_report` | `USD`：按 `multiply` 折算成美元写进 Hermes 费用列（桌面端 `$` 符号正确）；`native`：原始币种数值直接写入（桌面端仍显示 `$`，已知取舍）；`disable`：完全不向 Hermes 报账，只用本插件自己的报表 |
+| `native_report` | `USD`：按 `multiply` 折算成美元写进 Hermes 费用列（桌面端 `$` 符号正确）；`raw`：原始币种数值直接写入（桌面端仍显示 `$`，已知取舍；旧文档误作 `native`，实际档位是 `raw`）；`disable`：完全不向 Hermes 报账，只用本插件自己的报表 |
 | `calculates` | `token` 按 token 计费 / `calls` 按 API 调用次数 / `free` 恒为 0 |
 | `multiply` | 该币种对美元汇率。`0` 表示独立体系（积分/魔粒类），**从美元合计中排除**，避免汇率瞎猜 |
-| provider key | 与 `state.db` 的 `billing_provider` 完全一致（`hermes pricing-plus` 报表第一列就是它，照抄即可）。匹配不上时会按模型名全局唯一兜底 |
-| 缺模型的语义 | **提供商条目存在、但 `models:` 里没有这个模型 → 计为「无价目」，不按 0 元记账，也不借别家同名模型的价**。全局模型名兜底只服务于「提供商 key 完全对不上」的场景（如换过网关名） |
+| provider key | 与 `state.db` 的 `billing_provider` 完全一致（`hermes pricing-plus` 报表第一列就是它，照抄即可）。匹配只按 提供商键 → 该条目模型价 精确走（`custom:标签` 与裸标签互为候选），**不再按模型名全局兜底** |
+| 缺模型的语义 | **提供商条目存在、但 `models:` 里没有这个模型 → 计为「无价目」，不按 0 元记账，也不借别家同名模型的价**。提供商键完全对不上同样按「无价目」处理（2026-11-29 修复：此前会借全表唯一同名模型的价，不同线路同名模型的币种/汇率口径互不相通，串账比缺价更难发现；缺价一律回落宿主默认计费口径） |
 
 token 计费公式：`(input×输入 + output×输出 + cache×缓存读 + cache_write×缓存写) ÷ 100万`，缓存写单价缺省沿用 `cache`。
 
@@ -53,7 +53,7 @@ hermes pricing-plus [--days 7] [--provider dashscope] [--aux] [--config-check]
 ```
 
 - 报表**永远按你配置的币种显示**（CNY 显示 CNY、魔粒显示魔粒，分币种小计），折美元仅用于报账口径。
-- `--days` 窗口天数（0=全部历史），`--provider` 按 billing_provider 子串过滤，`--aux` 包含辅助调用（压缩/摘要等），`--config-check` 校验价目表可读。
+- `--days` 窗口天数（0=全部历史；**按会话开始时间 `sessions.started_at` 筛选**，窗口内开始的会话其全部用量都计入，不是按每条用量记录的时间），`--provider` 按 billing_provider 子串过滤，`--aux` 包含辅助调用（压缩/摘要等），`--config-check` 校验价目表可读（含条目字段完整性告警，坏条目只告警不崩）。
 - 会话内也可以用斜杠命令 `/pricing-plus`，参数同上。
 
 ## 与 `hermes insights` 的关系
@@ -65,7 +65,7 @@ hermes pricing-plus [--days 7] [--provider dashscope] [--aux] [--config-check]
 
 ## 已知边界
 
-- 桌面端费用列硬编码 `$` 符号（前端 TSX，Python 插件改不动），`native_report: native` 时显示会是 `¥数值+$符号` 的怪相，推荐用 `USD` 模式。
+- 桌面端费用列硬编码 `$` 符号（前端 TSX，Python 插件改不动），`native_report: raw` 时显示会是 `¥数值+$符号` 的怪相，推荐用 `USD` 模式。
 - 汇率 `multiply` 是手工静态值，请定期自己更新。
 - 按次计费（`calls`）以 `session_model_usage.api_call_count` 为准。
 - **「无价目」不是 0 元**：价目表缺条目时报表给 `无价目` 并按缺口计数，不计入「有价」——这是刻意的，静默按 0 计会把真实开销藏起来。补齐 `better-pricing.yaml` 对应模型条目即可恢复有价（本机首轮实测：66 行里 7 行原本被按 0 元记账，修后显式列为缺价）。

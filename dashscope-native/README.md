@@ -51,6 +51,8 @@ Token Plan × 原生 chat 上游未文档化，不做（O1）。web 无 TP 变�
 | `voice.tts.tp_sample_rate` | `22050` | TP 采样率（docs 默认） |
 | `voice.stt.model` | `qwen3-asr-flash` | 按量 ASR 模型 |
 | `voice.stt.tp_model` | `qwen-audio-3.0-asr-flash` | TP ASR 模型（非实时，≤5min） |
+| `voice.tp.download_hosts` | `["aliyuncs.com"]` | TP 音频下载可信 HTTPS 域后缀白名单（2026-11-29 审计加固）。重定向每跳都校验；后缀匹配按"完全相等或 `.后缀` 结尾"，`evilaliyuncs.com` 之类伪装域拒绝。自建 OSS 域需显式追加；显式空列表=全部拒绝；键缺失回落默认 |
+| `voice.tp.download_max_bytes` | `100000000`（100MB） | TP 音频下载流式字节上限。边读边计数，超限立即断连（不再整包缓冲；Content-Length 预检保留但不再唯一） |
 
 ### 文生图参数
 
@@ -115,6 +117,22 @@ wan2.7 的异步提交+轮询通道本期未做（异步通道记为 v0.5.4 备�
    会被流程收尾的 save_config 用旧快照整份写回、静默抹掉。
    `plugins_state.py` 的权威写路径显式传 false 防止自我覆盖。
    备份：`Data/cache/scratch/config.py.bak-leaf-authority`。
+   **2026-11-29 审计现盘核对**：上述两条核心补丁在当前宿主均**已不在位**
+   （`config.py` 无 `refresh_plugin_settings`，picker spec 无 stt 条目，备份文件缺失，
+   应是被上游升级冲掉未重放）。t2i.models 回卷一项已在插件侧兜底（见下"已知限制"），
+   不再依赖补丁 2；补丁 1 仍需宿主侧重放才能恢复向导里的 STT 插件行。
+
+## 已知限制（2026-11-29 审计）
+
+- **STT 配置面**：`hermes setup tools` 向导不列插件注册的 STT 提供方式——这是宿主
+  picker 缺注入口（核心补丁 1 的原始动机），插件侧无法修复，不改宿主。
+  TTS 侧正常；STT 走设置键/环境变量配置即可。
+- **t2i 目录写回接缝**：向导旧快照仍可能把 `t2i.models` 抹回旧值（补丁 2 不在位的
+  后果）。插件已改为双写：settings（官方 `ctx.set_config` 原子写，行为不变）之外，
+  再镜像一份到**插件自有 state**（`ctx.state`，profile 的 `plugin-data/` 独立 JSON，
+  完全不经过宿主全局配置保存链，无副作用）。仅当 settings 里 `t2i.models` 被清空且
+  `t2i.discover_models=true` 时才回落镜像（`discover_models=false` 的"冻结存量"用户
+  意愿优先，不复活）；镜像读写失败一律静默降级，绝不影响选择器。
 
 ## 测试
 

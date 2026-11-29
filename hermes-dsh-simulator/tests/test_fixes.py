@@ -10,6 +10,13 @@ Covers:
   file or directory".
 * N36 — concurrent ``state.add`` from several processes never loses an entry
   and never leaves an invalid JSON store.
+* A1 — injection grants each capability separately (单项授权不连带) and refuses
+  an unknown/empty live tool surface outright (未知工具列表拒绝注入).
+* A2 — a failed persistence write is reported as a failure, never as success;
+  an opted-out or expired takeover is never revived after a restart
+  (active-tombstone + validity check on every recovery path).
+* A3 — the local directory scan in the editor entry refuses NT-namespace and
+  protected paths (宿主读守卫未覆盖的自实现路径在插件入口显式拒绝).
 
 Two modes:
     python tests/test_fixes.py              # fake-host unit tests (no Hermes)
@@ -37,6 +44,9 @@ _PKG = os.path.basename(PLUGIN_ROOT)
 translate = importlib.import_module("%s.dsh_modes.translate" % _PKG)
 state = importlib.import_module("%s.dsh_modes.state" % _PKG)
 registry = importlib.import_module("%s.dsh_modes.registry" % _PKG)
+inject = importlib.import_module("%s.dsh_modes.inject" % _PKG)
+middleware = importlib.import_module("%s.dsh_modes.middleware" % _PKG)
+commands = importlib.import_module("%s.dsh_modes.commands" % _PKG)
 
 RESULTS = []
 
@@ -387,6 +397,229 @@ def test_store_lock_abandon(tmp: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# A1 — injection: 单项授权不连带 / 未知工具列表拒绝注入
+# ---------------------------------------------------------------------------
+
+class FakeAgent:
+    """A stand-in for a live agent: tools list + valid_tool_names surface."""
+
+    def __init__(self, tool_names=(), session_id="a1-session", tools_attr="list"):
+        if tools_attr == "list":
+            self.tools = [{"type": "function", "function": {"name": n}} for n in tool_names]
+        elif tools_attr == "empty":
+            self.tools = []
+        else:  # "broken": unreadable surface
+            self.tools = None
+        self.valid_tool_names = set(tool_names)
+        self.session_id = session_id
+
+
+def _injected_names(agent) -> set:
+    return {name for name in inject.OUR_TOOL_NAMES if name in agent.valid_tool_names}
+
+
+def test_inject_per_capability(tmp: str) -> None:
+    inject._warned.clear()
+    # 只有 terminal：bash 获授权，str_replace_editor 不连带（单项授权）。
+    agent = FakeAgent(("terminal", "browser_exec"))
+    inject._inject(agent)
+    names = _injected_names(agent)
+    defs = {t["function"]["name"] for t in agent.tools if isinstance(t, dict)}
+    check("A1 terminal grants bash only", names == {"bash"} and defs == {"terminal", "browser_exec", "bash"},
+          "names=%s defs=%s" % (sorted(names), sorted(defs)))
+    check("A1 editor not carried along", "str_replace_editor" not in defs)
+    check("A1 editor stays out of valid_tool_names",
+          "str_replace_editor" not in agent.valid_tool_names)
+
+    # 只有文件工具：editor 获授权，bash 不连带。
+    agent2 = FakeAgent(("read_file", "write_file"))
+    inject._inject(agent2)
+    names2 = _injected_names(agent2)
+    check("A1 file tools grant editor only", names2 == {"str_replace_editor"}, "names=%s" % sorted(names2))
+    check("A1 bash not carried along", "bash" not in names2)
+
+    # 两类都有：两项都注入（回归保护）。
+    agent3 = FakeAgent(("terminal", "read_file"))
+    inject._inject(agent3)
+    check("A1 both hosts grant both", _injected_names(agent3) == set(inject.OUR_TOOL_NAMES),
+          "names=%s" % sorted(_injected_names(agent3)))
+
+    # 一个底层工具都没有：两项都不注入。
+    agent4 = FakeAgent(("web_search",))
+    changed4 = inject._inject(agent4)
+    check("A1 no host tools grants nothing", _injected_names(agent4) == set() and changed4 is False,
+          "changed=%s" % changed4)
+
+
+def test_inject_unknown_surface_refused(tmp: str) -> None:
+    inject._warned.clear()
+    # 工具列表为空（未知/半构建）：拒绝注入（audit 2026-11-29：旧版照注）。
+    agent = FakeAgent((), tools_attr="empty")
+    changed = inject._inject(agent)
+    check("A1 unknown empty surface refuses injection",
+          changed is False and agent.tools == [] and _injected_names(agent) == set(),
+          "changed=%s tools=%s" % (changed, agent.tools))
+    # tools 不可读（非 list）：同样拒绝。
+    agent2 = FakeAgent((), tools_attr="broken")
+    changed2 = inject._inject(agent2)
+    check("A1 unreadable tools refuses injection", changed2 is False, "changed=%s" % changed2)
+
+
+# ---------------------------------------------------------------------------
+# A2 — persistence honesty / restart does not revive stale takeovers
+# ---------------------------------------------------------------------------
+
+def _reset_store(tmp: str, name: str) -> str:
+    store = os.path.join(tmp, name)
+    os.environ["HERMES_DSHSIM_STORE"] = store
+    state._cache["data"] = None
+    state._cache["mtime"] = None
+    state._dead_keys.clear()
+    registry._modes.clear()
+    return store
+
+
+def test_add_reports_write_failure(tmp: str) -> None:
+    """盘写失败（store 路径本身是目录）时 add/remove 返回失败，绝不报成功。"""
+    store_dir = os.path.join(tmp, "blocked-store.json")
+    os.mkdir(store_dir)                    # 同名目录：os.replace 必然失败
+    os.environ["HERMES_DSHSIM_STORE"] = store_dir
+    state._cache["data"] = None
+    state._cache["mtime"] = None
+    state._dead_keys.clear()
+    ok = state.add("failing_session", surface="desktop", manual=True)
+    check("A2 add returns False when the disk write fails", ok is False, "ok=%s" % ok)
+    ok_rm = state.remove("failing_session")
+    check("A2 remove False when the disk write fails (or nothing existed)",
+          ok_rm is False, "ok=%s" % ok_rm)
+
+
+def test_optout_tombstone_never_revived(tmp: str) -> None:
+    """退出接管后重启（清缓存重新加载）不得复活已退出的接管。"""
+    store = _reset_store(tmp, "tombstone.json")
+    check("A2 add persists", state.add("opted_out", surface="desktop", manual=True) is True)
+    check("A2 taken before optout", state.is_taken("opted_out") is True)
+    check("A2 optout remove persists", state.remove("opted_out") is True)
+    with open(store, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    entry = (raw.get("sessions") or {}).get("opted_out") or {}
+    check("A2 optout wrote an active:false tombstone",
+          entry.get("active") is False, json.dumps(entry))
+    # 模拟重启：内存缓存与失效标记全部清空，一切从盘恢复。
+    state._cache["data"] = None
+    state._cache["mtime"] = None
+    state._dead_keys.clear()
+    registry._modes.clear()
+    check("A2 restart: is_taken sees the tombstone as not taken",
+          state.is_taken("opted_out") is False)
+    armed = state.hydrate()
+    check("A2 restart: hydrate does not arm the opted-out session",
+          armed == 0 and registry.get_mode("opted_out") is None, "armed=%s" % armed)
+    # 中间件自动补登记不得把墓碑补回（内存恢复补回旧记录 = audit 洞）。
+    ok_auto = state.add("opted_out", surface="auto")
+    check("A2 auto re-register refused for tombstoned key", ok_auto is False, "ok=%s" % ok_auto)
+    with open(store, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    still_dead = ((raw.get("sessions") or {}).get("opted_out") or {}).get("active")
+    check("A2 tombstone untouched on disk", still_dead is False, json.dumps(still_dead))
+    # 用户显式 /dshsim minimal 可以重新接管同一会话。
+    check("A2 manual add re-activates", state.add("opted_out", surface="desktop", manual=True) is True)
+    check("A2 re-activated is taken again", state.is_taken("opted_out") is True)
+
+
+def test_expired_not_revivable_end_to_end(tmp: str) -> None:
+    store = _reset_store(tmp, "expired-e2e.json")
+    stamp = _iso(30)
+    payload = {"version": 1, "updated_at": _iso(0), "sessions": {
+        "ghost": {"enabled_at": stamp, "surface": "desktop", "active": True},
+    }}
+    with open(store, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    state._cache["data"] = None
+    state._cache["mtime"] = None
+    check("A2 expired entry is not taken", state.is_taken("ghost") is False)
+    check("A2 hydrate skips expired", state.hydrate() == 0 and registry.get_mode("ghost") is None)
+    # 中间件 reconcile 也不能把过期记录补回盘上。
+    registry.set_mode("ghost", "minimal")
+    middleware._reconcile("ghost")
+    with open(store, "r", encoding="utf-8") as handle:
+        raw = json.load(handle)
+    ghost = (raw.get("sessions") or {}).get("ghost") or {}
+    check("A2 reconcile refused to refresh the expired record",
+          ghost.get("enabled_at") == stamp, "entry=%s" % json.dumps(ghost))
+    check("A2 expired key marked dead", "ghost" in state._dead_keys, str(state._dead_keys))
+
+
+def test_enable_reports_persist_failure(tmp: str) -> None:
+    """/dshsim minimal 在落盘失败时返回警告文案，不再谎报“已登记持久化清单”。"""
+    store_dir = os.path.join(tmp, "cmd-blocked.json")
+    os.mkdir(store_dir)
+    os.environ["HERMES_DSHSIM_STORE"] = store_dir
+    state._cache["data"] = None
+    state._cache["mtime"] = None
+    state._dead_keys.clear()
+    registry._modes.clear()
+    key = "cmd_failing_%d" % int(time.time())
+    real_resolve = commands.sessions.resolve_session
+    real_can = commands.sessions.can_enable
+    commands.sessions.resolve_session = lambda: (key, "desktop", "test")
+    commands.sessions.can_enable = lambda k: (True, "message-less session")
+    try:
+        text = commands.handle("minimal")
+    finally:
+        commands.sessions.resolve_session = real_resolve
+        commands.sessions.can_enable = real_can
+    check("A2 enable reports the persistence failure honestly",
+          "持久化写入失败" in text and "✅" not in text, text[:80])
+    check("A2 in-process takeover still active on failure",
+          registry.get_mode(key) == "minimal")
+
+
+# ---------------------------------------------------------------------------
+# A3 — local directory scan guarded at the plugin entry
+# ---------------------------------------------------------------------------
+
+def test_dir_scan_guard(tmp: str) -> None:
+    host = FakeHost()
+    fwd = _fwd(host)
+    # NT/设备命名空间前缀：入口拒绝，不触发任何本机 stat/扫描。
+    unc = "\\\\?\\UNC\\audit-host\\share"
+    out = translate.handle_editor({"command": "view", "path": unc}, {}, fwd)
+    check("A3 NT-namespace UNC refused at entry", "does not exist" in out, out[:100])
+    check("A3 NT refusal happens without a host read", not host.calls)
+    check("A3 local NT detector works",
+          translate._local_nt_namespace_error("//?/UNC/host/share")
+          and translate._local_nt_namespace_error("\\\\.\\PhysicalDrive0")
+          and not translate._local_nt_namespace_error("C:/Users/x"))
+    # 设备/proc 路径检测（与宿主 is_blocked_device_path 同款口径）。
+    check("A3 device detector blocks /dev/zero", translate._local_device_error("/dev/zero"))
+    check("A3 device detector blocks /proc/1/environ", translate._local_device_error("/proc/1/environ"))
+    check("A3 device detector passes a normal dir", not translate._local_device_error(tmp.replace("\\", "/")))
+    # 凭据/受保护目录检测：HERMES_HOME 下 vault 拒绝，普通目录放行。
+    real_home = os.environ.get("HERMES_HOME")
+    os.environ["HERMES_HOME"] = tmp
+    try:
+        check("A3 credential detector blocks HERMES_HOME/vault",
+              translate._local_credential_error(os.path.join(tmp, "vault", "keys")))
+        check("A3 credential detector blocks .env anywhere",
+              translate._local_credential_error(os.path.join(tmp, "proj", ".env")))
+        check("A3 credential detector allows a plain project dir",
+              not translate._local_credential_error(os.path.join(tmp, "proj")))
+    finally:
+        if real_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = real_home
+    # 良性目录照常列出（守卫不误伤）。
+    plain = os.path.join(tmp, "listme")
+    os.mkdir(plain)
+    with open(os.path.join(plain, "a.txt"), "w") as handle:
+        handle.write("x\n")
+    out = translate.handle_editor({"command": "view", "path": plain}, {}, fwd)
+    check("A3 benign directory still lists", "a.txt" in out, out[:120])
+
+
+# ---------------------------------------------------------------------------
 # Optional: the same content shapes through the REAL host read_file
 # ---------------------------------------------------------------------------
 
@@ -508,6 +741,13 @@ def main() -> int:
         test_store_ttl(tmp)
         test_store_concurrency(tmp)
         test_store_lock_abandon(tmp)
+        test_inject_per_capability(tmp)
+        test_inject_unknown_surface_refused(tmp)
+        test_add_reports_write_failure(tmp)
+        test_optout_tombstone_never_revived(tmp)
+        test_expired_not_revivable_end_to_end(tmp)
+        test_enable_reports_persist_failure(tmp)
+        test_dir_scan_guard(tmp)
         if real_host:
             test_real_host(tmp)
     failed = [name for name, ok, _ in RESULTS if not ok]

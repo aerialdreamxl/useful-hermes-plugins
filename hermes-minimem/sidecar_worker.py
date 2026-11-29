@@ -172,6 +172,19 @@ def handle(request: dict) -> dict:
 
 
 def main() -> None:
+    # 退出路径尽力 flush（审计 2026-11：写队列可靠性）：管道缓冲里的已算好响应
+    # 不能随进程退出丢掉，父端只会超时而不是丢事件，队列少一次无谓重试。
+    try:
+        _main_loop()
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except (OSError, ValueError):  # broken pipe on shutdown is expected noise
+                pass
+
+
+def _main_loop() -> None:
     for line in sys.stdin:
         request_id = None
         config = {}

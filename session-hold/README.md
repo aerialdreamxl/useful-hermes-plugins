@@ -28,6 +28,8 @@
 - 桌面端 UI 上 parked 会话仍显示"运行中"（对，它就是运行中，只是停在你眼皮底下的 API 边界）。
 - 记录缺口：parked 回合若进程死亡，其中途轮次从未写入转录库——模型经回放看得见全部，会话查看器会缺一截。
 - **快照 TTL 有后台清扫**：`frozen/*.json` 默认 24 小时过期，`load()` 读盘前与插件 `register()` 时各扫一次（5 分钟节流，`saved_at` 与文件 mtime 双判，任一新鲜就保留，读不出的残件一并清掉）。以前只有"被 load 到才顺带删"，长期不 `/unhold` 的快照会无限期堆盘。
+- **挂起记录有老化界限（统一过期机，`freeze.is_expired`）**：armed 从未触发超 8 小时即过期；`held`（park/tool-block）超 24 小时视为过期——同会话返回时**不再重挂、不再拦工具、不再驱动回放**，并在状态读写点安全清理（含其快照；本进程仍有 parked 线程的键除外）。缺可用快照时 `/unhold` 明确降级为续跑回合并如实说明，绝不假称逐字恢复。
+- **回放是"消息回放"，不是"原请求逐字恢复"**：快照只存 messages/input 行，模型、工具集等请求参数按当前会话重建；跨重启的文案与实现一致（诚实措辞）。
 
 ## 为什么叫 hold 不叫 pause
 
@@ -36,6 +38,7 @@
 ## 验证
 
 - `tests/test_hold_state.py`：44 项离线断言（隔离 HERMES_HOME）：v1 tool-block 全链路 + park 武装/唤醒/中断/降级 + 快照重启存活 + 回放帧1整换/帧N纯追加/用户插话让位/最终回答收尾/缺快照干净退出 + 复停（re-park）。全过。
+- `tests/test_hold_expiry.py`：14 项离线断言（审计 2026-11-29；隔离临时 HERMES_HOME，绝不触碰线上 state.json）：armed 过期、held/park 老化过期（不再重挂/回放/拦工具、清理有反馈）、缺快照诚实降级、新鲜记录不误伤、CLI 续跑目标错配拒绝、重挂时间戳卫生。跑法：本目录 `python -m unittest discover -s tests`。
 - `hermes plugins doctor session-hold`：OK、0 WARN；注册面确认 `hooks=[pre_tool_call, pre_llm_call, post_api_request] middleware=[llm_execution, llm_request] commands=[hold, unhold]`。
 - **生效条件**：插件代码在进程启动时导入——v2 上线需重启 Hermes 后端（桌面端退出重开），然后**新会话**里 `/hold` 才带 park 能力。
 - 待真实链路验证：桌面端跑多步任务 → `/hold` → 杀进程重启 → `/unhold` → 观察是否无缝续跑（日志关键词 `parked at the API boundary` / `replayed frozen context`，在 `Data\logs\agent.log`）。

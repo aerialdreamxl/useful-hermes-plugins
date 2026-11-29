@@ -226,6 +226,7 @@ _settingsDefaults={
 # 手写 config.yaml 的插件 settings 里加同名键即生效；缺键时读侧走各自默认）：
 #   extract_timeout_secs = 30   extract 每 URL 子进程墙钟上限（N2）
 #   allow_empty          = false 零命中是否允许静默返回空表（F17；默认关=报错）
+#   dns_timeout_secs     = 5    SSRF 闸域名解析的线程超时上限（F19-c；超时=fail-closed 拒绝）
 
 def getSetting(key: str):
     """读 plugins.entries.<id>.settings.<key>；读不到键按默认值（主人 11-09 规范）。
@@ -330,40 +331,100 @@ def crawlBing2RawHtmlSearch(queue: str, fingerprint: str = None, stealth: bool =
 def crawlUrlRawHtmlStealth(url: str):
     """伪装版抓任意 URL（extract 用）：桌面指纹 + 伪装头 + Bing Referer。
     F18：primp 默认会自己跟随重定向——实测确认"检查最终 URL"发生在请求已经
-    打到重定向目标之后，等于先访问再拒。改成手动逐跳：每跳先过闸门再发下一跳。"""
+    打到重定向目标之后，等于先访问再拒。改成手动逐跳：每跳先过闸门再发下一跳。
+    F19：闸门解析出的已验 IP 同时登记进进程内 pin 代理，primp 全程只连这个代理、
+    永不自己解析（连接地址=校验地址，DNS rebinding 的 TOCTOU 窗口关闭）；
+    Host 头/SNI 保持原域名，证书校验不受影响。解析超时/判不了=拒绝（fail-closed）。
+    BING_ALLOW_PRIVATE_FETCH=1（显式豁免）时退回 v1.4 直连行为——用户自担风险。"""
     import primp
     from urllib.parse import quote, urljoin
-    client=primp.Client(impersonate=pickNextDesktopFingerprint(), timeout=30, follow_redirects=False)
-    headers=makeStealthHeaders()
-    headers["Referer"]="https://cn.bing.com/"
-    headers["Cookie"]="MUID="+makeFakeMUID()
-    current=url
-    for _hop in range(6):
-        reason=checkExtractUrlAllowed(current)
-        if(reason is not None):
-            raise RuntimeError("blocked url: "+reason)
-        resp=client.get(quote(current, safe=":/?#&=@%+~!$'()*,"), headers=headers)
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location=resp.headers.get("location") or ""
-            if(not location):
-                raise RuntimeError("redirect without a Location header")
-            current=urljoin(current, location)
-            continue
-        return(resp.text)
-    raise RuntimeError("too many redirects (possible redirect loop)")
+    pinProxy=None
+    try:
+        if(os.environ.get("BING_ALLOW_PRIVATE_FETCH") != "1"):
+            if(_noProxyBypassesLocal()):
+                # NO_PROXY 会让 primp 绕过 pin 代理直连（钉定被掏空）——宁拒不放行
+                raise RuntimeError("blocked url: NO_PROXY would bypass the DNS pin proxy (fail-closed)")
+            pinProxy=_PinnedProxy()
+            pinProxy.start()
+        client=primp.Client(impersonate=pickNextDesktopFingerprint(), timeout=30, follow_redirects=False,
+                            proxy=(pinProxy.baseUrl if pinProxy is not None else None))
+        headers=makeStealthHeaders()
+        headers["Referer"]="https://cn.bing.com/"
+        headers["Cookie"]="MUID="+makeFakeMUID()
+        current=url
+        for _hop in range(6):
+            reason, pins=checkExtractUrlAllowedWithPins(current)
+            if(reason is not None):
+                raise RuntimeError("blocked url: "+reason)
+            if(pinProxy is not None):
+                if(pins is None):
+                    # 无豁免键却拿不到钉定地址：宁拒不放行（fail-closed 兜底）
+                    raise RuntimeError("blocked url: no verified address pinned for %r (fail-closed)" % current)
+                pinProxy.registerPins(current, pins)
+            resp=client.get(quote(current, safe=":/?#&=@%+~!$'()*,"), headers=headers)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location=resp.headers.get("location") or ""
+                if(not location):
+                    raise RuntimeError("redirect without a Location header")
+                current=urljoin(current, location)
+                continue
+            return(resp.text)
+        raise RuntimeError("too many redirects (possible redirect loop)")
+    finally:
+        if(pinProxy is not None):
+            pinProxy.stop()
+
+def _normalizeHostKey(host: str):
+    """host 归一化（F18 老逻辑原样搬出）：去空白/小写/去尾点/剥 IPv6 方括号/去 %scope。"""
+    h=(host or "").strip().lower().rstrip(".")
+    if(h.startswith("[") and h.endswith("]")):
+        h=h[1:-1]
+    return(h.split("%")[0])
+
+def _resolveHostBounded(host: str, timeoutSecs=None):
+    """受控超时 DNS 解析（F19-c）：getaddrinfo 丢给守护线程跑，join 超时即放弃——
+    原先裸 getaddrinfo 会把父进程/子进程卡死在解析上（extract 墙钟管不到它）。
+    F19-a fail-closed：超时/解析炸/空结果一律返回 (None, reason)，调用方必须拒绝，
+    不再像老 isPrivateFetchHost 那样 gaierror→放行（TOCTOU 的孪生洞：解析不了=没法钉）。
+    返回 (ips, None) 或 (None, reason)。"""
+    import socket
+    import threading
+    if(timeoutSecs is None):
+        timeoutSecs=float(readIntSetting("dns_timeout_secs", 5))
+    box={}
+    def _work():
+        try:
+            box["infos"]=socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except Exception as e:
+            box["err"]="DNS verification failed for %r: %s" % (host, e)
+    th=threading.Thread(target=_work, daemon=True)
+    th.start()
+    th.join(timeoutSecs)
+    if(th.is_alive()):
+        return(None, "blocked url: DNS lookup of %r timed out (>%ss) — cannot pin, refusing (fail-closed)" % (host, timeoutSecs))
+    if("err" in box):
+        return(None, "blocked url: " + str(box["err"]) + " — cannot pin, refusing (fail-closed)")
+    infos=box.get("infos") or []
+    ips=[]
+    for item in infos:
+        addr=(item[4][0] if item and len(item) > 4 and item[4] else "")
+        if(addr):
+            ip=str(addr).split("%", 1)[0]
+            if(ip not in ips):
+                ips.append(ip)
+    if(not ips):
+        return(None, "blocked url: DNS lookup of %r returned no usable address — cannot pin, refusing (fail-closed)" % (host,))
+    return(ips, None)
 
 def isPrivateFetchHost(host: str):
     """内网/环回/保留段判定（F18 SSRF 探测面）。
     数字 host 必须是标准、完整 IP；无法由 ipaddress 解析的数字形态一律拒绝。
-    域名会检查 getaddrinfo 的所有结果；解析失败不等于私网，避免误杀所有公网域名。
+    F19：域名改为走 _resolveHostBounded 的受控解析，检查全部结果；
+    解析超时/失败不再放行，判不了=不许抓（fail-closed）。
     返回 True=不许抓。"""
     import ipaddress
     import re
-    import socket
-    h=(host or "").strip().lower().rstrip(".")
-    if(h.startswith("[") and h.endswith("]")):
-        h=h[1:-1]
-    h=h.split("%")[0]
+    h=_normalizeHostKey(host)
     if(not h):
         return(True)
     if(h == "localhost" or h.endswith(".localhost")):
@@ -378,43 +439,296 @@ def isPrivateFetchHost(host: str):
         try:
             ip=ipaddress.ip_address(h)
         except ValueError:
-            try:
-                infos=socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
-            except socket.gaierror:
-                return(False)
-            resolved=set()
-            for item in infos:
-                addr=(item[4][0] if item and len(item) > 4 and item[4] else "")
-                if(addr):
-                    resolved.add(str(addr).split("%", 1)[0])
-            if(not resolved):
-                return(False)
-            return(any(isPrivateFetchHost(str(addr)) for addr in resolved))
+            # F19 fail-closed：能走到这里说明传进来的是域名——受控解析后逐 IP 判定；
+            # 解析炸/超时/空结果 → True（不许抓），不再 return False 放行。
+            ips, err=_resolveHostBounded(h)
+            if(err is not None or not ips):
+                return(True)
+            return(any(isPrivateFetchHost(str(addr)) for addr in ips))
     return(
         ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved
         or ip.is_multicast or ip.is_unspecified
     )
 
-def checkExtractUrlAllowed(url: str):
-    """extract 入口 URL 校验（F18）：scheme 先行，只放行 http/https。
-    BING_ALLOW_PRIVATE_FETCH=1 只豁免私网/解析检查，绝不豁免 scheme 或 host 语法。"""
+def checkExtractUrlAllowedWithPins(url: str):
+    """F19 核心：校验与解析一次完成，返回 (reason, pinnedIps)。
+    reason 非 None=拒绝（含 DNS 判不了=拒绝，fail-closed）；
+    pinnedIps=本跳 host 已验公开的 IP 列表，交给本地 pin 代理固定连接用，
+    关闭「校验解析一次、连接时 primp 再解析一次」的 DNS rebinding 窗口。
+    BING_ALLOW_PRIVATE_FETCH=1 是显式豁免：(None, None)=不校验不钉，老行为。
+    F18 语义保留：scheme 先行，只放行 http/https；豁免键不豁免 scheme/host 语法。"""
+    import ipaddress
+    import re
     from urllib.parse import urlsplit
     raw=str(url or "").strip()
     if(not raw):
-        return("empty url")
+        return("empty url", None)
     try:
         parts=urlsplit(raw)
     except Exception as e:
-        return("invalid url: %s" % e)
+        return("invalid url: %s" % e, None)
     scheme=(parts.scheme or "").lower()
     if(scheme not in ("http", "https")):
-        return("blocked scheme %r — extract only allows http/https" % (parts.scheme or ""))
+        return("blocked scheme %r — extract only allows http/https" % (parts.scheme or ""), None)
     host=parts.hostname or ""
     if(not host):
-        return("blocked url: no host in %r" % raw)
-    if(os.environ.get("BING_ALLOW_PRIVATE_FETCH") != "1" and isPrivateFetchHost(host)):
-        return("blocked private/loopback host %r (SSRF guard; set BING_ALLOW_PRIVATE_FETCH=1 to allow)" % host)
-    return(None)
+        return("blocked url: no host in %r" % raw, None)
+    if(os.environ.get("BING_ALLOW_PRIVATE_FETCH") == "1"):
+        return(None, None)  # 显式豁免：内网抓取自担风险，无钉可钉（老行为）
+    h=_normalizeHostKey(host)
+    try:
+        port=parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return("invalid url: bad port in %r" % raw, None)
+    is_numeric=bool(re.fullmatch(r"[0-9.]+", h)) or bool(re.fullmatch(r"0[xX][0-9a-fA-F]+", h))
+    if(is_numeric):
+        try:
+            ipaddress.ip_address(h)
+        except ValueError:
+            return("blocked private/loopback host %r (SSRF guard; set BING_ALLOW_PRIVATE_FETCH=1 to allow)" % host, None)
+        if(isPrivateFetchHost(h)):
+            return("blocked private/loopback host %r (SSRF guard; set BING_ALLOW_PRIVATE_FETCH=1 to allow)" % host, None)
+        return(None, [(h, port)])
+    try:
+        ipaddress.ip_address(h)
+        isIpLiteral=True
+    except ValueError:
+        isIpLiteral=False
+    if(isIpLiteral):
+        if(isPrivateFetchHost(h)):
+            return("blocked private/loopback host %r (SSRF guard; set BING_ALLOW_PRIVATE_FETCH=1 to allow)" % host, None)
+        return(None, [(h, port)])
+    ips, err=_resolveHostBounded(h)
+    if(err is not None or not ips):
+        return(err or ("blocked url: DNS lookup of %r returned no usable address — cannot pin, refusing (fail-closed)" % host), None)
+    if(any(isPrivateFetchHost(str(addr)) for addr in ips)):
+        return("blocked private/loopback host %r (SSRF guard; set BING_ALLOW_PRIVATE_FETCH=1 to allow)" % host, None)
+    return(None, [(addr, port) for addr in ips])
+
+def checkExtractUrlAllowed(url: str):
+    """extract 入口 URL 校验（F18 老签名保留：只回拒绝理由或 None）。
+    F19 起它是 checkExtractUrlAllowedWithPins 的薄壳，抓取路径请用后者拿钉定地址。"""
+    reason, _pins=checkExtractUrlAllowedWithPins(url)
+    return(reason)
+
+def _noProxyBypassesLocal():
+    """NO_PROXY 含 127.0.0.1/localhost/* 且环境配了上游代理时，primp 会绕过我们的
+    pin 代理直连（钉定被静默掏空）。返回 True=存在这种掏空风险，调用方必须拒绝。
+    无上游代理环境时 NO_PROXY 无意义，不算风险。"""
+    proxyKeys=("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
+    if(not any(os.environ.get(k) for k in proxyKeys)):
+        return(False)
+    noProxy=(os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "")
+    tokens=[t.strip().lower() for t in noProxy.replace(";", ",").split(",") if t.strip()]
+    return(any(t in ("*", "127.0.0.1", "localhost") for t in tokens))
+
+class _PinnedProxy:
+    """进程内 127.0.0.1 pin 代理（F19-b 核心）：primp 全程只连它，永不自己解析。
+    闸门（checkExtractUrlAllowedWithPins）解析并验公开的 (host,port)->[ip,...] 登记在这里，
+    代理只放行已登记目标、且只连已验 IP——「校验用的地址」与「实际连接的地址」是同一份，
+    DNS rebinding 的 TOCTOU 窗口物理关闭。Host 头/SNI 原样穿透（域名不变）。
+    未登记的主机一律 403（fail-closed）。若环境配了上游代理，则把目标改写成已验 IP 后
+    转给上游（CONNECT ip:port / GET http://ip:port/...），依旧钉的是校验过的地址。
+    生命周期=一次 crawlUrlRawHtmlStealth 调用，用完即停，表不跨请求存活。"""
+
+    def __init__(self):
+        import threading
+        self._lock=threading.Lock()
+        self._pins={}  # (host, port) -> [(ip, port), ...]
+        self._srv=None
+        self._thread=None
+        self.baseUrl=None
+
+    def registerPins(self, url: str, pins):
+        from urllib.parse import urlsplit
+        parts=urlsplit(str(url or ""))
+        host=_normalizeHostKey(parts.hostname or "")
+        port=parts.port or (443 if (parts.scheme or "").lower() == "https" else 80)
+        with(self._lock):
+            self._pins[(host, port)]=list(pins)
+
+    def _lookup(self, host: str, port: int):
+        with(self._lock):
+            return(list(self._pins.get((_normalizeHostKey(host), port)) or []))
+
+    def start(self):
+        import socketserver
+        import threading
+        outer=self
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                try:
+                    outer._handleConn(self.request)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        self.request.close()
+                    except Exception:
+                        pass
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address=True
+            daemon_threads=True
+        self._srv=Server(("127.0.0.1", 0), Handler)
+        self.baseUrl="http://127.0.0.1:%d" % self._srv.server_address[1]
+        self._thread=threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        try:
+            if(self._srv is not None):
+                self._srv.shutdown()
+                self._srv.server_close()
+        except Exception:
+            pass
+
+    def _handleConn(self, conn):
+        import socket
+        conn.settimeout(30)
+        head, rest=self._readHead(conn)
+        if(head is None):
+            return
+        parts=head.split(b"\r\n", 1)
+        line=parts[0].decode("latin-1", "replace")
+        fields=line.split()
+        if(len(fields) < 2):
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            return
+        method=fields[0].upper()
+        target=fields[1]
+        if(method == "CONNECT"):
+            host, port=self._splitHostPort(target, 443)
+            pinned=self._lookup(host, int(port))
+            if(not pinned):
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                return
+            up=None
+            ambient=self._ambientProxy()
+            for ip, iport in pinned:
+                try:
+                    if(ambient is not None):
+                        up=self._connectViaAmbient(ambient, ip, int(iport))
+                    else:
+                        up=socket.create_connection((ip, int(iport)), timeout=15)
+                    break
+                except Exception:
+                    continue
+            if(up is None):
+                conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            if(rest):
+                up.sendall(rest)
+            self._pump(conn, up)
+            up.close()
+            return
+        # 绝对形式 GET/HEAD 等：http://host:port/path
+        from urllib.parse import urlsplit
+        u=urlsplit(target)
+        host, port=self._splitHostPort(u.netloc.split("@")[-1], 80)
+        pinned=self._lookup(host, int(port))
+        if(not pinned):
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return
+        path=u.path or "/"
+        if(u.query):
+            path=path + "?" + u.query
+        rewritten=(fields[0] + " " + path + " " + (fields[2] if len(fields) > 2 else "HTTP/1.1")).encode("latin-1")
+        headrest=parts[1] if len(parts) > 1 else b""
+        raw=b"\r\n".join([rewritten] + ([headrest] if headrest else [])) + b"\r\n\r\n" + rest
+        upstreamProxy=self._ambientProxy()
+        up=None
+        for ip, iport in pinned:
+            try:
+                if(upstreamProxy is not None):
+                    up=self._connectViaAmbient(upstreamProxy, ip, int(iport))
+                else:
+                    up=socket.create_connection((ip, int(iport)), timeout=15)
+                break
+            except Exception:
+                continue
+        if(up is None):
+            conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            return
+        try:
+            up.sendall(raw)
+            self._pump(conn, up)
+        finally:
+            try:
+                up.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _readHead(conn):
+        buf=b""
+        while(b"\r\n\r\n" not in buf):
+            if(len(buf) > 65536):
+                return(None, b"")
+            try:
+                d=conn.recv(4096)
+            except Exception:
+                return(None, b"")
+            if(not d):
+                return(None, b"")
+            buf+=d
+        head, rest=buf.split(b"\r\n\r\n", 1)
+        return(head, rest)
+
+    @staticmethod
+    def _splitHostPort(s: str, defaultPort: int):
+        # 返回 (host, port 字符串)；无端口时用 defaultPort
+        s=str(s or "")
+        if(s.startswith("[")):
+            host, _, tail=s.partition("]")
+            return(host[1:], tail.lstrip(":") or str(defaultPort))
+        host, sep, port=s.rpartition(":")
+        if(not host):
+            return(s, str(defaultPort))
+        return(host, port or str(defaultPort))
+
+    @staticmethod
+    def _ambientProxy():
+        for key in ("HTTP_PROXY", "http_proxy"):
+            v=os.environ.get(key)
+            if(v):
+                return(v)
+        return(None)
+
+    def _connectViaAmbient(self, proxyUrl, ip, port):
+        # 上游代理场景：把目标改写成已验 IP（CONNECT ip:port），Host 语义仍由外层隧道保持
+        import socket
+        from urllib.parse import urlsplit
+        u=urlsplit(proxyUrl if "://" in proxyUrl else "http://" + proxyUrl)
+        phost=u.hostname or ""
+        pport=u.port or 80
+        up=socket.create_connection((phost, pport), timeout=15)
+        up.sendall(("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n" % (ip, port, ip, port)).encode("latin-1"))
+        head, _rest=self._readHead(up)
+        if(head is None or b" 200" not in head.split(b"\r\n", 1)[0]):
+            up.close()
+            raise OSError("ambient proxy refused pinned connect")
+        return(up)
+
+    @staticmethod
+    def _pump(a, b):
+        import select
+        try:
+            while True:
+                r, _, _=select.select([a, b], [], [], 30)
+                if(not r):
+                    break
+                for s in r:
+                    other=b if s is a else a
+                    try:
+                        data=s.recv(65536)
+                    except Exception:
+                        data=b""
+                    if(not data):
+                        return
+                    other.sendall(data)
+        except Exception:
+            pass
 
 def rssLooksBlocked(rawHtml: str):
     """硬封禁判读（沿用 v1.2 命名）：captcha/verify 同现才判验证码页。
@@ -826,6 +1140,8 @@ def _snapshotSettings():
     snapshot={}
     for key in _settingsDefaults:
         snapshot[key]=getSetting(key)
+    # F19-c 隐式键：SSRF 闸解析超时跑在子进程里，不快照就永远只能用默认 5s
+    snapshot["dns_timeout_secs"]=getSetting("dns_timeout_secs")
     return(snapshot)
 
 def _workerEnvelopeDict(raw: str, proc, label: str = "search"):
@@ -988,7 +1304,7 @@ class BingCrawlerWebSearchProvider(WebSearchProvider):
     @property
     def display_name(self) -> str:
         # Human label shown in `hermes tools`. Defaults to `name`.
-        return "Bing Search (Direct Crawl HTML, v1.3)"
+        return "Bing Search (Direct Crawl HTML, v1.5)"
 
     def is_available(self) -> bool:
         # Cheap check — env var present, optional dep importable, etc.

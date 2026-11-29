@@ -41,6 +41,12 @@ DEFAULTS: Dict[str, Any] = {
     "voice.stt.enabled_tp": True,
     "voice.stt.model": "qwen3-asr-flash",
     "voice.stt.tp_model": "qwen-audio-3.0-asr-flash",
+    # TP 音频下载加固（2026-11-29 审计）：可信 HTTPS 下载域白名单（后缀匹配，
+    # 覆盖 dashscope/dashscope-intl/*.maas/token-plan 等 aliyuncs 实际返回域；
+    # 自建 OSS 域须显式追加，清空=全部拒绝，勿留空列表）+ 流式字节上限
+    # （超限立即断连，不整包缓冲）。
+    "voice.tp.download_hosts": ["aliyuncs.com"],
+    "voice.tp.download_max_bytes": 100_000_000,
     # t2i (§6.1) — one provider class, two construction parameter sets.
     # models = the METERED upstream's full image-model catalog, shared by both
     # variants (owner ruling: TP users pick what their plan covers themselves).

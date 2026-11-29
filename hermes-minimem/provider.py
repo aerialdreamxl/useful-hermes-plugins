@@ -13,6 +13,7 @@ Contract points that are easy to get wrong (all confirmed against Hermes source)
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -97,6 +98,95 @@ _MIRROR_DEDUPE_S = 30.0
 # Built-in memory files separate entries with a lone "§" line.
 _ENTRY_SEP_RE = re.compile(r"^\s*§\s*$", re.MULTILINE)
 _FAILURES_BEFORE_L2 = 3
+
+# -- mirror privacy + queue reliability (audit 2026-11) --------------------
+# Mirror text (startup MEMORY.md/USER.md reconcile and the on_memory_write queue) goes to
+# the embedding endpoint — on the dashscope/openai backends that means OUT of the process.
+# It is scrubbed first: what lands in SQLite and what gets embedded are both the scrubbed
+# form, so a secret written into the built-in memory files never reaches the vendor.
+_MIRROR_RETRY_ENV = "MINIMEM_MIRROR_MAX_RETRIES"
+_MIRROR_RETRIES_DEFAULT = 3
+_MIRROR_FAILURE_KEEP = 100
+_REDACTION_UNAVAILABLE_MARK = "[redaction-unavailable]"
+
+# Minimal fallback rule set: used when the host's agent.redact cannot be imported (the
+# worker/isolated runtimes), and on top of the host output for the PII shapes the host
+# deliberately leaves alone (bare mainland phone numbers, e-mail addresses).
+_LOCAL_SECRET_RES = (
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), "[redacted:key]"),
+    (re.compile(r"\b(?:ghp|gho|ghs|github_pat|xox[abpsr])[-_][A-Za-z0-9_\-]{6,}"), "[redacted:token]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{12,}\b"), "[redacted:key]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer [redacted]"),
+    (re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\b(\s*[:=]\s*)(\S+)"),
+     lambda m: f"{m.group(1)}{m.group(2)}[redacted]"),
+)
+_LOCAL_PII_RES = (
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[redacted:phone]"),
+    (re.compile(r"(?<![\w.])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![\w.])"),
+     "[redacted:email]"),
+)
+
+_host_egress_redactor: Any = None  # None = not tried yet, False = unavailable
+
+
+def _sub_all(text: str, rules: Sequence[Tuple[Any, Any]]) -> str:
+    for pattern, repl in rules:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def scrub_mirror_text(text: str) -> str:
+    """Scrub mirror-bound text before it is embedded/stored (fix: startup-mirror privacy).
+
+    Prefers the host's own egress redactor (``agent.redact.redact_for_egress``, the single
+    secret-pattern list, fail-closed) so the plugin's rules cannot drift from the host's.
+    The host redactor is regex-based only: this never consults the secret vault, so it
+    cannot pull registered credential values into a new store. Bare CN phone numbers and
+    e-mail addresses are masked by the local PII pass on top of either path.
+    """
+    if not text:
+        return text
+    global _host_egress_redactor
+    if _host_egress_redactor is None:
+        try:
+            from agent.redact import redact_for_egress  # function-local import: host-only module
+            _host_egress_redactor = redact_for_egress
+        except Exception:
+            _host_egress_redactor = False
+    if _host_egress_redactor is not False:
+        try:
+            scrubbed = _host_egress_redactor(text, urls=True)
+        except Exception:
+            scrubbed = None
+        # Fail-closed by the host returns the unavailable marker: that would silently
+        # replace the whole entry, so fall back to the local rule set instead.
+        if scrubbed and scrubbed != _REDACTION_UNAVAILABLE_MARK:
+            return _sub_all(scrubbed, _LOCAL_PII_RES)
+    return _sub_all(text, _LOCAL_SECRET_RES + _LOCAL_PII_RES)
+
+
+def _mirror_max_retries() -> int:
+    """Bounded mirror retries, env-configurable (no config.yaml key: seeding one would
+    rewrite the user's main config). Invalid values fall back to the default."""
+    raw = os.environ.get(_MIRROR_RETRY_ENV) or ""
+    try:
+        value = int(raw.strip())
+    except (TypeError, ValueError):
+        return _MIRROR_RETRIES_DEFAULT
+    return value if 1 <= value <= 10 else _MIRROR_RETRIES_DEFAULT
+
+
+def _mirror_sidecar_path(hermes_home: str) -> str:
+    """Isolated JSONL sink next to minimem.db — never inside the database itself."""
+    base = os.path.join(hermes_home, "hermes-minimem")
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "mirror_failures.jsonl")
+
+
+def _mirror_pending_path(hermes_home: str) -> str:
+    base = os.path.join(hermes_home, "hermes-minimem")
+    os.makedirs(base, exist_ok=True)
+    return os.path.join(base, "mirror_pending.jsonl")
 # Raw-score relevance gate (applied before min-max, which always yields a top score of 1.0).
 DENSE_MIN_COS = 0.25
 SPARSE_MIN_RAW = 1.5
@@ -354,6 +444,13 @@ class MinimemProvider(MemoryProvider):
         self._writer_wake = threading.Event()
         self._last_write_at = 0.0
         self._mirror_dedupe: Dict[str, float] = {}
+        # 超过重试上限的镜像项进入失败集合：落盘可观察（mirror_failures.jsonl），
+        # 不再回到队首压住后续事件（审计 2026-11：写队列可靠性）。
+        self._mirror_retries = _mirror_max_retries()
+        self._mirror_failures: List[Dict[str, Any]] = []
+        self._sidecar_lock = threading.Lock()
+        self._failure_path: Optional[str] = None
+        self._pending_path: Optional[str] = None
 
         self._last_recall: Optional[RecallStatus] = None
         self._stats_counters = {"writes": 0, "recalls": 0, "degraded": 0, "errors": 0}
@@ -399,6 +496,12 @@ class MinimemProvider(MemoryProvider):
 
             db_path = storage_path(self._hermes_home)
             self._store = Store(db_path)
+            # 镜像失败集合/未落盘队列的隔离文件（与 minimem.db 同目录，绝不在库内）。
+            try:
+                self._failure_path = _mirror_sidecar_path(self._hermes_home)
+                self._pending_path = _mirror_pending_path(self._hermes_home)
+            except OSError:
+                logger.debug("minimem: mirror sidecar dir unavailable", exc_info=True)
             # A malformed backend combination must not leave half a client configured: it
             # gets a clear problem and runs in keyword/BM25 mode until the panel is fixed.
             if non_key:
@@ -434,6 +537,9 @@ class MinimemProvider(MemoryProvider):
                 self._writer_loop, name=f"minimem-writer-{session_id}", daemon=True
             )
             self._writer_thread.start()
+            # 进程被杀/正常退出但没人调 shutdown 时的兜底：atexit 尽力落盘队列。
+            # _persist_pending 取走即出队，与 shutdown 路径不会落两遍。
+            atexit.register(self._persist_pending)
 
             self._ready = True
             if self._numpy_ok:
@@ -487,6 +593,11 @@ class MinimemProvider(MemoryProvider):
             if thread and thread.is_alive():
                 thread.join(timeout=2.0)
         self._flush_pending(force=True)
+        # 关进程时尽力 flush：剩余未落盘的镜像写入持久化到隔离文件，下次启动接回。
+        try:
+            self._persist_pending()
+        except Exception:
+            logger.debug("minimem: shutdown pending persist failed", exc_info=True)
         if self._embedder is not None:
             try:
                 self._embedder.close()
@@ -1051,8 +1162,10 @@ class MinimemProvider(MemoryProvider):
         with self._pending_lock:
             self._pending.append({
                 "action": "remove" if remove else ("replace" if previous else "add"),
-                "text": text,
-                "previous": previous or "",
+                # text 与 previous 走同一确定性脱敏，replace/remove 的按文本匹配
+                # 才能对上此前以脱敏形态入库的行（审计 2026-11：镜像隐私）。
+                "text": scrub_mirror_text(text),
+                "previous": scrub_mirror_text(previous or ""),
                 "kind": _KIND_BY_TARGET.get(target, "fact"),
                 "origin": origin,
                 "session_id": meta.get("session_id"),
@@ -1114,6 +1227,9 @@ class MinimemProvider(MemoryProvider):
         added = 0
         for target, text in candidates:
             try:
+                # 脱敏必须先于 find_by_text / _embed_document：原文绝不送嵌入端点，
+                # 入库代表也是脱敏文本（审计 2026-11：启动镜像隐私）。
+                text = scrub_mirror_text(text)
                 if self._store.find_by_text(text) is not None:
                     continue
                 result = self._embed_document(text)
@@ -1143,6 +1259,13 @@ class MinimemProvider(MemoryProvider):
             logger.info("minimem: synced %d entries from MEMORY.md/USER.md", added)
 
     def _writer_loop(self) -> None:
+        try:
+            # 上次进程退出前落盘的队列先接回来，再做启动镜像同步。
+            # 与镜像写入同契约：只有 primary 上下文消费队列，cron/子代理不接盘。
+            if self._agent_context == "primary":
+                self._restore_pending()
+        except Exception:
+            logger.debug("minimem: pending restore failed", exc_info=True)
         try:
             self._sync_builtin_memory()
         except Exception:
@@ -1183,18 +1306,107 @@ class MinimemProvider(MemoryProvider):
                 item = self._pending.pop(0)
             try:
                 self._apply_mirror(item)
-            except Exception:
+            except Exception as exc:
                 self._stats_counters["errors"] += 1
                 self._stats_counters["mirror_failed"] = self._stats_counters.get("mirror_failed", 0) + 1
-                logger.warning("minimem: mirror write failed, keeping it queued", exc_info=True)
-                with self._pending_lock:
-                    self._pending.insert(0, item)  # retry this one later, keep the order
-                break  # never re-pop the same failing item in one pass (would spin forever)
+                # 有界重试（审计 2026-11：写队列可靠性）：同一项最多重试
+                # _mirror_retries 次（默认 3，MINIMEM_MIRROR_MAX_RETRIES 可调）。
+                # 未超限：放回队首、中断本次刷新，保持原有顺序语义；超限：移入
+                # 失败集合并持久化，直接继续处理后续项，不再压住整条队列。
+                item["_attempts"] = int(item.get("_attempts") or 0) + 1
+                if item["_attempts"] <= self._mirror_retries:
+                    logger.warning(
+                        "minimem: mirror write failed (attempt %d/%d), keeping it queued",
+                        item["_attempts"], self._mirror_retries, exc_info=True,
+                    )
+                    with self._pending_lock:
+                        self._pending.insert(0, item)
+                    break  # never re-pop the same failing item in one pass (would spin forever)
+                self._quarantine_mirror(item, f"{type(exc).__name__}: {exc}")
+                continue
             applied += 1
             if not force and applied >= _WRITE_BATCH:
                 break
         if applied:
             self._last_write_at = time.time()
+
+    def _quarantine_mirror(self, item: Dict[str, Any], reason: str) -> None:
+        """超过重试上限的镜像项：移入失败集合并落盘，不再阻塞后续事件。"""
+        record = {
+            "id": item.get("id") or hashlib.sha1(
+                (item.get("text", "") + item.get("action", "")).encode("utf-8")
+            ).hexdigest()[:12],
+            "action": item.get("action"),
+            "kind": item.get("kind"),
+            "attempts": item.get("_attempts"),
+            "reason": self._redact(reason)[:500],
+            # text 入队时已脱敏；失败文件里只再留 200 字符预览，不复制整段内容。
+            "text_preview": (item.get("text") or "")[:200],
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        }
+        with self._sidecar_lock:
+            self._mirror_failures.append(record)
+            if len(self._mirror_failures) > _MIRROR_FAILURE_KEEP:
+                del self._mirror_failures[: len(self._mirror_failures) - _MIRROR_FAILURE_KEEP]
+        self._stats_counters["mirror_quarantined"] = self._stats_counters.get("mirror_quarantined", 0) + 1
+        logger.warning("minimem: mirror write quarantined after %s attempts: %s",
+                       record.get("attempts"), record.get("reason"))
+        self._append_failure_record(record)
+
+    def _append_failure_record(self, record: Dict[str, Any]) -> None:
+        if not self._failure_path:
+            return
+        try:
+            with open(self._failure_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError:
+            logger.debug("minimem: cannot persist mirror failure record", exc_info=True)
+
+    def _persist_pending(self) -> None:
+        """尽力落盘未处理队列（审计 2026-11：关进程丢失风险的最小缓解）。
+
+        写入即出队：shutdown 与 atexit 都会调用，取走语义保证同一项不会被落两遍，
+        下次启动 restore 回来也不会重复插入。
+        """
+        if not self._pending_path:
+            return
+        with self._pending_lock:
+            items = list(self._pending)
+            self._pending.clear()
+        if not items:
+            return
+        try:
+            with open(self._pending_path, "a", encoding="utf-8") as fh:
+                for item in items:
+                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            logger.info("minimem: persisted %d pending mirror writes", len(items))
+        except OSError:
+            logger.debug("minimem: cannot persist pending mirror writes", exc_info=True)
+
+    def _restore_pending(self) -> None:
+        """启动时把上次进程退出前落盘的队列接回来（读取后即删除落盘文件）。"""
+        if not self._pending_path or not os.path.exists(self._pending_path):
+            return
+        restored = 0
+        try:
+            with open(self._pending_path, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+            os.remove(self._pending_path)
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("action"):
+                    self._pending.append(item)
+                    restored += 1
+        except OSError:
+            logger.debug("minimem: cannot restore pending mirror writes", exc_info=True)
+        if restored:
+            logger.info("minimem: restored %d pending mirror writes from last run", restored)
 
     def _apply_mirror(self, item: Dict[str, Any]) -> None:
         assert self._store is not None and self._settings is not None
@@ -1430,6 +1642,10 @@ class MinimemProvider(MemoryProvider):
             "last_write": recent[0]["created"] if recent else None,
             "counters": dict(self._stats_counters),
             "pending_mirror": len(self._pending),
+            # 失败集合可观察（审计 2026-11）：最近若干条隔离记录 + 落盘位置。
+            "mirror_failures": len(self._mirror_failures),
+            "mirror_failures_recent": self._mirror_failures[-5:],
+            "mirror_failure_file": self._failure_path,
         }
 
     # -- session plumbing --------------------------------------------------

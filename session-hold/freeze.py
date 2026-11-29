@@ -16,7 +16,9 @@ Two seamless mechanisms behind the same /hold + /unhold commands:
    is passed through and the hold degrades to tool-block (v1) semantics.
    After a process restart the NEXT API call of the held session RE-PARKS
    (held + park-mode + no live parked thread), so the invisible pause keeps
-   working post-restart too — /unhold from any window releases it.
+   working post-restart too — /unhold from any window releases it. Aging
+   bound: a held record older than HELD_MAX_AGE_SECS is EXPIRED — it never
+   re-parks, re-blocks or replays a returning session, and is safe to reap.
 
 2. FREEZE/REPLAY (/unhold after a restart, before the session sends anything
    new): the frozen payload is the complete model-visible context at the pause
@@ -75,6 +77,11 @@ _SWEEP_MIN_INTERVAL_SECS = 300.0  # opportunistic frozen/ sweep: at most once pe
 REPLAY_FRAME_CAP = 48            # per episode: appended assistant rows beyond this end it
 POLL_SECS = 0.4
 DEFAULT_PARK_TTL_SECS = 8 * 3600
+ARM_TTL_SECS = 8 * 3600          # an armed-but-never-fired hold expires so a stale
+                                 # /hold can't booby-trap tomorrow's new work
+HELD_MAX_AGE_SECS = 24 * 3600    # a held record past this age is EXPIRED: it must
+                                 # never re-park/re-block a returning session and is
+                                 # safe to clean up (matches _SNAP_MAX_AGE_SECS)
 
 
 # ------------------------------------------------------------- payload utils
@@ -151,6 +158,58 @@ def _as_ts(value: Any) -> float:
         return float(value or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _age_stamp(v: dict) -> float:
+    """When this hold first went active: the OLDEST of armed_at/held_at/
+    parked_at, so a record that keeps re-parking can't launder its age."""
+    cands = [t for t in (_as_ts(v.get("armed_at")), _as_ts(v.get("held_at")),
+                         _as_ts(v.get("parked_at"))) if t > 0]
+    return min(cands) if cands else 0.0
+
+
+def is_expired(v: Optional[dict], now: Optional[float] = None) -> bool:
+    """Aging bound for a state record (shared by __init__.py's commands/hooks
+    and this module's middlewares — one state machine, not two):
+      - armed never fired  -> gone after ARM_TTL_SECS (stale /hold trap)
+      - held (park/toolblock) -> EXPIRED after HELD_MAX_AGE_SECS: never re-park,
+        re-block or replay a returning session again; safe to clean up.
+    An entry with no usable timestamp counts as infinitely old (fail-open:
+    a garbage record must never pause a live session)."""
+    if not v:
+        return False
+    stamp = time.time() if now is None else _as_ts(now)
+    phase = v.get("phase")
+    if phase == "armed":
+        return stamp - _as_ts(v.get("armed_at")) > ARM_TTL_SECS
+    if phase == "held":
+        return stamp - _age_stamp(v) > HELD_MAX_AGE_SECS
+    return False
+
+
+def reap_expired(state: Dict[str, dict], store: Optional[SnapshotStore] = None) -> List[str]:
+    """Pop armed/held entries past their aging bound from the live state dict
+    (caller holds the plugin lock); optionally discard their snapshots too —
+    an aged-out hold must not leave a stray frozen/ file behind. Keys with a
+    live parked thread in THIS process are skipped (the park loop owns their
+    lifecycle; its own TTL ends the park). Never raises on a bad entry."""
+    reaped: List[str] = []
+    try:
+        for k, v in list(state.items()):
+            if not is_expired(v):
+                continue
+            if PARKS.has_parked(k):
+                continue
+            state.pop(k, None)
+            if store is not None:
+                try:
+                    store.discard(k)
+                except Exception:  # noqa: BLE001
+                    pass
+            reaped.append(k)
+    except Exception as exc:  # noqa: BLE001 - housekeeping never breaks a turn
+        logger.debug("session-hold: reap_expired failed open: %s", exc)
+    return reaped
 
 
 # Process-wide sweep throttle: the first caller in this process always sweeps
@@ -381,6 +440,7 @@ def make_park_middleware(state: Dict[str, dict], lock: threading.RLock,
         return bool(v and v.get("mode", "park") == "park"
                     and not v.get("replay")
                     and v.get("phase") in {"armed", "held"}
+                    and not is_expired(v)   # 老化界限：过期记录绝不再重挂
                     and not PARKS.has_parked(k))
 
     def llm_execution(request: Dict[str, Any] = None, next_call: Callable = None,
@@ -551,6 +611,10 @@ def make_request_replay_middleware(state: Dict[str, dict], lock: threading.RLock
                         persist()
                 log_fn(f"replay episode for {key} ended ({reason}); hold released")
                 return None
+
+            if is_expired(state.get(key)):
+                # 老化界限：过期的 held 记录不再驱动回放，剧集就地收尾
+                return _end("hold record expired (aging bound)")
 
             snap = store.load(key)
             if snap is None:

@@ -151,7 +151,10 @@ def shutdown() -> None:
 
 
 def worker_meta() -> dict:
-    """给 side-env worker 的公开端点；握手 token 只走 Supervisor 的 stdin。"""
+    """给 side-env worker 的公开端点；握手 token 只走 Supervisor 的 stdin。
+    契约层级（CONTRACT §3 / §11.2，audit2026-1）：该块由 supervisor._write_meta 写进
+    tray_meta.json 的 approval 子块，并同步镜像到顶层 approval_endpoint——worker 侧
+    读取按「approval 子块优先、顶层回退」，两端层级必须一致，否则弹窗拿不到端点。"""
     return {"approval_endpoint": _IPC_ENDPOINT} if _IPC_ENDPOINT else {}
 
 

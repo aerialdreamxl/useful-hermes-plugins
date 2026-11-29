@@ -116,3 +116,26 @@ key = `<prefix>/<dir名>`，如 `custom-plugins/smart-terminal-cwd`）。`ctx.ge
 压缩重发、钉值变更重发、路径分隔符等价、未接管会话静默。
 旧 `../stc_test.py`（表面判据/双键钉住/守卫重断言等 15 项）已失散，如找回请放
 `tests/` 下。
+`tests/test_explicit_cd.py`（v1.3.0 审计回归，stdlib unittest，无需 pytest）：
+20 项断言覆盖四项验收——新会话默认生效、显式 cd 后下一条命令不被改回、
+远端会话后端不误用本地自动值、无效目录/宿主拒绝如实报错不静默。
+
+## 显式 cd 让位修复（v1.3.0，2026-11-29 审计）
+
+缺陷：`pre_tool_call` 守卫把"记录 ≠ 钉值"一律当宿主冲值补写，用户合法的
+`cd` 会在下一条命令被改回初始目录；后端判断只读进程 `TERMINAL_ENV`，
+多路复用 gateway 里远端会话会被钉上宿主路径。修复（全部写入口共享）：
+
+1. **(a) 起点让位**：`on_session_start` 遇宿主登记 `explicit_cwd` 的会话或
+   已有钉值/让位状态的键（重开重注册）不再钉默认值。
+2. **(b) 按会话复核后端**：`_apply` 统一走 `_backend_is_local_for(keys)`——
+   会话所绑 profile 的后端优先（复用 `tui_gateway.server._bound_terminal_backend`），
+   查不到才退回进程级 `TERMINAL_ENV`/`terminal.backend`。远端会话拒钉宿主路径。
+3. **(c) cd 让位**：守卫检测显式换目录（命令指纹 `cd|pushd|Set-Location`/
+   `os.chdir(`/`%cd`，或载体证据：记录离开钉值而 overrides 仍==钉值——宿主冲值
+   必经 `register_task_env_overrides` 同写两载体，造不出这种组合）→ 键进
+   `_released`，本会话不再重申自动目录；`pre_llm_call` 便签同步静默。
+   cd 命令失败没挪记录则撤销记账、恢复守护。`/terminal-cwd <路径>` 与
+   `terminal_cwd` 工具是显式意图（force），重新接管并清除让位状态。
+4. **失败可见**：`_apply` 拒写返回原因；显式切换失败如实回文案，工具层
+   `ok:false`；守卫重申被拒写 INFO 日志，不再静默。

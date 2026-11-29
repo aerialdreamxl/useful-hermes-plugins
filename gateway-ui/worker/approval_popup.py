@@ -118,6 +118,7 @@ class ApprovalPopupWindow(QWidget):
         self._animate = bool(animate)
         self._slot = 0
         self._closing = False
+        self._retry = False        # audit2026-2：IPC 发送失败 → 窗保留可重试
         self.last_choice = None       # 样例/取证可读
         self._anim = None
 
@@ -284,14 +285,27 @@ class ApprovalPopupWindow(QWidget):
         if self._closing:
             return
         self.last_choice = choice
+        keep_open = False
         if self._on_choice is not None:
             try:
-                self._on_choice(self.rid, self.digest, choice)
+                # audit2026-2：回调明确返回 False（发送失败）→ 不收窗，保留可重试。
+                keep_open = self._on_choice(self.rid, self.digest, choice) is False
             except Exception:
-                pass
+                keep_open = True   # 回调抛异常同样不静默收窗（决策未送达）
+        if keep_open:
+            self.retry_hint()
+            return
         self.slide_out()
 
+    def retry_hint(self):
+        """audit2026-2：IPC 发送失败提示（常驻倒计时行，红色），窗保持可点重试。"""
+        self._retry = True
+        self.lbl_countdown.setText("发送失败，请点击重试")
+        self.lbl_countdown.setStyleSheet(f"color: {DENY_RED}; background: transparent;")
+
     def _tick_countdown(self):
+        if self._retry:
+            return          # 发送失败提示常驻，不被倒计时覆盖
         try:
             exp = float(self.req.get("expires_ts") or 0)
         except (TypeError, ValueError):
@@ -442,27 +456,41 @@ class ApprovalPopupManager:
 
     # ------------------------------------------------------------ 注入 ----
     def _on_choice(self, rid: str, digest: str, choice: str):
-        """真窗按钮 → 写 resp（worker 单写者，按 req 快照修剪陈旧条目）+ 收窗。"""
+        """真窗按钮 → 先经 IPC 送达宿主，成功才标已答+收窗（audit2026-2）。
+        发送失败返回 False → 窗维持未答可重试；withdrawn/req 快照仍会正常收窗。"""
+        if not self._write_resp(rid, digest, choice):
+            return False
         self._answered.add(rid)
         w = self.popups.pop(rid, None)
         if w is not None:
             w.slide_out()
-        self._write_resp(rid, digest, choice)
+        return True
 
-    def _write_resp(self, rid: str, digest: str, choice: str):
+    def _write_resp(self, rid: str, digest: str, choice: str) -> bool:
         # 审批决定不落共享目录：同用户进程可伪造/重放 approval_resp.json。
         # endpoint 可公开，token 只由宿主经 stdin 握手注入 worker 内存。
-        endpoint = str(self.meta.get("approval_endpoint") or "")
+        # audit2026-1 端点层级：supervisor 写 approval 子块（worker_meta 原样）并镜像
+        # 顶层 approval_endpoint；此处按「approval 子块优先、顶层回退」读，兼容旧 meta。
+        block = self.meta.get("approval")
+        block = block if isinstance(block, dict) else {}
+        endpoint = str(block.get("approval_endpoint")
+                       or self.meta.get("approval_endpoint") or "")
         token = str(self.meta.get("approval_handshake") or "")
         spawn_token = str(self.meta.get("spawn_token") or "")
         payload = {"request_id": rid, "digest": digest, "choice": choice,
                    "token": token, "spawn_token": spawn_token}
+        if not endpoint:
+            # 端点缺失=宿主 IPC 未就绪：不发注定失败的请求，回执 ok=False 让窗可重试
+            self.last_resp = {"request_id": rid, "choice": choice, "ok": False}
+            return False
         try:
             result = ApprovalResponseClient.send(endpoint, payload)
-            self.last_resp = {"request_id": rid, "choice": choice,
-                              "ok": bool(result.get("ok"))}
+            ok = bool(result.get("ok"))
+            self.last_resp = {"request_id": rid, "choice": choice, "ok": ok}
+            return ok
         except Exception:
             self.last_resp = {"request_id": rid, "choice": choice, "ok": False}
+            return False
 
     # ------------------------------------------------------------ 样例 ----
     def show_sample(self):

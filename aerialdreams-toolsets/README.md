@@ -54,6 +54,7 @@ hermes tools            # 应看到 5 行：🔌 Bilibili / Bilibili_unsafe / Mu
 | `asr_wait_seconds` | 300 | 异步提交后前台最多等多久 |
 | `asr_poll_interval` | 5 | 轮询间隔 |
 | `asr_watch_max_seconds` | 7200 | 后台线程最长等待 |
+| `asr_result_hosts` | `aliyuncs.com` | 转写结果下载/临时上传允许的域名后缀（逗号分隔，HTTPS only） |
 | `omni_model` | `qwen3.8-omni-flash` | Qwen-Omni 模型 |
 | `omni_max_file_mb` | 7.4 | Base64 后需 <10MB，原始文件目标 |
 
@@ -97,6 +98,7 @@ androidfb(action="devices")
 - **adb/fastboot**：优先 `AERIALDREAMS_ADB` / `AERIALDREAMS_FASTBOOT` 环境变量，其次 PATH。`flash` / `oem`（fastboot）与 `shell` / `am` / `pm` / `install` / `uninstall`（adb）必须显式 `confirm=true`——这些动作要么不可逆、要么等于在设备上执行任意命令，模型被注入文本忽悠时不能一键执行。
 - **confirm 的诚实边界**：`confirm` 是模型自设参数，宿主不代审批——它挡的是"顺手误触"，挡不住被说服的模型；真正的闸门是 `group_android_enabled` 默认关（不打开组，这些工具根本不注册）与"仅在用户明确指令下执行"的纪律。
 - **输出/输入路径边界**：`bili_download(filename)`、`ffmpeg(output)`、`screenshot(path)`、`androidadb(pull local / screenshot path)` 一律钳制在 `$HERMES_HOME/cache/scratch/aerialdreams/` 的 realpath 范围内，越界直接报错；写路径默认拒绝覆盖已存在文件（bili_download 例外：允许重写 scratch 内自己的缓存）。`dashscope_asr / dashscope_qwenomni_analysis` 的本地 `source` 必须位于 scratch 或 plugin-data 的 realpath 范围内，且过媒体扩展名/MIME 与大小硬校验（base64 路径 10MB 上限），`~/.ssh`、`.env` 这类任意路径不会被读入 base64 或上传；http(s) URL 与 data URI（≤10MB 校验）行为保留。ffmpeg 的 `input/video/audio/subtitle` 保留任意本地路径工作流，但强制媒体扩展名/MIME + 2GB 大小校验。B 站流媒体下载 URL 走 HTTPS + host 白名单（bilibili.com / bilivideo.com(.cn) / hdslb.com），且不跟随重定向。
+- **ASR 凭证隔离**：转写结果 `transcription_url` 是带签名的临时 OSS 地址，下载**不带 API Key**（与百炼任务 API 分离），且限 HTTPS + 域名白名单（`asr_result_hosts`，默认 `aliyuncs.com`，主端点域名自动计入）+ 重定向逐跳校验；`_upload_temp` 的 `upload_host` 目的地同样校验在白名单域内。轮询/提交等任务 API 行为不变。
 - **不可信文本围栏**：B 站的标题、简介、UP 签名、评论、弹幕、字幕一律包进 ```` ```untrusted ```` 围栏并在首个字段前加一行固定警示（`[外部内容·不可信]`），内容里自带的连续反引号会被打断，防止"用代码块越狱"。字段层级与键名不变，`bvid`/`cid`/`author`/用户名等标识字段不围栏（下游过滤要能直接比较）。风险承认：UP 名/用户名仍是不围栏的窄通道，属刻意取舍。
 - **截屏**：PowerShell + `System.Drawing` 走主路径；Pillow 兜底改在**一次性子进程**里跑并设 Per-Monitor-V2 DPI——以前是父进程直接调 `SetProcessDpiAwareness`，那会把整个 Hermes 进程的 DPI 模式永久改掉，影响同进程里所有 GUI 代码。
 - **ffmpeg**：需要 PATH 上有 `ffmpeg`/`ffprobe`（以本机 PATH 为准）。

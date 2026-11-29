@@ -10,13 +10,17 @@ session store (``state.db``). Three endpoints:
 - ``GET /sessions/{id}/export``        — reconstructed OpenAI ``messages[]``
 
 Safety contract:
-- Every connection opens ``state.db`` with ``PRAGMA query_only = ON`` —
-  this backend can NEVER write to the session store.
+- Every connection opens ``state.db`` as a real read-only SQLite connection
+  (``file:`` URI + ``mode=ro``, no ``immutable=`` — WAL-safe) — this backend
+  can NEVER write to the session store.
 - ``/export`` carries its own auth check: it requires the dashboard session
   token (header ``X-Hermes-Session-Token`` or ``?token=``), the same value the
-  SPA receives as ``window.__HERMES_SESSION_TOKEN__``. Token-less requests from
-  a non-loopback peer are refused with 403; loopback stays allowed (with a
-  warning) so the local viewer keeps working.
+  SPA receives as ``window.__HERMES_SESSION_TOKEN__``, OR a principal the host
+  seams already authenticated (``token_authenticated`` / native / OAuth
+  session). There is NO loopback pass: any local process can dial 127.0.0.1,
+  so a token-less export is refused with 403 regardless of peer address
+  (matches README). List/message endpoints stay plugin-check-free (read-only
+  metadata), still behind the host's blanket ``/api/*`` auth.
 - Reconstruction is deterministic and lossless: ``content`` + ``tool_calls`` +
   ``tool_call_id`` + ``reasoning`` map 1:1 onto the OpenAI chat schema.
   Hermes' ``api_content`` column is ~all NULL in practice, so we rebuild
@@ -54,7 +58,7 @@ _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 def _core_session_token() -> str:
-    """核心进程的会话令牌；核心模块不可用时返回 ""（随后只放过 loopback）。"""
+    """核心进程的会话令牌；核心模块不可用时返回 ""（届时须走外层已认证主体）。"""
     try:
         from hermes_cli import web_server
 
@@ -91,7 +95,7 @@ def _is_loopback(request: Request) -> bool:
 
 
 def _require_export_token(request: Request) -> None:
-    """导出端点的独立鉴权：令牌/核心已认证主体 → loopback 告警放行 → 其余 403。"""
+    """导出端点的独立鉴权：令牌/核心已认证主体 → 其余 403（loopback 不豁免）。"""
     if (getattr(request.state, "token_authenticated", False)
             or getattr(request.state, "native_http_principal", None)
             or getattr(request.state, "hosted_http_authenticated", None) is True):
@@ -102,9 +106,9 @@ def _require_export_token(request: Request) -> None:
     if _has_session_token(request):
         return
     if _is_loopback(request):
+        # 本机任何进程都能开 127.0.0.1，来源不是身份 —— 只记日志，不放行
         peer = getattr(getattr(request, "client", None), "host", "?")
-        log.warning("agent-trace-viewer: /export 无会话令牌，来源 loopback(%s)，兼容放行", peer)
-        return
+        log.warning("agent-trace-viewer: /export 无会话令牌，来源 loopback(%s)，拒绝", peer)
     raise HTTPException(status_code=403, detail="export requires the dashboard session token")
 
 
@@ -137,9 +141,12 @@ def _state_db_path() -> Path:
 
 
 def _connect() -> sqlite3.Connection:
-    con = sqlite3.connect(str(_state_db_path()))
+    # 真只读连接：file: URI + mode=ro（sqlite 层直接拒写，不再依赖 PRAGMA）。
+    # 不加 immutable=1 —— state.db 常为 WAL 且宿主进程随时在写，immutable 会
+    # 绕过 WAL/shm 读到过期快照甚至报错；mode=ro 对 WAL 库可正常跟随写入方。
+    db = _state_db_path()
+    con = sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA query_only = ON")  # hard read-only guarantee
     return con
 
 
@@ -299,7 +306,7 @@ async def export_messages(session_id: str, request: Request) -> dict:
     Internal rows (role='session_meta') are skipped.
 
     Auth: requires the dashboard session token (see ``_require_export_token``);
-    a token-less non-loopback caller gets 403.
+    loopback is NOT exempt — a token-less caller gets 403 from any peer.
     """
     _require_export_token(request)
     with _connect() as con:
