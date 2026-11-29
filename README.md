@@ -16,7 +16,7 @@
 
 个别插件还需要额外配置（API Key、价目表、指定后端），都在各自 README 的《安装与启用》一节里写清了。
 
-**两个安装例外要知道**：`hermes-minimem` 是记忆 provider，provider 发现器**不认一级子目录**（只扫 `$HERMES_HOME/plugins/` 平铺一级），必须平铺放置或建同名链接，装法见其 README 文首；`hermes-provider-advanced` 的 model-provider 桥需要出现在 `$HERMES_HOME/plugins/model-providers/` 下（插件在 CLI/agent 启动时自动生成，也可手动复制），步骤见其 README。
+**几个安装例外要知道**：`hermes-minimem` 是记忆 provider，provider 发现器**不认一级子目录**（只扫 `$HERMES_HOME/plugins/` 平铺一级），必须平铺放置或建同名链接，装法见其 README 文首；`hermes-provider-advanced` 的 model-provider 桥需要出现在 `$HERMES_HOME/plugins/model-providers/` 下（插件在 CLI/agent 启动时自动生成，也可手动复制），步骤见其 README。`desktop-usage` 的桌面半包和 API 也要求顶层同名目录或链接，见[安装说明](desktop-usage/README.md#部署与生效)。
 
 ## 支持情况？
 在 Hermes Agent 可以运行的前提下，这些插件应该都能用。
@@ -24,11 +24,14 @@
 Windows 与 Linux 实测过；macOS 理论上没有平台相关问题，但没人试过，遇到问题欢迎提 issue。
 
 ## 后端类
+- **[delegator-route](delegator-route/README.md)**：实验性委派后端，同一批子代理可选用不同供应商、模型与推理强度。供应商限额目前只校验配置，不执行限流；启用前请看已知路由边界。
 - **[web-bingsearch](web-bingsearch/README.md)**: 一次将Microsoft Bing搜索的RSS Feed转化为Hermes Agent搜索后端的尝试，不过有些失败。零Key零成本，但 Bing 的反爬蜜罐只能治标，建议当兜底而不是主力。
 - ~~**[web-dashscope](_archived-plugins-dont-use/web-dashscope/README.md)**: 将阿里云百炼平台提供的增强网页搜索工具和网页爬取工具MCP直接连接到Hermes Agent搜索后端，推荐使用。纯标准库手搓 MCP 协议，无需安装 mcp SDK；抓网页直接回 Markdown 正文而不是原始 HTML，省 token。~~**已废弃，功能并入 dashscope-native（web 搜索/正文提取通道）。**
 - ~~**[t2i-bailian](_archived-plugins-dont-use/t2i-bailian/README.md)**: 将阿里云百炼平台上面提供的文生图模型以文生图后端的形式接入Hermes Agent，亲测Token Plan可用。~~**已废弃，功能并入 dashscope-native（按量后端名 dashscope，Token Plan 名 dashscope-tp）。**
 
 ## 改善类
+- **[desktop-usage](desktop-usage/README.md)**：Hermes 桌面用量看板，只读显示 Token 热力图、统计卡和模型排行。桌面物化需有 `plugins/desktop-usage` 顶层入口；热图不用于精确每日对账。
+- **[session-management-extended](session-management-extended/README.md)**：可选的会话归档、尘封和空会话清理策略，附尘封记录读取工具。先用 `dry_run` 查看候选，再开启实际策略。
 - **[smart-terminal-cwd](smart-terminal-cwd/README.md)**: 可按系统、按会话类型配置终端默认目录的插件，在一定程度上改善 Hermes Agent 默认目录设置不清晰的问题。
 - **[session-hold](session-hold/README.md)**: 使用/hold和/unhold轻松暂停或继续会话，对Agent无感。模型全程不知道中间停过，进程被杀后重启也能靠快照回放无缝续跑。
 - **[better-pricing](better-pricing/README.md)**: 配置简单的报价表插件，给自定义模型注入价格数据，供用量统计使用。专治百炼 / Token Plan 用户在 `hermes insights` 和桌面端看到一排 `$0.00 unknown` 的问题，支持多币种与按次计费体系。

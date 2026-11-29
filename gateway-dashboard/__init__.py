@@ -62,13 +62,19 @@ _NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
 
 
 def _already_serving(host: str, port: int) -> bool:
-    """端口上已有 HTTP 服务 → 复用不双起。只判“有没有 HTTP 响应”，不判内容。
+    """端口上已有 HTTP 服务 → 该端口上“有东西在应答”。只判存在性，身份由
+    _responder_is_hermes 另判（审计2026-11：任何 HTTP 应答 ≠ Hermes，占端口方
+    可能是别的服务，单靠本函数复用会把别人的实例当自家）。
 
     鉴权门开启时根路径回 401/403/302，旧实现要求 HTML 含 __HERMES_SESSION_TOKEN__
     才认，于是探针恒假：每个 gateway 事件都踢一个注定失败的子进程（F23）。
     现在任何 HTTP 状态码（含 401/403/302）都算已在服务；只有连接拒绝/超时/非 HTTP
     应答（URLError 一族）才算没起。
+
+    §5 硬闸前置到探测函数本身：非 loopback 地址一律不发包（假 host 不再漏探测）。
     """
+    if host not in _LOOPBACK:  # §5 硬闸：探测前先过本地地址约束，非本地直接 False
+        return False
     try:
         with _NO_REDIRECT_OPENER.open(f"http://{host}:{port}/", timeout=2.0):
             return True
@@ -76,6 +82,31 @@ def _already_serving(host: str, port: int) -> bool:
         return True  # 401/403/302…：服务器在，只是拒了匿名访问
     except Exception:
         return False  # 连接拒绝/超时/非 HTTP：真的没起
+
+
+def _responder_is_hermes(host: str, port: int) -> bool:
+    """确认端口上的应答者就是 Hermes：GET 宿主已知健康路径 /api/health，核对特征响应。
+
+    宿主实查：/api/health 在 dashboard_auth/public_paths.py 的放行名单里（两道鉴权门
+    都放过，匿名可读），应答体由 hermes_cli/web_routers/status.py:get_health 生成，形如
+    {"ok": true, "version": ..., "displayVersion": ..., "commit": ..., "auth_required": bool}。
+    占端口的别的服务（或更老的无此路由的后端）给不出这个形状。判“确认不了”一律按
+    不是 Hermes 处理——宁可不复用、重新拉起，绝不为省事复用不明实例（审计2026-11）。
+    """
+    if host not in _LOOPBACK:
+        return False
+    try:
+        req = urllib.request.Request(f"http://{host}:{port}/api/health",
+                                     headers={"Accept": "application/json"})
+        with _NO_REDIRECT_OPENER.open(req, timeout=2.0) as resp:
+            if resp.status != 200:
+                return False  # 非 200：路由缺失/被拒，拿不到特征响应
+            data = json.load(resp)
+    except Exception:
+        return False
+    return (isinstance(data, dict) and data.get("ok") is True
+            and isinstance(data.get("version"), str)
+            and isinstance(data.get("auth_required"), bool))
 
 
 def _dashboard_root() -> Path | None:
@@ -168,9 +199,11 @@ def _write_dashboard_url(host: str, port: int) -> None:
 
 
 def _wait_ready(host: str, port: int) -> bool:
+    """自起后握手：必须确认应答者是 Hermes 本身（审计2026-11）。若端口被别的服务
+    占着，子进程绑不上口即退出，这里只判存在性会把冒名者当成自家就绪证据。"""
     deadline = time.monotonic() + _HANDSHAKE_TIMEOUT_S
     while time.monotonic() < deadline:
-        if _already_serving(host, port):
+        if _responder_is_hermes(host, port):
             return True
         time.sleep(_HANDSHAKE_INTERVAL_S)
     return False
@@ -204,10 +237,9 @@ def _run(ctx) -> None:
             logger.warning("gateway-dashboard: port=%r 非整数，本次放弃", settings["dashboard_port"])
             return
         host, port = str(settings["host"]), int(settings["dashboard_port"])
-        if _already_serving(host, port):
-            logger.info("gateway-dashboard: %s:%s 已有实例，探测复用不双起", host, port)
-            _write_dashboard_url(host, port)
-            return
+        # 审计2026-11：校验前置——§5 loopback 硬闸、端口合法性、web_dist 存在全部经
+        # _launch_cmd 在第一次探测之前定稿；脏配置一个包都不发（旧序先探后验，非本地
+        # host 会先把探测包发出去）。_already_serving 自身也带闸，双保险。
         root = _dashboard_root()
         if root is None:
             logger.warning("gateway-dashboard: 无法定位项目根，放弃")
@@ -215,6 +247,16 @@ def _run(ctx) -> None:
         cmd = _launch_cmd(settings, root)
         if cmd is None:
             return
+        if _already_serving(host, port):
+            # 复用判断必须确认响应者就是 Hermes（审计2026-11）：端口上有 HTTP 应答
+            # ≠ 是我们的 dashboard，占端口的可能是别的服务。确认不了就不复用，
+            # 宁可重新拉起（撞口则子进程起不来，握手超时清 flag，安全失败）。
+            if _responder_is_hermes(host, port):
+                logger.info("gateway-dashboard: %s:%s 已有 Hermes 实例，探测复用不双起", host, port)
+                _write_dashboard_url(host, port)
+                return
+            logger.warning("gateway-dashboard: %s:%s 有应答但身份未确认是 Hermes，"
+                           "不复用，改自起", host, port)
         proc = _spawn(cmd, root)
         logger.info("gateway-dashboard: 踢起 dashboard 子进程 pid=%s cmd=%s", proc.pid, " ".join(cmd[1:]))
         if _wait_ready(host, port):

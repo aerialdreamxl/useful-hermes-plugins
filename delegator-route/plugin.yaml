@@ -1,0 +1,11 @@
+name: delegator-route
+version: 0.1.0
+description: "委派逐任务模型路由：delegate_task 的 tasks[] 增加 route={provider,model,effort} 参数，同批子代理可分别走不同供应商/模型/推理强度；省略 route 时沿用 delegation 默认路由。providers 设置解析并校验 max_batch（强制执行属核心 Gateway 额度管理器，阶段二）。"
+author: "@AerialdreamXL + AI collaborator"
+manifest_version: 1
+kind: backend
+config_schema:
+  providers:
+    type: dict
+    default: {}
+    description: "供应商并发额度表：{<provider-id>: {max_batch: <int>}}。max_batch 只接受正整数、0 或未配置（0/未配置=不加供应商级限制）；小数、负数、布尔、字符串及多余字段一律配置错误，路由到该供应商的任务被拒绝。额度统计范围=当前 Gateway 内活跃会话+活跃子代理（PROMPT D8），由核心 Gateway 管理器强制执行（D10，阶段二）；本插件只解析校验并供表。缺键自动补 {}，显式值绝不回写覆盖。"

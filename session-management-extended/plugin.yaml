@@ -1,0 +1,66 @@
+name: session-management-extended
+version: "0.6.0"
+description: "Extended session lifecycle: idle-archive, keep-last-N lineages, dust (export+summary before delete), empty-session reap, dust reading tools. Dry-run first; deletion gated behind verified dust."
+author: "AerialdreamXL (built by Feather)"
+kind: standalone
+tags:
+  - sessions
+  - retention
+  - housekeeping
+provides_hooks:
+  - on_session_delete
+provides_tools:
+  - dust_list
+  - dust_summary
+  - dust_content
+config_schema:
+  dry_run:
+    type: bool
+    label: 干跑模式
+    description: "true=全部策略只写候选清单进 ledger，零写入零删除。先开这个看效果。"
+    default: false
+  idle_archive_days:
+    type: int
+    label: 闲置归档（天）
+    description: "闲置 N 天自动归档（接管官方 sessions.auto_archive 语义，沿用官方自动归档旗标让续聊能自然回来）。-1=禁用（默认），正整数=启用；0/非法按 -1。建议 7。"
+    default: -1
+  keep_last_n:
+    type: int
+    label: 保留最近 N 个会话
+    description: "普通会话最多保留 N 个 lineage，其余归档（上限语义；置顶与开放会话不占名额、不被归档）。-1=禁用，建议 20。"
+    default: -1
+  dust_days:
+    type: int
+    label: 尘封阈值（天）
+    description: "已归档且超 N 天未手动恢复的会话尘封：先落 export.json+summary.md 并校验，再删 DB 原件（逐条带围栏删除）。-1=禁用，建议 30。"
+    default: -1
+  reap_empty_enabled:
+    type: bool
+    label: 空会话收割
+    description: "收割零消息、无标题、无子会话、未置顶、已结束的会话（逐条事务内复检，不走 bulk 口——bulk 不豁免 pin/title）。"
+    default: false
+  dust_ttl_days:
+    type: int
+    label: 尘封件保留（天）
+    description: "尘封件 N 天后轮换删除（只删本插件登记件，陌生文件永不触碰）。-1=永久保留（默认）。"
+    default: -1
+  dust_copy_transcript:
+    type: bool
+    label: 尘封附原始副本
+    description: "尘封件加存 jsonl 原件副本（体积翻倍）。"
+    default: false
+  dust_reuse_summary:
+    type: bool
+    label: 复用压缩摘要
+    description: "被尘封会话若已有压缩摘要，summary.md 直接复用不再调模型（纯省钱）。"
+    default: true
+  restore_grace_days:
+    type: int
+    label: 恢复宽限（天）
+    description: "手动恢复过的会话 N 天内不再被自动归档/尘封（防刚捞回来又被扫走）。-1=禁用宽限，建议 3。"
+    default: 3
+  exclude_platforms:
+    type: str
+    label: 来源黑名单
+    description: "CSV，全策略不碰这些 source（如 cron,subagent）。留空=不排。"
+    default: ""

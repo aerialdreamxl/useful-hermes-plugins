@@ -1,0 +1,11 @@
+{
+  "name": "desktop-usage",
+  "label": "Desktop Usage",
+  "description": "DSH Claude-Code-style usage board data API: read-only grouped rows over state.db for the desktop dock + Usage page.",
+  "icon": "BarChart3",
+  "version": "0.1.0",
+  "tab": {
+    "hidden": true
+  },
+  "api": "plugin_api.py"
+}
