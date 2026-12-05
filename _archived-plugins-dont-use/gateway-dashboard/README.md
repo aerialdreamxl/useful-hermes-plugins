@@ -1,3 +1,5 @@
+# 这是个用不了的废案，仅供整活研究
+---
 # gateway-dashboard
 
 单插件一体：dashboard 懒起胶水 + 活动页宿主。需求书：`D:\02-DIY\00日期分类\20261113\gateway-dashboard\PROMPT.md`（v3）。

@@ -120,16 +120,25 @@ for sid in ("k-4", "k-5"):
     aa[sid] = {"ts": now - 2 * 86400, "approx": False}
 files.save("archived-at.json", aa)
 out = sme.sweep(FakeCtx(st))
-check("T4 dusted 2", "dusted 2" in out, out)
-check("T4 row gone", "k-5" not in rows(archived=True) and "k-4" not in rows(archived=True))
-d5 = dust_dir / "k-5"
-exp = json.loads((d5 / "export.json").read_text(encoding="utf-8"))
-check("T4 export.json lineage", exp["requested_session_id"] == "k-5" and exp["message_count"] >= 2)
-summ = (d5 / "summary.md").read_text(encoding="utf-8")
-check("T4 summary reuse marker", "待总结" in summ, "no compressed summary exists -> pending")
-idx = files.load("dust-index.json", {})
-check("T4 dust-index entries", "k-5" in idx and idx["k-5"]["summary_done"] is False)
-check("T4 transcripts purged", not (SCRATCH / "sessions" / "k-5.jsonl").exists())
+if sme._display_fenced(p):
+    check("T4 dusted 2", "dusted 2" in out, out)
+    check("T4 row gone", "k-5" not in rows(archived=True) and "k-4" not in rows(archived=True))
+    d5 = dust_dir / "k-5"
+    exp = json.loads((d5 / "export.json").read_text(encoding="utf-8"))
+    check("T4 export.json lineage", exp["requested_session_id"] == "k-5" and exp["message_count"] >= 2)
+    summ = (d5 / "summary.md").read_text(encoding="utf-8")
+    check("T4 summary reuse marker", "待总结" in summ, "no compressed summary exists -> pending")
+    idx = files.load("dust-index.json", {})
+    check("T4 dust-index entries", "k-5" in idx and idx["k-5"]["summary_done"] is False)
+    check("T4 transcripts purged", not (SCRATCH / "sessions" / "k-5.jsonl").exists())
+else:
+    check("T4 exact age still cannot bypass missing transactional eligibility", "expected_state" in out, out)
+    check("T4 archived rows preserved", {"k-4", "k-5"} <= set(rows(archived=True)))
+    check("T4 no automatic artifact or transcript purge", not (dust_dir / "k-5").exists()
+          and (SCRATCH / "sessions" / "k-5.jsonl").is_file())
+    # Seed a pre-existing plugin artifact to exercise readback and rotation independently.
+    sme._ensure_dust_backup(p, files, "k-5", "fixture", True)
+    sme._mark_status(files, "k-5", "dusted")
 check("T4 non-dust untouched", "k-3" in rows(archived=True))
 
 # ---- T5: restore resets: un-archive a survivor's neighbor, grace keeps it out of archive ----
@@ -163,7 +172,10 @@ seed("e-pin", n_msgs=0, title=None, pinned=True)
 st_reap = {**BASE, "reap_empty_enabled": True}
 out = sme.sweep(FakeCtx(st_reap))
 alive = set(rows(archived=None)) | set(rows(archived=True))
-check("T7 plain empty reaped", "e-plain" not in alive, out)
+if sme._display_fenced(p):
+    check("T7 plain empty reaped", "e-plain" not in alive, out)
+else:
+    check("T7 healthy empty row preserved without transactional eligibility", "e-plain" in alive and "expected_state" in out, out)
 check("T7 titled/open/pinned spared", {"e-titled", "e-open", "e-pin"} <= alive)
 
 # ---- T8: passive lane: hook copies transcript into dust ----
@@ -209,9 +221,12 @@ aa11 = files11.load("archived-at.json", {})
 aa11["rs-1"] = {"ts": now - 5 * 86400, "approx": False}
 files11.save("archived-at.json", aa11)
 out = sme.sweep(f11)
+if not sme._display_fenced(p):
+    check("T11 no automatic delete on current host", "expected_state" in out and "rs-1" in rows(archived=True), out)
+    sme._ensure_dust_backup(p, files11, "rs-1", "fixture", True)
 idx11 = files11.load("dust-index.json", {})
 s11 = (dust_dir / "rs-1" / "summary.md").read_text(encoding="utf-8")
-check("T11 dusted with reuse", "dusted 1" in out and idx11.get("rs-1", {}).get("summary_done") is True, out)
+check("T11 dusted with reuse", ("dusted 1" in out or not sme._display_fenced(p)) and idx11.get("rs-1", {}).get("summary_done") is True, out)
 check("T11 summary text reused", "COMPRESSION REUSE MARKER" in s11)
 
 # ---- T12: open sessions do not eat the keep_last_n quota ----

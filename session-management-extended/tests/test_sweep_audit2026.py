@@ -123,60 +123,68 @@ p.sessions.set_archived("a1-tip", True)
 forge_stamp("a1-tip")
 out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
 alive = alive_all()
-exp = json.loads((dust_dir / "a1-tip" / "export.json").read_text(encoding="utf-8"))
-dust_led = [r for r in ledger_rows("dust") if r.get("session_id") == "a1-tip"]
-removed = set(map(str, dust_led[-1]["removed"])) if dust_led else set()
-covered = set(exp.get("covered_ids") or [])
-exported_ids = {str((s.get("session") or {}).get("id")) for s in exp.get("segments") or []}
-check("A1 dusted", "dusted 1" in out, out)
-check("A1 chain+delegate rows gone", not any(row_exists(x) for x in ("a1-root", "a1-tip", "a1-dlv")))
-check("A1 removed ⊆ covered(留底)", bool(removed) and removed <= covered, [sorted(removed), sorted(covered)])
-check("A1 covered == exported segments", covered == exported_ids, sorted(covered ^ exported_ids))
-check("A1 delegate covered", {"a1-tip", "a1-root", "a1-dlv"} <= covered, sorted(covered))
-check("A1 transcripts purged", not any((SCRATCH / "sessions" / f"{x}.jsonl").exists()
-                                       for x in ("a1-tip", "a1-root", "a1-dlv")))
-check("A1 ledger covered field", set(map(str, dust_led[-1].get("covered") or [])) == covered)
+if sme._display_fenced(p):
+    exp = json.loads((dust_dir / "a1-tip" / "export.json").read_text(encoding="utf-8"))
+    dust_led = [r for r in ledger_rows("dust") if r.get("session_id") == "a1-tip"]
+    removed = set(map(str, dust_led[-1]["removed"])) if dust_led else set()
+    covered = set(exp.get("covered_ids") or [])
+    exported_ids = {str((s.get("session") or {}).get("id")) for s in exp.get("segments") or []}
+    check("A1 dusted", "dusted 1" in out, out)
+    check("A1 chain+delegate rows gone", not any(row_exists(x) for x in ("a1-root", "a1-tip", "a1-dlv")))
+    check("A1 removed ⊆ covered(留底)", bool(removed) and removed <= covered, [sorted(removed), sorted(covered)])
+    check("A1 covered == exported segments", covered == exported_ids, sorted(covered ^ exported_ids))
+    check("A1 delegate covered", {"a1-tip", "a1-root", "a1-dlv"} <= covered, sorted(covered))
+    check("A1 transcripts purged", not any((SCRATCH / "sessions" / f"{x}.jsonl").exists()
+                                           for x in ("a1-tip", "a1-root", "a1-dlv")))
+    check("A1 ledger covered field", set(map(str, dust_led[-1].get("covered") or [])) == covered)
 
-# ============================================================================
-# A2: 资格状态在删除前复核 —— 备份落件后的复核窗口翻置顶 → 拒绝删除, 留底保留
-seed("a2-1", title="drift me", started_ago_days=40)
-p.sessions.set_archived("a2-1", True)
-forge_stamp("a2-1")
-orig_state = sme._session_state
-hits = {"n": 0}
-def patched(pp, s):
-    st = orig_state(pp, s)
-    if s == "a2-1" and st is not None:
-        hits["n"] += 1
-        if hits["n"] >= 2:      # 第2次起 = 备份之后的复核窗口: 模拟并发改了置顶
-            st = dict(st, pinned=True)
-    return st
-sme._session_state = patched
-try:
+    # ============================================================================
+    # A2: 资格状态在删除前复核 —— 备份落件后的复核窗口翻置顶 → 拒绝删除, 留底保留
+    seed("a2-1", title="drift me", started_ago_days=40)
+    p.sessions.set_archived("a2-1", True)
+    forge_stamp("a2-1")
+    orig_state = sme._session_state
+    hits = {"n": 0}
+    def patched(pp, s):
+        st = orig_state(pp, s)
+        if s == "a2-1" and st is not None:
+            hits["n"] += 1
+            if hits["n"] >= 2:      # 第2次起 = 备份之后的复核窗口: 模拟并发改了置顶
+                st = dict(st, pinned=True)
+        return st
+    sme._session_state = patched
+    try:
+        out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
+    finally:
+        sme._session_state = orig_state
+    check("A2 drifted row NOT deleted", "a2-1" in rows(archived=True), out)
+    check("A2 drift skip logged", any(r.get("session_id") == "a2-1" and "drifted" in str(r.get("detail"))
+                                     for r in ledger_rows("skip")))
+    check("A2 artifact kept", (dust_dir / "a2-1" / "export.json").exists())
+    p.sessions.set_archived("a2-1", False)  # 清场: 后续轮次不再拿它做尘封候选
+
+    # ============================================================================
+    # A3: 删除闭包内有置顶成员 —— 整族不碰（委派子被置顶: 父链保留, 宁可不删）
+    seed("a3-parent", title="keep fam", started_ago_days=50, end_reason="compression")
+    seed("a3-tip", title="keep fam tip", started_ago_days=3, parent="a3-parent")
+    seed("a3-dlv", source="subagent", parent="a3-tip",
+         lineage_kind=SessionLineageKind.DELEGATE, pinned=True)
+    p.sessions.set_archived("a3-tip", True)
+    forge_stamp("a3-tip")
     out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
-finally:
-    sme._session_state = orig_state
-check("A2 drifted row NOT deleted", "a2-1" in rows(archived=True), out)
-check("A2 drift skip logged", any(r.get("session_id") == "a2-1" and "drifted" in str(r.get("detail"))
-                                 for r in ledger_rows("skip")))
-check("A2 artifact kept", (dust_dir / "a2-1" / "export.json").exists())
-p.sessions.set_archived("a2-1", False)  # 清场: 后续轮次不再拿它做尘封候选
+    alive3 = alive_all()
+    check("A3 whole lineage kept", all(row_exists(x) for x in ("a3-tip", "a3-parent", "a3-dlv")), out)
+    check("A3 pinned-member skip logged",
+          any(r.get("session_id") == "a3-tip" and "pinned/hidden" in str(r.get("detail"))
+              for r in ledger_rows("skip")))
+    p.sessions.set_archived("a3-tip", False)  # 清场
 
-# ============================================================================
-# A3: 删除闭包内有置顶成员 —— 整族不碰（委派子被置顶: 父链保留, 宁可不删）
-seed("a3-parent", title="keep fam", started_ago_days=50, end_reason="compression")
-seed("a3-tip", title="keep fam tip", started_ago_days=3, parent="a3-parent")
-seed("a3-dlv", source="subagent", parent="a3-tip",
-     lineage_kind=SessionLineageKind.DELEGATE, pinned=True)
-p.sessions.set_archived("a3-tip", True)
-forge_stamp("a3-tip")
-out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
-alive3 = alive_all()
-check("A3 whole lineage kept", all(row_exists(x) for x in ("a3-tip", "a3-parent", "a3-dlv")), out)
-check("A3 pinned-member skip logged",
-      any(r.get("session_id") == "a3-tip" and "pinned/hidden" in str(r.get("detail"))
-          for r in ledger_rows("skip")))
-p.sessions.set_archived("a3-tip", False)  # 清场
+else:
+    check("A1 host requires transactional eligibility before any delete", "expected_state" in out, out)
+    check("A1 entire real SQLite cluster kept", all(row_exists(x) for x in ("a1-root", "a1-tip", "a1-dlv")))
+    check("A1 no false backup and no transcript purge", not (dust_dir / "a1-tip").exists()
+          and (SCRATCH / "sessions" / "a1-tip.jsonl").is_file())
+    p.sessions.set_archived("a1-tip", False)
 
 # ============================================================================
 # B1: dry_run 零写入 —— sweep 与被动钩子都只许写 ledger 日志
@@ -211,6 +219,11 @@ seed("c-1", title="rotate me", started_ago_days=60)
 p.sessions.set_archived("c-1", True)
 forge_stamp("c-1")
 out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
+if not sme._display_fenced(p):
+    check("C1 current host skips real deletion", row_exists("c-1") and "expected_state" in out, out)
+    # Seed a fixture representing a prior successful dust, to test rotation independently.
+    sme._ensure_dust_backup(p, files, "c-1", "fixture", False)
+    sme._mark_status(files, "c-1", "dusted")
 idx = files.load("dust-index.json", {})
 check("C1 dusted for rotation", "c-1" in idx, out)
 (dust_dir / "c-1" / "state.db").write_text("HOST-DB-LOOKALIKE", encoding="utf-8")  # 陌生文件
@@ -247,43 +260,49 @@ seed("d-empty", n_msgs=0)
 out = sme.sweep(FakeCtx({**BASE, "reap_empty_enabled": True}))
 idx = files.load("dust-index.json", {})
 alive = alive_all()
-check("D1 empty reaped", "d-empty" not in alive and "reaped 1" in out, out)
-check("D1 titled empty spared", "b-empty" in alive)
-check("D1 reap left receipt", idx.get("d-empty", {}).get("reason") == "reap"
-      and "d-empty" in (idx.get("d-empty", {}).get("covered_ids") or []))
-check("D1 reap artifact readable", json.loads((dust_dir / "d-empty" / "export.json")
-      .read_text(encoding="utf-8"))["covered_ids"] == ["d-empty"])
+if sme._display_fenced(p):
+    check("D1 empty reaped", "d-empty" not in alive and "reaped 1" in out, out)
+    check("D1 titled empty spared", "b-empty" in alive)
+    check("D1 reap left receipt", idx.get("d-empty", {}).get("reason") == "reap"
+          and "d-empty" in (idx.get("d-empty", {}).get("covered_ids") or []))
+    check("D1 reap artifact readable", json.loads((dust_dir / "d-empty" / "export.json")
+          .read_text(encoding="utf-8"))["covered_ids"] == ["d-empty"])
 
-# ============================================================================
-# E1: 备份与删除之间混入新委派子 —— delete_targets 漂移 → 宿主 expected_ids 围栏整笔拒绝
-seed("e-2", title="fence race", started_ago_days=46)
-p.sessions.set_archived("e-2", True)
-forge_stamp("e-2")
-orig_state = sme._session_state
-calls = {"n": 0}
-def inject_after_backup(pp, s):
-    st = orig_state(pp, s)
-    if s == "e-2" and st is not None:
-        calls["n"] += 1
-        if calls["n"] == 2 and st.get("archived"):  # 复核窗口: 并发插入一个委派子
-            seed("e-2-dlv", source="subagent", parent="e-2", n_msgs=1,
-                 lineage_kind=SessionLineageKind.DELEGATE)
-    return st
-sme._session_state = inject_after_backup
-try:
-    out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
-finally:
-    sme._session_state = orig_state
-alive_e = alive_all()
-check("E1 racing delegate NOT deleted", row_exists("e-2-dlv"), sorted(alive_e))
-check("E1 drifted tip kept (fence held)", row_exists("e-2"))
-check("E1 dust count zero", "dusted 0" in out, out)
-check("E1 refusal logged", any(r.get("session_id") == "e-2"
-                              and ("refused" in str(r.get("detail")) or "partial" in str(r.get("detail")))
-                              for r in ledger_rows("skip")), out)
-check("E1 artifact kept for retry", (dust_dir / "e-2" / "export.json").exists())
-led_e = [r for r in ledger_rows("dust") if r.get("session_id") == "e-2"]
-check("E1 nothing recorded as removed", not any(r.get("removed") for r in led_e))
+    # ============================================================================
+    # E1: 备份与删除之间混入新委派子 —— delete_targets 漂移 → 宿主 expected_ids 围栏整笔拒绝
+    seed("e-2", title="fence race", started_ago_days=46)
+    p.sessions.set_archived("e-2", True)
+    forge_stamp("e-2")
+    orig_state = sme._session_state
+    calls = {"n": 0}
+    def inject_after_backup(pp, s):
+        st = orig_state(pp, s)
+        if s == "e-2" and st is not None:
+            calls["n"] += 1
+            if calls["n"] == 2 and st.get("archived"):  # 复核窗口: 并发插入一个委派子
+                seed("e-2-dlv", source="subagent", parent="e-2", n_msgs=1,
+                     lineage_kind=SessionLineageKind.DELEGATE)
+        return st
+    sme._session_state = inject_after_backup
+    try:
+        out = sme.sweep(FakeCtx({**BASE, "dust_days": 1}))
+    finally:
+        sme._session_state = orig_state
+    alive_e = alive_all()
+    check("E1 racing delegate NOT deleted", row_exists("e-2-dlv"), sorted(alive_e))
+    check("E1 drifted tip kept (fence held)", row_exists("e-2"))
+    check("E1 dust count zero", "dusted 0" in out, out)
+    check("E1 refusal logged", any(r.get("session_id") == "e-2"
+                                  and ("refused" in str(r.get("detail")) or "partial" in str(r.get("detail")))
+                                  for r in ledger_rows("skip")), out)
+    check("E1 artifact kept for retry", (dust_dir / "e-2" / "export.json").exists())
+    led_e = [r for r in ledger_rows("dust") if r.get("session_id") == "e-2"]
+    check("E1 nothing recorded as removed", not any(r.get("removed") for r in led_e))
+else:
+    check("D1 empty row survives on the host without the state fence", "d-empty" in alive and "expected_state" in out, out)
+    check("D1 titled empty still spared", "b-empty" in alive)
+    check("D1 no false receipt or original transcript removal", "d-empty" not in idx
+          and not (dust_dir / "d-empty").exists() and (SCRATCH / "sessions" / "d-empty.jsonl").is_file())
 
 print(f"=== audit2026: {len(PASSED)} passed, {len(FAILED)} failed ===")
 if FAILED:

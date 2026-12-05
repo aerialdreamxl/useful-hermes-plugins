@@ -23,6 +23,7 @@ Forwarded handlers:
 """
 
 from __future__ import annotations
+import json
 
 from .translate import Forwarders
 
@@ -44,3 +45,31 @@ def make_forwarders() -> Forwarders:
         return _handle_patch(dict(args), **dict(kw))
 
     return Forwarders(terminal=terminal, read_file=read_file, write_file=write_file, patch=patch)
+
+
+#: Forwarders field -> the host tool name the session must have live for it.
+FIELD_HOST_TOOLS = {"terminal": "terminal", "read_file": "read_file",
+                    "write_file": "write_file", "patch": "patch"}
+
+
+def scoped(base: Forwarders, hosts) -> Forwarders:
+    """Per-call view of the forwarders: only host tools live-granted RIGHT NOW.
+
+    The registered wrappers build one of these per simulated call from
+    ``inject.capability_hosts`` (audit 2026-11-30: 逐子动作只走已授权底层). An
+    ungranted field answers with a host-style error JSON instead of touching
+    the tool, so in-handler fallbacks (e.g. insert's anchor splice onto patch)
+    degrade honestly instead of expanding the grant.
+    """
+    def refuse(field: str, host: str):
+        def call(args: dict, kw: dict) -> str:
+            return json.dumps({"error": (
+                "hermes-dsh-simulator: the host tool '%s' backing '%s' is not authorized "
+                "for this call (live surface re-check refused it)" % (host, field))})
+        return call
+
+    bound = {}
+    for field, host in FIELD_HOST_TOOLS.items():
+        original = getattr(base, field)
+        bound[field] = original if host in hosts else refuse(field, host)
+    return Forwarders(**bound)

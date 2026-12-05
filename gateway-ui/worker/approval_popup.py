@@ -486,7 +486,10 @@ class ApprovalPopupManager:
         try:
             result = ApprovalResponseClient.send(endpoint, payload)
             ok = bool(result.get("ok"))
-            self.last_resp = {"request_id": rid, "choice": choice, "ok": ok}
+            # remediation-9Q：ok=True 仅=已送达暂存（status=delivered），结案归宿主
+            # （withdrawn/host_result 行）——弹窗绝不把暂存当结案。
+            self.last_resp = {"request_id": rid, "choice": choice, "ok": ok,
+                              "status": str(result.get("status") or "unknown")}
             return ok
         except Exception:
             self.last_resp = {"request_id": rid, "choice": choice, "ok": False}

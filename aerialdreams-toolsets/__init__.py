@@ -33,14 +33,16 @@ _SECTION = (
     "Personal toolbox, five toolsets:\n"
     "- `bilibili`: anonymous Bilibili reads (search/info/comments/danmaku/subtitle/download/user/space/hot/related/collection).\n"
     "- `bilibili_unsafe`: account-bound Bilibili tools (QR login, HD download, like/coin/fav, DM, comment/danmaku write, favorites, watch-later, history, AI subtitle, follow, space dynamics). "
-    "They act AS THE USER: only run them on an explicit user instruction, and show the exact text/action before posting.\n"
+    "They act AS THE USER: only run them on an explicit user instruction, and show the exact text/action before posting. "
+    "Account writes are host-approval gated (see 门槛声明).\n"
     "- `multimedia-utils`: ffmpeg (probe/convert/trim/mux/extract_audio/extract_frames/thumbnail/burn_subtitle/gif), "
     "dashscope_asr (sync short audio; async filetrans with timestamps and a steer-back when done), "
     "dashscope_qwenomni_analysis (audio/video + custom prompt -> Qwen-Omni analysis; >10MB is compressed then trimmed).\n"
     "- `desktop-utils`: clipboard read/write, screenshot (full/region/window).\n"
-    "- `android-utils`: adb (devices/shell/push/pull/logcat/screenshot/install/props/am/pm), fastboot (flash/oem require confirm=true).\n"
-    "- 门槛声明: confirm 是模型自设参数——提示词要求或模型自填 confirm=true 都不算人类确认，宿主不代审批；"
-    "账号/设备写入只在用户本轮明确指令下执行。\n"
+    "- `android-utils`: adb (devices/shell/push/pull/logcat/screenshot/install/uninstall/props/am/pm), fastboot (devices/flash/reboot/oem).\n"
+    "- 门槛声明: 账号写与设备写逐个走宿主真实人工审批（对最终目标参数逐次确认）；"
+    "confirm 这类模型自设参数已废除、不算人类确认；宿主无人审接口或审批未通过时拒绝执行，宿主不代审批；"
+    "匿名和常规合法读取不受影响。\n"
 )
 
 # 高风险组默认关：schema 的 default 只进面板，没写过 settings 时靠这里兜底。

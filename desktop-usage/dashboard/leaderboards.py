@@ -593,7 +593,8 @@ def _aa_payload(m: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_points(arena_rows: list[dict[str, Any]], aa_models: list[dict[str, Any]],
-                 local_models: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                 local_models: list[dict[str, Any]],
+                 configured_models: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Union of all arena rows + unmatched AA entries; local models only attach."""
     aa_by_base: dict[str, list[tuple[str | None, int]]] = {}
     for i, m in enumerate(aa_models):
@@ -669,9 +670,11 @@ def build_points(arena_rows: list[dict[str, Any]], aa_models: list[dict[str, Any
             continue
         local_matched += 1
         pi = -best[2]
-        slot = attached.setdefault(pi, {"tokens": 0, "calls": 0, "match": best[3], "routes": {}})
+        slot = attached.setdefault(pi, {"tokens": 0, "calls": 0, "match": best[3], "routes": {}, "models": []})
         slot["tokens"] += lm["tokens"]
         slot["calls"] += lm["calls"]
+        if lm.get("model") not in slot["models"]:
+            slot["models"].append(lm.get("model"))
         if _QUALITY_RANK[best[3]] > _QUALITY_RANK[slot["match"]]:
             slot["match"] = best[3]
         for route in lm.get("routes", []):
@@ -681,14 +684,64 @@ def build_points(arena_rows: list[dict[str, Any]], aa_models: list[dict[str, Any
     for pi, slot in attached.items():
         routes = sorted(slot["routes"].values(), key=lambda r: (-r["tokens"], r["name"] or ""))
         points[pi]["local"] = {"tokens": slot["tokens"], "calls": slot["calls"],
-                               "match": slot["match"], "routes": routes}
+                               "match": slot["match"], "routes": routes,
+                               "models": sorted(slot["models"])}
+
+    # Configured join (v0.5.1): config.yaml provider model lists attach a
+    # provider set to the best-quality point; raw ids may carry routing
+    # prefixes ("cn:kimi-k3.1-pro") or org namespaces ("deepseek-ai/DeepSeek-…"),
+    # so each raw id also tries its last "/"- and ":"-segment variants.
+    config_attached: dict[int, dict[str, Any]] = {}
+    configured_matched = 0
+    for cm in configured_models or []:
+        raw = cm.get("model") or ""
+        variants = [raw]
+        for sep in ("/", ":"):
+            if sep in raw:
+                variants.append(raw.rsplit(sep, 1)[-1])
+        best: tuple[int, float, int, str] | None = None
+        for cand_raw in variants:
+            lp = _name_parts(cand_raw)
+            for pi in range(len(points)):
+                q: str | None = None
+                ap, aap = arena_parts[pi], aa_parts[pi]
+                if ap is not None:
+                    q = _local_quality(lp, ap)
+                if aap is not None:
+                    q2 = _local_quality(lp, aap)
+                    if q2 is not None and (q is None or _QUALITY_RANK[q2] > _QUALITY_RANK[q]):
+                        q = q2
+                if q is None:
+                    continue
+                rating = (points[pi]["arena"] or {}).get("rating")
+                cand = (_QUALITY_RANK[q], rating if rating is not None else float("-inf"), -pi, q)
+                if best is None or cand[:3] > best[:3]:
+                    best = cand
+            if best is not None and best[0] == _QUALITY_RANK["effort"]:
+                break  # full hit; no need to try the stripped variants
+        if best is None:
+            continue
+        configured_matched += 1
+        pi = -best[2]
+        slot = config_attached.setdefault(pi, {"providers": [], "match": best[3]})
+        provider = cm.get("provider")
+        if provider not in slot["providers"]:
+            slot["providers"].append(provider)
+        if _QUALITY_RANK[best[3]] > _QUALITY_RANK[slot["match"]]:
+            slot["match"] = best[3]
+    for pi, slot in config_attached.items():
+        points[pi]["config"] = {"providers": sorted(slot["providers"], key=lambda n: n or ""),
+                                "match": slot["match"]}
 
     for i, p in enumerate(points):
         p["key"] = "p%d" % i
     ordered = [{"key": p["key"], "name": p["name"], "org": p["org"], "arena": p["arena"],
-                "aa": p["aa"], "match": p["match"], "local": p["local"]} for p in points]
+                "aa": p["aa"], "match": p["match"], "local": p["local"],
+                "config": p.get("config")} for p in points]
     stats = {"joined": joined, "localModels": len(local_models),
-             "localMatched": local_matched, "localUnmatched": len(local_models) - local_matched}
+             "localMatched": local_matched, "localUnmatched": len(local_models) - local_matched,
+             "configuredModels": len(configured_models or []),
+             "configuredMatched": configured_matched}
     return ordered, stats
 
 
@@ -776,9 +829,100 @@ def _write_cache(path: Path, arena: dict[str, Any] | None, aa: dict[str, Any] | 
         logger.warning("desktop-usage leaderboards cache write failed: %s", type(exc).__name__)
 
 
+_FALSE_WORDS = ("false", "0", "no", "off")
+
+
+def _fallback_provider_enabled(entry: Any) -> bool:
+    flag = entry.get("enabled", True) if isinstance(entry, dict) else True
+    if isinstance(flag, bool):
+        return flag
+    if isinstance(flag, str):
+        return flag.strip().lower() not in _FALSE_WORDS
+    return bool(flag)
+
+
+def _host_provider_normalizers() -> tuple[Any, Any]:
+    """(normalize_models, is_provider_enabled) from the host, or a lenient pair.
+
+    The host path keeps the highlight in lockstep with the /model picker
+    (list/dict model forms, sentinel keys, enabled gating). Without the host
+    module (standalone tests) fall back to a close mirror: dict keys plus
+    list rows by id/name, bool/"false" gating — never crashing on garbage.
+    """
+    try:
+        from hermes_cli.config_providers import _normalize_provider_models, is_provider_enabled
+        return _normalize_provider_models, is_provider_enabled
+    except ImportError:  # 宿主模块缺席（独立测试环境）才降级；真依赖错误要暴露
+        return None, _fallback_provider_enabled
+
+
+def collect_configured_models(config: Any) -> list[dict[str, Any]]:
+    """v0.5.1: model ids configured on this gateway, from the read-only config.
+
+    Sources: enabled ``providers`` and legacy ``custom_providers`` entries.
+    Use the host's model-list normalization without resolving routes, so this
+    only reads model IDs and selectors from the parsed config dict.
+    """
+    if not isinstance(config, dict):
+        return []
+    normalize_models, provider_enabled = _host_provider_normalizers()
+
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def remember(model: Any, provider: Any) -> None:
+        if not isinstance(model, str) or not model.strip():
+            return
+        label = provider.strip() if isinstance(provider, str) and provider.strip() else None
+        key = (model.strip(), label or "")
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"model": model.strip(), "provider": label})
+
+    def collect(entry: Any, key: Any = None) -> None:
+        if not isinstance(entry, dict) or not provider_enabled(entry):
+            return
+        label = entry.get("name") or key
+        if normalize_models is None:
+            raw = entry.get("models")
+            if isinstance(raw, dict):
+                models = {k: {} for k in raw if isinstance(k, str)
+                          and k not in ("__discovered_model_catalog__",
+                                        "__explicit_model_allowlist__")}
+            elif isinstance(raw, list):
+                models = {}
+                for item in raw:
+                    if isinstance(item, str) and item.strip():
+                        models[item.strip()] = {}
+                    elif isinstance(item, dict):
+                        mid = item.get("id") or item.get("name")
+                        if isinstance(mid, str) and mid.strip():
+                            models[mid.strip()] = {}
+            else:
+                models = {}
+        else:
+            models, _ = normalize_models(entry.get("models"))
+        for model_id in models:
+            remember(model_id, label)
+        remember(entry.get("model"), label)
+        remember(entry.get("default_model"), label)
+
+    providers = config.get("providers")
+    if isinstance(providers, dict):
+        for key, entry in providers.items():
+            collect(entry, key)
+    legacy = config.get("custom_providers")
+    if isinstance(legacy, list):
+        for entry in legacy:
+            collect(entry)
+    return out
+
+
 def build_response(local_models: list[dict[str, Any]], *, refresh: bool = False,
                    cache_path: Path | str | None = None,
-                   now: float | None = None) -> dict[str, Any]:
+                   now: float | None = None,
+                   configured_models: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Contract response: fresh cache short-circuits fetching but the local join
     is always recomputed; expired sources refresh within a shared budget; failed
     refreshes fall back to stale cache; no cache + total failure raises."""
@@ -826,7 +970,7 @@ def build_response(local_models: list[dict[str, Any]], *, refresh: bool = False,
 
     arena_rows = arena_entry["rows"] if arena_entry else []
     aa_models = aa_entry["models"] if aa_entry else []
-    points, join_stats = build_points(arena_rows, aa_models, local_models)
+    points, join_stats = build_points(arena_rows, aa_models, local_models, configured_models)
     arena_meta = None
     if arena_entry is not None:
         arena_meta = {"board": arena_entry.get("board", "text"),

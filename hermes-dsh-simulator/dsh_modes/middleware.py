@@ -78,24 +78,24 @@ def on_llm_request(request=None, session_id="", api_mode="", **context):
 
         if mode == MODE_MINIMAL:
             normalized = api_mode if isinstance(api_mode, str) else ""
+            # The model may only ever see tools that are REALLY callable: the
+            # pair is first (re)published against the live agent surface, then
+            # the payload is rewritten to exactly that granted subset.
+            granted = inject.ensure_session_tools(session_id)
             if normalized in _CHAT_MODES:
-                new_request = _simple_chat(request)
+                new_request = _simple_chat(request, granted)
             elif normalized == "codex_responses":
-                new_request = _simple_codex(request)
+                new_request = _simple_codex(request, granted)
             elif normalized == "anthropic_messages":
-                new_request = _simple_anthropic(request)
+                new_request = _simple_anthropic(request, granted)
             elif normalized == "bedrock_converse":
-                new_request = _simple_bedrock(request)
+                new_request = _simple_bedrock(request, granted)
             else:
                 _warn_once("unknown:%s" % normalized,
                            "minimal mode does not know api_mode=%r; passing through untouched", normalized)
                 return None
             if new_request is None:
                 return None
-            # The host validates incoming call names against the live agent's
-            # valid_tool_names — the payload alone cannot win that gate. Make
-            # the pair really callable (idempotent; see inject.py).
-            inject.ensure_session_tools(session_id)
             return {"request": new_request}
 
         # Default: invisible plugin — strip our tools when the host lazily added them.
@@ -167,13 +167,17 @@ def _strip_ours(request: dict):
 # minimal mode, one handler per protocol
 # --------------------------------------------------------------------------
 
-def _simple_chat(request: dict):
+def _simple_chat(request: dict, granted):
     """chat_completions: system prompt is messages[0]; tools are OpenAI defs."""
     messages = request.get("messages")
     if not isinstance(messages, list):
         return None
     new_request = dict(request)
-    new_request["tools"] = _host_sanitize_tools(wire.chat_tools(), str(request.get("model") or ""))
+    if granted:
+        new_request["tools"] = _host_sanitize_tools(wire.chat_tools(granted), str(request.get("model") or ""))
+    else:
+        new_request.pop("tools", None)
+        new_request.pop("tool_choice", None)
     new_messages = list(messages)
     for index, message in enumerate(new_messages):
         if not isinstance(message, dict):
@@ -206,21 +210,26 @@ def _host_sanitize_tools(tools, model):
     return tools
 
 
-def _simple_codex(request: dict):
+def _simple_codex(request: dict, granted):
     """codex_responses: system prompt is the ``instructions`` string; the
     conversation rides as Responses ``input`` items."""
     if not isinstance(request.get("input"), list):
         return None
     new_request = dict(request)
     new_request["instructions"] = C.active_prompt()
-    new_request["tools"] = wire.responses_tools()
-    # Mirrors what the host's builder emits whenever a tool set is present.
-    new_request.setdefault("tool_choice", "auto")
-    new_request.setdefault("parallel_tool_calls", True)
+    if granted:
+        new_request["tools"] = wire.responses_tools(granted)
+        # Mirrors what the host's builder emits whenever a tool set is present.
+        new_request.setdefault("tool_choice", "auto")
+        new_request.setdefault("parallel_tool_calls", True)
+    else:
+        new_request.pop("tools", None)
+        new_request.pop("tool_choice", None)
+        new_request.pop("parallel_tool_calls", None)
     return new_request
 
 
-def _simple_anthropic(request: dict):
+def _simple_anthropic(request: dict, granted):
     """anthropic_messages: system prompt is the top-level ``system`` slot."""
     if not isinstance(request.get("messages"), list):
         return None
@@ -233,15 +242,19 @@ def _simple_anthropic(request: dict):
         new_request["system"] = [system[0], {"type": "text", "text": C.active_prompt()}]
     else:
         new_request["system"] = C.active_prompt()
-    tools = wire.anthropic_tools()
-    if oauth:
-        tools = [_mcp_prefixed(tool) for tool in tools]
-    new_request["tools"] = tools
-    new_request.setdefault("tool_choice", {"type": "auto"})
+    if granted:
+        tools = wire.anthropic_tools(granted)
+        if oauth:
+            tools = [_mcp_prefixed(tool) for tool in tools]
+        new_request["tools"] = tools
+        new_request.setdefault("tool_choice", {"type": "auto"})
+    else:
+        new_request.pop("tools", None)
+        new_request.pop("tool_choice", None)
     return new_request
 
 
-def _simple_bedrock(request: dict):
+def _simple_bedrock(request: dict, granted):
     """bedrock_converse: system prompt is ``system[{text}]``; tools live under
     ``toolConfig``. Both may carry trailing ``cachePoint`` markers — preserved."""
     if not isinstance(request.get("messages"), list):
@@ -254,19 +267,22 @@ def _simple_bedrock(request: dict):
         cache_points = [el for el in system if isinstance(el, dict) and "cachePoint" in el]
     new_request["system"] = [{"text": C.active_prompt()}] + cache_points
 
-    tool_config = request.get("toolConfig")
-    if isinstance(tool_config, dict):
-        tool_cache_points = [el for el in (tool_config.get("tools") or [])
-                             if isinstance(el, dict) and "cachePoint" in el]
-        new_request["toolConfig"] = {"tools": wire.bedrock_tools() + tool_cache_points}
-    elif _bedrock_supports_tools(str(request.get("modelId") or "")):
-        new_request["toolConfig"] = {"tools": wire.bedrock_tools()}
+    if granted:
+        tool_config = request.get("toolConfig")
+        if isinstance(tool_config, dict):
+            tool_cache_points = [el for el in (tool_config.get("tools") or [])
+                                 if isinstance(el, dict) and "cachePoint" in el]
+            new_request["toolConfig"] = {"tools": wire.bedrock_tools(granted) + tool_cache_points}
+        elif _bedrock_supports_tools(str(request.get("modelId") or "")):
+            new_request["toolConfig"] = {"tools": wire.bedrock_tools(granted)}
+        else:
+            # Bedrock hard-rejects toolConfig on non-tool models (ValidationException);
+            # when the host stripped tools for that reason, do not add them back.
+            _warn_once("bedrock:no-tool-model",
+                       "minimal mode: this Bedrock model appears not to support tool use; "
+                       "leaving toolConfig absent (the model will see the DSH prompt only)")
     else:
-        # Bedrock hard-rejects toolConfig on non-tool models (ValidationException);
-        # when the host stripped tools for that reason, do not add them back.
-        _warn_once("bedrock:no-tool-model",
-                   "minimal mode: this Bedrock model appears not to support tool use; "
-                   "leaving toolConfig absent (the model will see the DSH prompt only)")
+        new_request.pop("toolConfig", None)
     return new_request
 
 

@@ -246,7 +246,13 @@ def _watchdog_loop():
 # 设置界面 F7：config.yaml 唯一事实源，worker 绝不打开它。写=发请求文件→宿主官方
 # writer 落盘→回执；读=宿主 settings_view.json 快照（CONTRACT §6）。
 SETTINGS = {"view_mtime": 0.0, "view_sig": None, "ack_mtime": 0.0, "ack_sig": None,
-            "pending": {}, "last_ack": None}
+            "pending": {}, "last_ack": None,
+            # 丢单根除：单文件 req 总线改走 outbox 单飞握手——未结算请求全部驻留
+            # 内存队列，head 在途（inflight），回执匹配才出队推下一头；超时重投。
+            "outbox": [], "inflight": None, "inflight_ts": 0.0}
+REQ_TIMEOUT_S = 15.0
+REQ_RETRY_S = 2.0        # head 无回执超时 → 重投（宿主侧同 id 幂等重放，不重复写）
+REQ_OUTBOX_MAX = 64      # 队列上限（满时拒绝新请求，不挤掉已接受请求）
 
 
 def pet_cfg() -> dict:
@@ -256,7 +262,7 @@ def pet_cfg() -> dict:
 def bus_token() -> str:
     """F5：settings 总线鉴权 token —— 宿主 register 时写 <bus>/.bus_token，本进程
     每次发请求现读现带（宿主重 register 会换 token，长活 worker 必须跟新，不缓存）。
-    文件缺失返回空串：宿主侧降级放行并在 ack.token 标 "missing"（兼容旧宿主）。"""
+    文件缺失返回空串；宿主拒绝写入，不降级为无鉴权。"""
     try:
         p = Path(META["bus_dir"]) / ".bus_token"
         return p.read_text(encoding="utf-8").strip()
@@ -264,26 +270,76 @@ def bus_token() -> str:
         return ""
 
 
-def request_setting(key, value, source="petmenu"):
-    """发配置修改请求（settings_req.json）→ 宿主官方 writer 落盘。
-    乐观更新内存 cfg（菜单即时响应），记 pending 等回执确认/回滚。
-    返回请求 id。worker 绝不自己写 config.yaml。"""
-    rid = uuid.uuid4().hex[:8]
-    if key.startswith("pet."):
-        PET["cfg"][key[4:]] = value       # 乐观更新（pet 菜单/窗口即时生效）
-    SETTINGS["pending"][rid] = {"key": key, "value": value, "ts": time.time()}
+def _req_body(entry):
+    return {"id": entry["id"], "ts": time.time(), "key": entry["key"],
+            "value": entry["value"], "source": entry["source"],
+            # F5：总线鉴权（宿主校验，伪造请求会被拒）；每次发送现读现带，
+            # 宿主重 register 换 token 后自动跟新（含重投）。
+            "token": bus_token()}
+
+
+def _flush_head():
+    """把 outbox 队头写进单文件 req 总线并登记在途（队头保留在 outbox 直至结算，
+    outbox 长度=未结算请求数）。写失败不丢单：条目仍在途，retry_inflight 超时
+    重投（宿主同 id 幂等重放，绝不重复落盘）。"""
+    if SETTINGS["inflight"] is not None or not SETTINGS["outbox"]:
+        return
+    entry = SETTINGS["outbox"][0]
+    SETTINGS["inflight"] = entry["id"]
+    entry["started"] = time.time()
+    _send_req(entry)
+
+
+def _send_req(entry):
     try:
         p = Path(META["bus_dir"]) / "settings_req.json"
         tmp = p.with_name(f"settings_req.json.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"id": rid, "ts": time.time(), "key": key,
-                                   "value": value, "source": source,
-                                   # F5：总线鉴权（宿主校验，伪造请求会被拒）
-                                   "token": bus_token()},
-                                  ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(_req_body(entry), ensure_ascii=False),
+                       encoding="utf-8")
         os.replace(tmp, p)
-        vlog(f"request_setting {key}={value!r} id={rid}")
+        SETTINGS["inflight_ts"] = time.time()
+        vlog(f"req send {entry['key']}={entry['value']!r} id={entry['id']}")
     except Exception as exc:
-        trace(f"request_setting write failed: {exc}")
+        trace(f"settings_req write failed (will retry): {exc}")
+
+
+def retry_inflight(now=None):
+    """每拍调用：在途请求超时无回执 → 重投队头（宿主幂等，重投安全）；
+    无在途但 outbox 有积压 → 推队头。回执丢失不再等于设置丢单。"""
+    now = time.time() if now is None else now
+    if SETTINGS["inflight"] is None:
+        _flush_head()
+        return
+    head = SETTINGS["outbox"][0] if SETTINGS["outbox"] else None
+    if head is None or head["id"] != SETTINGS["inflight"]:
+        SETTINGS["inflight"] = None
+        _flush_head()
+        return
+    if now - head.get("started", now) >= REQ_TIMEOUT_S:
+        SETTINGS["outbox"].pop(0)
+        SETTINGS["inflight"] = None
+        SETTINGS["pending"].pop(head["id"], None)
+        _show_setting_result({"id": head["id"], "ok": False,
+                              "error": "未收到宿主回执；当前值以宿主快照为准"})
+        _flush_head()
+        return
+    if now - SETTINGS["inflight_ts"] >= REQ_RETRY_S:
+        _send_req(head)
+
+
+def request_setting(key, value, source="petmenu"):
+    """发配置修改请求（settings_req.json，outbox 单飞握手）→ 宿主官方 writer 落盘。
+    乐观更新内存 cfg（菜单即时响应），记 pending 等回执确认/回滚。连发零丢单：
+    未结算请求驻留 outbox，回执匹配 id 才推进下一条。返回请求 id。
+    worker 绝不自己写 config.yaml。"""
+    if len(SETTINGS["outbox"]) >= REQ_OUTBOX_MAX:
+        raise RuntimeError("设置队列已满，请等前面的修改结算后再试")
+    rid = uuid.uuid4().hex
+    if key.startswith("pet."):
+        PET["cfg"][key[4:]] = value       # 乐观更新（pet 菜单/窗口即时生效）
+    SETTINGS["pending"][rid] = {"key": key, "value": value, "ts": time.time()}
+    SETTINGS["outbox"].append({"id": rid, "key": key, "value": value, "source": source})
+    _flush_head()
     return rid
 
 
@@ -291,6 +347,16 @@ def set_pet_cfg(key, value):
     """菜单/桌宠改配置回调（设置界面改道）：pet 键 → request_setting。
     左键显示/隐藏绝不走这里（A2）。"""
     return request_setting("pet." + key, value, source="petmenu")
+
+
+def _show_setting_result(ack):
+    """窗口与 worker 同线程；收到哪条就交接哪条，不让窗口二次争读单文件。"""
+    win = SETTINGS_WIN.get("win")
+    if win is not None:
+        try:
+            win.accept_ack(ack)
+        except Exception as exc:
+            trace(f"settings window receipt failed: {exc}")
 
 
 def read_ack():
@@ -309,8 +375,17 @@ def read_ack():
         SETTINGS["ack_mtime"] = mt
         SETTINGS["ack_sig"] = raw
         ack = json.loads(raw)
-        SETTINGS["last_ack"] = ack
         rid = str(ack.get("id") or "")
+        if not rid or rid != SETTINGS["inflight"]:
+            return
+        SETTINGS["last_ack"] = ack
+        _show_setting_result(ack)
+        # 回执按 id 结算：匹配在途队头 → 出队 + 清在途 + 立即推下一头（丢单根除）。
+        if rid and rid == SETTINGS["inflight"]:
+            if SETTINGS["outbox"] and SETTINGS["outbox"][0]["id"] == rid:
+                SETTINGS["outbox"].pop(0)
+            SETTINGS["inflight"] = None
+            _flush_head()
         pend = SETTINGS["pending"].pop(rid, None)
         if pend is None:
             return
@@ -373,6 +448,7 @@ def toggle_pet_visibility() -> bool:
         win.hide()
         PET["hidden"] = True
     else:
+        win.ack_via_worker = True
         win.show()
         PET["hidden"] = False
     return True
@@ -710,6 +786,7 @@ def tick(app, tray_icon, menu):
         now = time.time()
         reload_settings()
         read_ack()
+        retry_inflight()   # outbox 单飞握手：超时重投/推进队头（丢单根除）
         read_state(now)
         touch_lease(now)   # 硬件友好写盘：mtime 心跳，JSON 静态不重写
         LAST["verbose"] = bool((STATE["data"] or {}).get("verbose"))

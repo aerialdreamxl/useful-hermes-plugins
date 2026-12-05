@@ -1,7 +1,7 @@
 """gateway-ui —— 适用于 Hermes Gateway 的 Qt GUI 组件（整体重写）。
 
 架构（PROMPT.md 定稿，宿主侧）：
-- hook 回调（asyncio 主循环线程）只做 queue.put，O(1) 返回，绝不阻塞主循环；
+- 普通 hook 只投递遥测；审批撤回走独立内存控制路径，不受遥测队列背压影响；
 - 消费线程跑纯函数状态机（statemachine.py）+ 文件总线（bus.py，§5 姊妹契约，
   字段白名单——绝无消息正文/密钥）；
 - 托盘+桌宠 = side-env 独立 worker 进程（worker/，PySide6+Fluent），只读总线，
@@ -211,10 +211,10 @@ def _on_api_error(*, provider="", model="", status_code=None, error_type="", ses
 
 
 def _on_loop_stopped(*, session_key="", platform="", reason="", **kw):
+    # 控制信号不可丢；完整会话键只留在内存，遥测仍裁剪。
+    approval_host.cancel_session(session_key)
     _put("turn_end", session_key=_clip(session_key), platform=_clip(platform, 24),
          ok=False, tool=_clip(reason, 24))
-    # R28：turn 打断 → 取消该会话的 pending 审批（present 下一拍释放 transport 槽）。
-    _put("cancel_approval", session_key=_clip(session_key))
 
 
 def _on_session_end(*, session_id="", task_id="", turn_id="", completed=False,
@@ -228,7 +228,8 @@ def _on_session_end(*, session_id="", task_id="", turn_id="", completed=False,
          completed=bool(completed), failed=bool(failed), interrupted=bool(interrupted))
 
 
-def _on_pre_approval(*, session_key="", surface="", session_id="", request_id="", **kw):
+def _on_pre_approval(*, session_key="", surface="", session_id="", request_id="",
+                     request_digest="", **kw):
     """事件反应：tools/approval*.py 多处发 pre_approval_request（observer，不可否决）。
     command/description/pattern_key 等正文一律不入总线（字段白名单铁律）；
     surface 只取 cli/gateway/smart 三值（transport:*/mcp-elicitation 等归一 ""）。
@@ -240,10 +241,16 @@ def _on_pre_approval(*, session_key="", surface="", session_id="", request_id=""
     # 进程同线程顺序：pre_approval_request 先于 present_fn）。transport 面
     # （surface=transport:*）才会进 present，条件保留。
     if request_id and str(surface).startswith("transport:"):
-        approval_host.note_request_session(request_id, session_key or session_id)
+        approval_host.note_request_session(request_id, session_key or session_id,
+                                           request_digest)
     surf = surface if surface in ("cli", "gateway", "smart") else ""
     _put("await_input", source="approval", session_key=_clip(session_key),
          session_id=_clip(session_id), surface=surf)
+
+
+def _on_post_approval(*, surface="", request_id="", request_digest="", choice="", **kw):
+    if surface == "transport:gateway-ui":
+        approval_host.note_host_result(request_id, request_digest, choice)
 
 
 # ------------------------------------------------------------ 权威活跃源 ----
@@ -303,10 +310,6 @@ def _consumer(stop=None) -> None:
         try:
             while True:
                 kind, ts, fl = _Q.get_nowait()
-                if kind == "cancel_approval":
-                    # R28 内部控制信号（不进总线/不计数）：取消该会话 pending 审批。
-                    approval_host.cancel_session(fl.get("session_key", ""))
-                    continue
                 dirty = True
                 _SEQ += 1
                 row = {"seq": _SEQ, "ts": round(ts, 3), "kind": kind}
@@ -392,6 +395,8 @@ def _consumer(stop=None) -> None:
 # 设置界面 F7：settings_req.json → 官方 writer → settings_ack.json（CONTRACT §6）。
 # config.yaml 只有官方 ctx.set_config 碰；本 watcher 只做校验+转发+回执。
 _REQ_DONE = []          # 最近 64 个已处理请求 id（幂等去重）
+_REQ_RESULT = {}        # 幂等 id -> (ok,key,value,error)：重放只重发回执，不再写
+_VERIFY_MISSING = object()
 _VIEW_LAST = {"sig": None}
 # F5 总线鉴权：register 生成随机 token 写 <bus>/.bus_token，settings_req 必须携带。
 # 无鉴权时任何同机进程都能发 settings_req → 宿主代写 config（providers_dir 代执行）。
@@ -401,7 +406,8 @@ TOKEN_NAME = ".bus_token"
 
 def _write_bus_token(bus: Path) -> str:
     """生成并落盘总线 token（secrets.token_hex(16)，尽力 chmod 0600）。
-    写失败返回空串 → watcher 走"接受但留证"兼容层（旧 worker 不发 token）。"""
+    写失败返回空串 → watcher 拒写一切设置请求（fail closed：token 不可用禁写，
+    设置写路径绝不降级为无鉴权）。"""
     try:
         tok = secrets.token_hex(16)
         bus.mkdir(parents=True, exist_ok=True)
@@ -423,6 +429,20 @@ def _ack(path: Path, req_id: str, ok: bool, key: str, value, error: str = "",
                           # token 状态标记：ok=已校验；missing=宿主持久化失败/旧 worker
                           # 兼容层的降级放行（供取证，不是工作流依赖）
                           "token": token_state})
+
+
+def _verify_applied(key: str, value) -> bool:
+    """官方 writer 落盘后回读比对：不一致=没真保存，回执必须 fail closed。"""
+    try:
+        if key.startswith("pet."):
+            return cfgmod.read_pet_raw(_CTX).get(key[4:]) == value
+        if key.startswith("balance."):
+            return cfgmod.read_balance_explicit(_CTX).get(key[8:]) == value
+        if key.startswith("approval."):
+            return cfgmod.read_approval_raw(_CTX).get(key[len("approval."):]) == value
+        return _CTX.get_config(key, _VERIFY_MISSING) == value
+    except Exception:
+        return False
 
 
 def _apply_setting(key: str, value) -> None:
@@ -481,37 +501,45 @@ def _settings_watcher(stop=None) -> None:
             if not isinstance(req, dict):
                 continue
             req_id = str(req.get("id") or "")
-            if req_id and req_id in _REQ_DONE:
-                continue  # 幂等：已处理过的 id 不重复落盘
             # F5：总线鉴权。只认本进程 register 时写下的 token——伪造请求直接在
             # 这里挡掉，不进幂等表、不碰官方 writer、只留一条拒绝回执。
+            # token 不可用（宿主持久化失败）=同样拒写：设置写路径不降级为无鉴权。
             expected = _BUS_TOKEN.get("v") or ""
-            token_state = "ok"
-            if expected:
-                if str(req.get("token") or "") != expected:
-                    _ack(ack_p, req_id, False, str(req.get("key") or ""), None,
-                         "bad bus token (request not from this host's worker)")
-                    _vlog(f"settings REJECTED (bad token) key={req.get('key')!r}")
-                    continue
-            else:
-                # 兼容层：token 文件写失败/旧版 worker 不发 token → 接受但留证
-                # （ack.token="missing"），绝不静默。
-                token_state = "missing"
+            if not expected:
+                _ack(ack_p, req_id, False, str(req.get("key") or ""), None,
+                     "host bus token unavailable (writes refused)", "unavailable")
                 if not tok_warned:
                     tok_warned = True
-                    _log("settings bus token missing -> accepting unauthenticated "
-                         "requests (compat layer)")
+                    _log("settings bus token unavailable -> writes refused (fail closed)")
+                continue
+            if str(req.get("token") or "") != expected:
+                _ack(ack_p, req_id, False, str(req.get("key") or ""), None,
+                     "bad bus token (request not from this host's worker)")
+                _vlog(f"settings REJECTED (bad token) key={req.get('key')!r}")
+                continue
+            if req_id and req_id in _REQ_DONE:
+                # 幂等重放：worker 没收到上次回执（超时重投）——重发上次结果，
+                # 绝不重复落盘。丢单收敛靠 worker outbox 单飞握手 + 这条重放。
+                prev = _REQ_RESULT.get(req_id)
+                if prev is not None:
+                    _ack(ack_p, req_id, prev[0], prev[1], prev[2], prev[3])
+                continue
             ok, key, value, error = cfgmod.validate_request(req, _installed_slugs())
             if ok:
                 try:
                     _apply_setting(key, value)   # 官方 writer：锁+保注释+原子写
+                    if not _verify_applied(key, value):
+                        ok, error = False, f"read-back mismatch after writer: {key}"
                 except Exception as exc:
                     ok, error = False, f"writer failed: {exc}"
             if req_id:
                 _REQ_DONE.append(req_id)
                 if len(_REQ_DONE) > 64:
+                    for _gone in _REQ_DONE[:len(_REQ_DONE) - 64]:
+                        _REQ_RESULT.pop(_gone, None)
                     del _REQ_DONE[:len(_REQ_DONE) - 64]
-            _ack(ack_p, req_id, ok, key, value, error, token_state)
+                _REQ_RESULT[req_id] = (bool(ok), key, value, error)
+            _ack(ack_p, req_id, ok, key, value, error)
             if ok:
                 _vlog(f"settings -> config.yaml: {key}={value!r}")
             else:
@@ -586,6 +614,7 @@ def register(ctx) -> None:
     _GEN_STOP = threading.Event()
     _STOP = _GEN_STOP
     _REQ_DONE.clear()
+    _REQ_RESULT.clear()
     _VIEW_LAST["sig"] = None
     _CTX = ctx
     for k in cfgmod.TOP_DEFAULTS:
@@ -607,6 +636,10 @@ def register(ctx) -> None:
     ctx.register_hook("agent_loop_stopped", _on_loop_stopped)
     ctx.register_hook("on_session_end", _on_session_end)          # 事件反应：per-turn 结局
     ctx.register_hook("pre_approval_request", _on_pre_approval)   # 事件反应：等人类审批
+    try:
+        ctx.register_hook("post_approval_response", _on_post_approval)
+    except Exception:
+        _log("approval result hook unavailable (delivery receipt only)")
     # 审批弹窗 R28-1：注册 approval transport（惰性——须用户配 security.approval.
     # transport: gateway-ui 才激活；注册本身零副作用）。present 跑宿主 daemon 线程。
     # 旧宿主无此 API → 静默降级（审批仍走内置面）。

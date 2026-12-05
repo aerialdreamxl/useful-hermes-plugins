@@ -87,8 +87,19 @@ wan2.7 的异步提交+轮询通道本期未做（异步通道记为 v0.5.4 备�
 
 - 两个环境变量走天下：`DASHSCOPE_API_KEY`（按量）+ `DASHSCOPE_TOKEN_PLAN_API_KEY`（TP）。
   旧 `DASHSCOPE_T2I_API_KEY`/`DASHSCOPE_T2I_BASE_URL`/`TOKEN_PLAN_API_KEY` 已作废。
+- v0.6（2026-11-30）：插件读凭证不再裸读 `os.environ`，统一走宿主 profile 作用域
+  （`ds_settings.scoped_secret` → `agent.secret_scope.get_secret`）。单 profile 部署的
+  env 回落语义保留；多 profile 网关路由态只读本 profile 的 `.env` 值，绝不偷读其它
+  profile 的环境变量，未绑定作用域时按宿主语义 fail closed。
+  web MCP 会话缓存同步按 **(profile home, key 哈希)** 隔离（`credential_bucket`，
+  键只出摘要不含明文），换 profile / 换 key 不再复用彼此的服务端会话。
 - F20：TP 车道不隐式复用 `ANTHROPIC_AUTH_TOKEN`；须 `DASHSCOPE_VOICE_ALLOW_ANTHROPIC_TOKEN=1`
   显式开启（或把 `tp_key_env` 自己指过去），日志与 STT 返回体 `auth_source` 只写变量名不写值。
+  v0.6 起该开关本身（非密钥）仍读进程 env，被复用的凭证值一律走作用域。
+- v0.6：MCP 会话**只在明确过期时才重握手**（HTTP 404 带会话 id / JSONRPC 错误消息命中
+  expired-session 语义），且只重握手一次；泛泛的 -32001 业务错误、401/403/超时不再触发
+  重放（修复前任何 error 都清缓存重握手重试，等于对非幂等故障放大流量）。无 key 时
+  mcpPost 直接拒发（不带空 Bearer 撞网关）。
 - 全部 HTTP 走 http 库直发（urllib/httpx），Key 只进 Authorization 头；
   curl/subprocess/shell 全面禁用（t2i v1.1 的撇号注入教训，验收 V9 有 token 级审计）。
 - 错误体净化（F21）：上游 4xx/5xx 响应体剥 ANSI、打断模板标记、800 字符截断，

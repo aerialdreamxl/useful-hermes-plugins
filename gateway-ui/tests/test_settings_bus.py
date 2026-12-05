@@ -116,6 +116,8 @@ gui._CTX = FakeCtx({"pet": {"slug": "jue", "scale": 0.7, "roam": True, "topmost"
 gui._STOP = threading.Event()
 gui._REQ_DONE.clear()
 gui._VIEW_LAST["sig"] = None
+# F5 修订：token 不可用=拒写（fail closed）。本集成测试显式装 token。
+gui._BUS_TOKEN["v"] = gui._write_bus_token(BUS)
 # 假库存：scratch 下建 pets/jue（spritesheet 占位）
 (BUS.parent.parent / "pets" / "jue").mkdir(parents=True, exist_ok=True)
 (BUS.parent.parent / "pets" / "jue" / "spritesheet.webp").write_bytes(b"RIFF")
@@ -124,7 +126,8 @@ t.start()
 
 def send(rid, key, value):
     (BUS / "settings_req.json").write_text(json.dumps(
-        {"id": rid, "ts": time.time(), "key": key, "value": value, "source": "settings"}),
+        {"id": rid, "ts": time.time(), "key": key, "value": value, "source": "settings",
+         "token": gui._BUS_TOKEN["v"]}),
         encoding="utf-8")
     time.sleep(0.6)
     return json.loads((BUS / "settings_ack.json").read_text(encoding="utf-8"))

@@ -236,7 +236,7 @@ if other:
     win._poll_ack()
     ck("ack fail: pending cleared", fail_rid not in win._pending)
     ck("ack fail: InfoBar error", (win.last_info or ("",))[0] == "error"
-       and win.last_info[1] == "保存失败")
+       and win.last_info[1] == "保存未确认")
     ck("ack fail: slug card rolled back to view",
        win.slug_card.comboBox.currentData() == "fairy")
 # scale fail 回滚：发 1.6 请求再拒（视图 scale=2.9 → 29）
@@ -384,7 +384,11 @@ ck("reactions: fail-case pending recorded", rid_f in w_r._pending)
 write_ack(rid_f, False, "pet.event_reactions", True, "writer failed")
 n_before = len(CALLS)
 w_r._poll_ack()
-ck("reactions: ack fail rolled back to view false",
+ck("reactions: older edit remains optimistic until it is settled", "pet.event_reactions" in
+   {p["key"] for p in w_r._pending.values()})
+older_rid = f"r{len(CALLS)-2:04d}"
+w_r.accept_ack({"id": older_rid, "ok": False, "error": "writer failed"})
+ck("reactions: all edits settled, view false restored",
    w_r.reactions_card.isChecked() is False)
 ck("reactions: fail rollback no request fired", len(CALLS) == n_before)
 w_r.close()

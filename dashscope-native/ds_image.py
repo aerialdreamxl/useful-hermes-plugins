@@ -286,7 +286,10 @@ class BailianImageGenProvider(ImageGenProvider):
     def is_available(self) -> bool:
         # cheap local check only — no network on picker paints
         env_name = self._key_env()
-        return (bool(env_name and os.environ.get(env_name)))
+        try:
+            return (bool(env_name and ds_settings.scoped_secret(env_name)))
+        except Exception:
+            return (False)
 
     def _stored_models(self) -> List[Dict[str, Any]]:
         raw = self._get("t2i.models", [])
@@ -313,7 +316,7 @@ class BailianImageGenProvider(ImageGenProvider):
         import urllib.request
 
         env_name = str(self._get("key_env", ds_settings.DEFAULTS["key_env"]) or "")
-        api_key = os.environ.get(env_name) or ""
+        api_key = ds_settings.scoped_secret(env_name)
         if not api_key:
             return (None)
         url = ds_settings.rest_host(self._get) + "/compatible-mode/v1/models"
@@ -528,7 +531,7 @@ class BailianImageGenProvider(ImageGenProvider):
                     size_text = None
             content_items.append({"text": prompt})  # exactly one text, LAST (official envelope)
 
-            api_key=os.environ.get(self._key_env()) or ""
+            api_key=ds_settings.scoped_secret(self._key_env())
             base_url=self._base_url().rstrip("/")
             parameters: Dict[str, Any] = {}
             if size_text:

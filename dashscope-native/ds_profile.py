@@ -16,6 +16,7 @@ from typing import Any, Optional
 from providers.base import ProviderProfile
 
 from .ds_uri import SCHEME, DashScopeUriError, parse_dashscope_uri
+from . import ds_settings
 
 logger = logging.getLogger("hermes.dashscope_native.profile")
 
@@ -52,7 +53,13 @@ class DashScopeNativeProfile(ProviderProfile):
 
         ref = parse_dashscope_uri(base_url)  # malformed → DashScopeUriError (loud, A5)
         assert ref is not None
-        api_key = str(client_kwargs.get("api_key") or os.environ.get("DASHSCOPE_API_KEY") or "")
+        # 2026-11-30：env 兜底走宿主 profile 作用域（scoped_secret），不再裸读
+        # 进程 env —— 路由态绝不把别的 profile 的 DASHSCOPE_API_KEY 当本 profile 的 key。
+        try:
+            ambient_key = ds_settings.scoped_secret("DASHSCOPE_API_KEY")
+        except Exception:
+            ambient_key = ""
+        api_key = str(client_kwargs.get("api_key") or ambient_key or "")
         if not api_key:
             raise RuntimeError(
                 "dashscope-native: no API key for a dashscope:// route. "

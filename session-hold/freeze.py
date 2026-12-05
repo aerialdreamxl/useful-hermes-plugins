@@ -368,15 +368,18 @@ class ParkRegistry:
         self._lock = threading.Lock()
         self._parks: Dict[str, dict] = {}
 
-    def register(self, key: str, ev: threading.Event) -> None:
+    def register(self, key: str, ev: threading.Event, entry: Optional[dict] = None) -> None:
         with self._lock:
-            self._parks[key] = {"event": ev, "at": time.time()}
+            self._parks[key] = {"event": ev, "entry": entry}
 
-    def release(self, key: str) -> bool:
+    def release(self, key: str, entry: Optional[dict] = None) -> bool:
         with self._lock:
             park = self._parks.get(key)
             if park is None:
                 return False
+            owner = park["entry"]
+            if entry is not None and owner is not None and owner is not entry:
+                return False  # a stale park is still cleaning up an earlier hold
             # Wake the exact registered park while holding the same lock as
             # register().  Setting the event after releasing the lock allowed
             # a new API boundary to replace the entry in that window; /unhold
@@ -443,6 +446,23 @@ def make_park_middleware(state: Dict[str, dict], lock: threading.RLock,
                     and not is_expired(v)   # 老化界限：过期记录绝不再重挂
                     and not PARKS.has_parked(k))
 
+    def _claim(ctx: dict):
+        with lock:
+            key = next((k for k in keys_fn(ctx) if _fire(k)), None)
+            if key is None:
+                return None
+            e = state[key]
+            fresh = e.get("phase") == "armed"
+            ev = threading.Event()
+            # Publish the waiter with the held state, BEFORE snapshot I/O.
+            # Commands use this same lock to choose wake vs restart-replay.
+            PARKS.register(key, ev, e)
+            if fresh:
+                e.update(phase="held", held_at=time.time())
+            e["parked_at"] = time.time()
+            persist()
+            return key, e, fresh, ev
+
     def llm_execution(request: Dict[str, Any] = None, next_call: Callable = None,
                       **ctx: Any) -> Any:
         _park_next_called = [False]
@@ -457,76 +477,57 @@ def make_park_middleware(state: Dict[str, dict], lock: threading.RLock,
         try:
             if _is_replay(request):
                 return next_call(request)  # a swapped frame — never re-park it
-            with lock:
-                key = next((k for k in keys_fn(ctx) if _fire(k)), None)
-            if key is None:
+            claim = _claim(ctx)
+            if claim is None:
                 return next_call(request)
-            with lock:
-                e = state.get(key)
-                if e is None or not _fire(key):
-                    return next_call(request)
-                fresh = e.get("phase") == "armed"
-                if fresh:
-                    e.update(phase="held", held_at=time.time())
-                e["parked_at"] = time.time()
-                persist()
-            if _interrupted(key):
-                with lock:
-                    e = state.get(key)
-                    if e is not None and e.get("phase") in {"armed", "held"}:
-                        e.update(phase="idle")  # operator already spoke; drain
-                        persist()
-                return next_call(request)
+            key, e, fresh, ev = claim
 
-            # armed: the pause point is THIS request — re-arm the snapshot even
-            # if stale debris from a previous hold exists.
-            # held re-park (post-restart): preserve the pre-restart snapshot —
-            # it holds mid-turn rounds the transcript DB never persisted.
-            ok = (store.rearm(key, request) if fresh
-                  else store.ensure(key, request) != "failed")
-            if not ok:
+            outcome = "interrupt"
+            try:
+                if ev.is_set():
+                    outcome = "unhold"
+                elif not _interrupted(key):
+                    # Fresh holds replace stale snapshots; restart re-parks preserve
+                    # the pre-restart snapshot with otherwise unpersisted rounds.
+                    ok = (store.rearm(key, request) if fresh
+                          else store.ensure(key, request) != "failed")
+                    if ev.is_set():
+                        outcome = "unhold"
+                    elif not ok:
+                        outcome = "snapshot-failed"
+                    else:
+                        log_fn(f"parked at the API boundary (session {key})")
+                        deadline = time.monotonic() + park_ttl_secs
+                        outcome = "unhold"
+                        while not ev.wait(POLL_SECS):
+                            if _interrupted(key):
+                                outcome = "interrupt"
+                                break
+                            if time.monotonic() > deadline:
+                                outcome = "ttl"
+                                break
+            finally:
                 with lock:
-                    e = state.get(key)
-                    if e is not None:
-                        e.update(mode="toolblock")
-                        persist()
+                    # Keep the registry slot until the shared snapshot path is
+                    # clean; otherwise an old turn could delete a new snapshot.
+                    try:
+                        store.discard(key)
+                        if state.get(key) is e and e.get("phase") == "held":
+                            if ev.is_set() or outcome == "unhold":
+                                e.update(phase="released", mode=None)
+                            elif outcome == "interrupt":
+                                e.update(phase="idle", mode=None)
+                            else:
+                                e.update(mode="toolblock")
+                                if outcome == "ttl":
+                                    e["park_expired"] = True
+                            persist()
+                    finally:
+                        PARKS.clear(key, ev)
+            if outcome == "snapshot-failed":
                 log_fn(f"request for {key} is not snapshot-safe; fell back to tool-block pause")
-                return next_call(request)
-
-            ev = threading.Event()
-            PARKS.register(key, ev)
-            log_fn(f"parked at the API boundary (session {key})")
-            deadline = time.monotonic() + park_ttl_secs
-            outcome = "unhold"
-            while not ev.wait(POLL_SECS):
-                if _interrupted(key):
-                    outcome = "interrupt"
-                    break
-                if time.monotonic() > deadline:
-                    outcome = "ttl"
-                    break
-            PARKS.clear(key, ev)
-            # Any wake drains the freeze: unhold/ttl hand the request to the
-            # provider NOW (the snapshot is consumed by definition), interrupt
-            # lets core's own partial-history path persist the dying turn.
-            # The snapshot's ONLY job was surviving a process death while the
-            # thread was parked — that window is over either way.
-            store.discard(key)
-            with lock:
-                e = state.get(key)
-                if e is None:
-                    outcome = "interrupt"       # /hold off while parked
-                elif outcome == "unhold":
-                    if e.get("phase") == "held":
-                        e.update(phase="released", mode=None)
-                    persist()
-                elif outcome == "interrupt":
-                    e.update(phase="idle", mode=None)  # the operator spoke; stand down
-                    persist()
-                else:  # ttl: pass the call through; degrade to visible tool-block
-                    e.update(mode="toolblock", park_expired=True)
-                    persist()
-                    log_fn(f"park TTL expired for {key}; degrading to tool-block")
+            elif outcome == "ttl":
+                log_fn(f"park TTL expired for {key}; degrading to tool-block")
             log_fn(f"park released ({outcome}) — handing the request to the provider")
             return next_call(request)
         except Exception as exc:  # noqa: BLE001 - never break a turn from here

@@ -38,7 +38,7 @@
 ## 验证
 
 - `tests/test_hold_state.py`：44 项离线断言（隔离 HERMES_HOME）：v1 tool-block 全链路 + park 武装/唤醒/中断/降级 + 快照重启存活 + 回放帧1整换/帧N纯追加/用户插话让位/最终回答收尾/缺快照干净退出 + 复停（re-park）。全过。
-- `tests/test_hold_expiry.py`：14 项离线断言（审计 2026-11-29；隔离临时 HERMES_HOME，绝不触碰线上 state.json）：armed 过期、held/park 老化过期（不再重挂/回放/拦工具、清理有反馈）、缺快照诚实降级、新鲜记录不误伤、CLI 续跑目标错配拒绝、重挂时间戳卫生。跑法：本目录 `python -m unittest discover -s tests`。
+- `tests/test_hold_expiry.py`：16 项离线断言（审计 2026-11-29，park 取消同步修订 2026-11-30；隔离临时 HERMES_HOME，绝不触碰线上 state.json）：armed 过期、held/park 老化过期（不再重挂/回放/拦工具、清理有反馈）、缺快照诚实降级、新鲜记录不误伤、CLI 续跑目标错配拒绝、重挂时间戳卫生、park 快照写入期间的 /unhold 唤醒不丢（Event 握手，不靠 sleep）、旧一代 park 的快照失败不降级新挂起。跑法：本目录 `python -m unittest discover -s tests`。
 - `hermes plugins doctor session-hold`：OK、0 WARN；注册面确认 `hooks=[pre_tool_call, pre_llm_call, post_api_request] middleware=[llm_execution, llm_request] commands=[hold, unhold]`。
 - **生效条件**：插件代码在进程启动时导入——v2 上线需重启 Hermes 后端（桌面端退出重开），然后**新会话**里 `/hold` 才带 park 能力。
 - 待真实链路验证：桌面端跑多步任务 → `/hold` → 杀进程重启 → `/unhold` → 观察是否无缝续跑（日志关键词 `parked at the API boundary` / `replayed frozen context`，在 `Data\logs\agent.log`）。

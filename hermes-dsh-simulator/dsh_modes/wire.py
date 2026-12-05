@@ -26,16 +26,17 @@ from __future__ import annotations
 from . import constants as C
 
 
-def _dsh_schemas():
-    return (C.active_bash_schema(), C.editor_schema())
+def _dsh_schemas(schemas=None):
+    """The granted subset (see inject.granted_schemas), or the full pair by default."""
+    return tuple(schemas) if schemas is not None else (C.active_bash_schema(), C.editor_schema())
 
 
-def chat_tools():
+def chat_tools(schemas=None):
     """OpenAI chat-completions tool defs."""
-    return [{"type": "function", "function": schema} for schema in _dsh_schemas()]
+    return [{"type": "function", "function": schema} for schema in _dsh_schemas(schemas)]
 
 
-def responses_tools():
+def responses_tools(schemas=None):
     """OpenAI Responses / Codex function tool defs."""
     return [
         {
@@ -45,7 +46,7 @@ def responses_tools():
             "strict": False,
             "parameters": schema.get("parameters", {"type": "object", "properties": {}}),
         }
-        for schema in _dsh_schemas()
+        for schema in _dsh_schemas(schemas)
     ]
 
 
@@ -97,7 +98,7 @@ def normalize_input_schema(schema):
     return normalized
 
 
-def anthropic_tools():
+def anthropic_tools(schemas=None):
     """Anthropic Messages tool defs (``input_schema`` form, normalized)."""
     return [
         {
@@ -105,11 +106,11 @@ def anthropic_tools():
             "description": schema.get("description", ""),
             "input_schema": normalize_input_schema(schema.get("parameters")),
         }
-        for schema in _dsh_schemas()
+        for schema in _dsh_schemas(schemas)
     ]
 
 
-def bedrock_tools():
+def bedrock_tools(schemas=None):
     """Bedrock Converse tool defs (``toolSpec`` form)."""
     return [
         {
@@ -119,7 +120,7 @@ def bedrock_tools():
                 "inputSchema": {"json": schema.get("parameters", {"type": "object", "properties": {}})},
             }
         }
-        for schema in _dsh_schemas()
+        for schema in _dsh_schemas(schemas)
     ]
 
 
@@ -135,9 +136,13 @@ def tool_wire_name(entry):
         if isinstance(function, dict) and isinstance(function.get("name"), str):
             return function["name"]
         if isinstance(entry.get("name"), str):
-            return entry["name"]
+            name = entry["name"]
+            return name[len(_MCP_PREFIX):] if name.startswith(_MCP_PREFIX) else name
         spec = entry.get("toolSpec")
         if isinstance(spec, dict) and isinstance(spec.get("name"), str):
             return spec["name"]
         return None
     return getattr(entry, "name", None)
+
+
+_MCP_PREFIX = "mcp__"

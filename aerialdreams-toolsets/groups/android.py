@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
 
 from ..common import config
+from ..common.approval import WriteNotApproved, require_write_approval
 from ..common.util import err, ok, safe_output_path
 
 TOOLSET = "android-utils"
@@ -33,9 +35,19 @@ def _tail(r: subprocess.CompletedProcess, n: int = 2000) -> str:
     return text[-n:]
 
 
-def _confirmed(args: dict) -> bool:
-    """高危动作的确认门槛，与 fastboot flash/oem 同一套写法。"""
-    return str(args.get("confirm")).lower() in ("true", "1", "yes")
+def _run_write(tool: str, action: str, serial: str, argv: list, timeout: int):
+    """设备写统一闸门：固定目标设备 + 参数注入预检 + 宿主逐次人工审批。"""
+    if not serial or not re.fullmatch(r"[A-Za-z0-9_.:-]+", serial):
+        raise WriteNotApproved("设备写操作必须明确指定合法 serial（不能留空或当选项注入）。")
+    operands = argv[5:] if action == "install" else argv[4:]
+    for arg in operands:
+        if not isinstance(arg, str):
+            raise WriteNotApproved("设备写操作参数必须是字符串。")
+        if "\r" in arg or "\n" in arg or arg.startswith("-"):
+            raise WriteNotApproved("设备写操作目标/参数无效（不能带选项注入）。")
+    argv[0] = os.path.realpath(shutil.which(argv[0]) or argv[0])
+    require_write_approval(tool + "." + action, argv=argv)
+    return _run(argv, timeout=timeout)
 
 
 def _adb(args: dict) -> str:
@@ -64,14 +76,12 @@ def _adb(args: dict) -> str:
                 cmd = " ".join(str(x) for x in cmd)
             if not cmd:
                 return err("shell 需要 'command'")
-            if not _confirmed(args):
-                return err("shell 是高危操作（等于在设备上执行任意命令）：仅在用户明确指令下、确认命令内容后传 confirm=true 再执行（confirm 是模型自设参数，宿主不代审批）")
-            r = _run(base + ["shell", cmd], timeout=timeout)
+            r = _run_write("adb", action, serial, base + ["shell", cmd], timeout)
         elif action == "push":
             local, remote = args.get("local"), args.get("remote")
             if not local or not remote:
                 return err("push 需要 'local' 与 'remote'")
-            r = _run(base + ["push", local, remote], timeout=timeout)
+            r = _run_write("adb", action, serial, base + ["push", os.path.realpath(local), remote], timeout)
         elif action == "pull":
             remote, local = args.get("remote"), args.get("local")
             if not remote or not local:
@@ -107,16 +117,12 @@ def _adb(args: dict) -> str:
             apk = args.get("apk") or args.get("local")
             if not apk:
                 return err("install 需要 'apk'")
-            if not _confirmed(args):
-                return err("install 是高危操作（会覆盖安装/替换签名）：仅在用户明确指令下、确认 apk 与设备后传 confirm=true 再执行（confirm 是模型自设参数，宿主不代审批）")
-            r = _run(base + ["install", "-r", apk], timeout=max(timeout, 300))
+            r = _run_write("adb", action, serial, base + ["install", "-r", os.path.realpath(apk)], max(timeout, 300))
         elif action == "uninstall":
             pkg = args.get("package")
             if not pkg:
                 return err("uninstall 需要 'package'")
-            if not _confirmed(args):
-                return err("uninstall 是高危操作（会连同应用数据一起删除，不可撤销）：仅在用户明确指令下、确认包名与设备后传 confirm=true 再执行（confirm 是模型自设参数，宿主不代审批）")
-            r = _run(base + ["uninstall", pkg], timeout=timeout)
+            r = _run_write("adb", action, serial, base + ["uninstall", pkg], timeout)
         elif action == "props":
             r = _run(base + ["shell", "getprop"], timeout=timeout)
         elif action in ("am", "pm"):
@@ -125,9 +131,7 @@ def _adb(args: dict) -> str:
                 cmd = " ".join(str(x) for x in cmd)
             if not cmd:
                 return err("%s 需要 'command'" % action)
-            if not _confirmed(args):
-                return err("%s 是高危操作（启动/强停/改权限/卸载组件）：仅在用户明确指令下、确认命令后传 confirm=true 再执行（confirm 是模型自设参数，宿主不代审批）" % action)
-            r = _run(base + ["shell", action, cmd], timeout=timeout)
+            r = _run_write("adb", action, serial, base + ["shell", action, cmd], timeout)
         else:
             return err("action 不支持：" + action)
         return ok({"action": action, "exit_code": r.returncode,
@@ -162,21 +166,17 @@ def _fastboot(args: dict) -> str:
             image = (args.get("image") or "").strip()
             if not partition or not image:
                 return err("flash 需要 'partition' 与 'image'")
-            if str(args.get("confirm")).lower() not in ("true", "1", "yes"):
-                return err("刷机是高危操作：仅在用户明确指令下、确认目标分区与镜像后传 confirm=true 再执行（confirm 是模型自设参数，宿主不代审批）")
             if not os.path.exists(image):
                 return err("镜像不存在：%s" % image)
-            r = _run(base + ["flash", partition, image], timeout=max(timeout, 600))
+            r = _run_write("fastboot", action, serial, base + ["flash", partition, os.path.realpath(image)], max(timeout, 600))
         elif action == "reboot":
             target = (args.get("target") or "").strip()
-            r = _run(base + (["reboot", target] if target else ["reboot"]), timeout=60)
+            r = _run_write("fastboot", action, serial, base + (["reboot", target] if target else ["reboot"]), 60)
         elif action == "oem":
             cmd = args.get("command") or ""
             if not cmd:
                 return err("oem 需要 'command'（如 unlock / device-info）")
-            if str(args.get("confirm")).lower() not in ("true", "1", "yes"):
-                return err("oem 是高危操作：仅在用户明确指令下、确认命令后传 confirm=true（confirm 是模型自设参数，宿主不代审批）")
-            r = _run(base + ["oem", cmd], timeout=timeout)
+            r = _run_write("fastboot", action, serial, base + ["oem", cmd], timeout)
         else:
             return err("action 不支持：" + action)
         return ok({"action": action, "exit_code": r.returncode, "output": _tail(r)})
@@ -192,7 +192,7 @@ _TOOLS = [
                    "enum": ["devices", "shell", "push", "pull", "logcat",
                             "screenshot", "install", "uninstall", "props", "am", "pm"],
                    "description": "设备/命令/文件/日志/截图/安装"},
-        "serial": {"type": "string", "description": "多设备时指定序列号"},
+        "serial": {"type": "string", "description": "设备序列号；写操作必填"},
         "command": {"type": "string", "description": "shell/am/pm 的命令"},
         "local": {"type": "string", "description": "push: 本地文件；pull: scratch 目录内本地路径（越界/已存在拒绝）"},
         "remote": {"type": "string", "description": "push/pull 设备路径"},
@@ -200,22 +200,22 @@ _TOOLS = [
         "package": {"type": "string", "description": "uninstall: 包名"},
         "lines": {"type": "integer", "description": "logcat: 行数，默认 200"},
         "path": {"type": "string", "description": "screenshot: 输出 PNG 路径（限 scratch 目录内，拒绝覆盖）"},
-        "confirm": {"type": "boolean", "description": "shell/am/pm/install/uninstall 必须显式 true 才执行"},
+
         "timeout": {"type": "integer", "description": "超时秒数（默认 120）"},
     }, ["action"],
-     "Android 调试桥：devices/shell/push/pull/logcat/screenshot/install/uninstall/props/am/pm。多设备用 serial。shell/am/pm/install/uninstall 必须显式 confirm=true。"),
+     "Android 调试桥：devices/shell/push/pull/logcat/screenshot/install/uninstall/props/am/pm。shell/push/install/uninstall/am/pm 需指定 serial 并由宿主逐次人工审批。"),
     ("androidfb", _fastboot, {
         "action": {"type": "string", "enum": ["devices", "flash", "reboot", "oem"],
                    "description": "fastboot 操作"},
-        "serial": {"type": "string", "description": "多设备时指定序列号"},
+        "serial": {"type": "string", "description": "设备序列号；写操作必填"},
         "partition": {"type": "string", "description": "flash: 分区名，如 boot/system/recovery"},
         "image": {"type": "string", "description": "flash: 镜像绝对路径"},
         "target": {"type": "string", "description": "reboot: bootloader/recovery 等"},
         "command": {"type": "string", "description": "oem: 子命令"},
-        "confirm": {"type": "boolean", "description": "flash/oem 必须显式 true 才执行"},
+
         "timeout": {"type": "integer", "description": "超时秒数（默认 120）"},
     }, ["action"],
-     "FastBoot：devices/flash/reboot/oem。flash 必须显式 partition+image+confirm=true，无默认目标。"),
+     "FastBoot：devices/flash/reboot/oem。写操作需指定 serial 并由宿主逐次人工审批。flash 另需 partition+image。"),
 ]
 
 

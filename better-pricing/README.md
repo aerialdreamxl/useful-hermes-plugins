@@ -14,7 +14,7 @@ Hermes 内置计费只认 OpenRouter、内置快照表和端点自报价格三�
 ## 价目表格式（`better-pricing.yaml`）
 
 ```yaml
-native_report: USD        # 向 Hermes 报账的方式：USD | raw | disable
+native_report: USD        # 向 Hermes 报账的方式：USD | raw | disable（raw 保留兼容，不再回报美元列）
 price_list:
   custom:dashscope-token-plan:     # key = state.db 里的 billing_provider 原文
     calculates: token              # token | calls | free
@@ -38,11 +38,12 @@ price_list:
 
 | 字段 | 说明 |
 |---|---|
-| `native_report` | `USD`：按 `multiply` 折算成美元写进 Hermes 费用列（桌面端 `$` 符号正确）；`raw`：原始币种数值直接写入（桌面端仍显示 `$`，已知取舍；旧文档误作 `native`，实际档位是 `raw`）；`disable`：完全不向 Hermes 报账，只用本插件自己的报表 |
-| `calculates` | `token` 按 token 计费 / `calls` 按 API 调用次数 / `free` 恒为 0 |
-| `multiply` | 该币种对美元汇率。`0` 表示独立体系（积分/魔粒类），**从美元合计中排除**，避免汇率瞎猜 |
+| `native_report` | `USD`：按 `multiply` 折算成美元写进 Hermes 费用列（桌面端 `$` 符号正确）；`raw`：档位保留兼容，报表照常按本币出账，但**不再回报** Hermes 的 `*_cost_usd` 列（旧版把原币数值写进美元列属单位误导，2026-11-30 起停回报并在 `--config-check`/报表里告警；需要折美元回报请改 `USD`）；`disable`：完全不向 Hermes 报账，只用本插件自己的报表 |
+| `calculates` | `token` 按 token 计费 / `calls` 按 API 调用次数 / `free` 恒为 0。价目数值允许写成字符串（`"1.25"` 与 `1.25` 同价，报表与回报同口径）；`calls` 也接受 `{ call: 价 }` / `{ input: 价 }` 写法 |
+| `multiply` | 该币种对美元汇率（仅 `USD` 档回报生效）。必须是有限非负数；`0` 表示独立体系（积分/魔粒类），**从美元合计与回报中排除**，避免汇率瞎猜 |
 | provider key | 与 `state.db` 的 `billing_provider` 完全一致（`hermes pricing-plus` 报表第一列就是它，照抄即可）。匹配只按 提供商键 → 该条目模型价 精确走（`custom:标签` 与裸标签互为候选），**不再按模型名全局兜底** |
 | 缺模型的语义 | **提供商条目存在、但 `models:` 里没有这个模型 → 计为「无价目」，不按 0 元记账，也不借别家同名模型的价**。提供商键完全对不上同样按「无价目」处理（2026-11-29 修复：此前会借全表唯一同名模型的价，不同线路同名模型的币种/汇率口径互不相通，串账比缺价更难发现；缺价一律回落宿主默认计费口径） |
+| 坏价形状的语义 | **写歪的价 = 无价目，不是 0 元也不"按 0 计"**（2026-11-30 修复）：`bool`（`True` 曾被当 1、`False` 曾被当 0）、负数、`nan`/`inf`/`"Infinity"`、token 价写成非 mapping、mapping 里显式写坏的字段（如 `output: "nan"`）一律让该模型价失效按「无价目」处理并告警；只缺字段（如只写 `input`）仍按 0 缺省。`price_list`/`models` 非 mapping 不崩，整表/该条目按无价目处理。报表与回报钩子共用同一套价目校验 |
 
 token 计费公式：`(input×输入 + output×输出 + cache×缓存读 + cache_write×缓存写) ÷ 100万`，缓存写单价缺省沿用 `cache`。
 
@@ -65,9 +66,14 @@ hermes pricing-plus [--days 7] [--provider dashscope] [--aux] [--config-check]
 
 ## 已知边界
 
-- 桌面端费用列硬编码 `$` 符号（前端 TSX，Python 插件改不动），`native_report: raw` 时显示会是 `¥数值+$符号` 的怪相，推荐用 `USD` 模式。
+- 本插件全程只读：不联网、不写库、不触发任何真实计费；报表和回报钩子都只在插件自己的进程内算数。
+- 桌面端费用列硬编码 `$` 符号（前端 TSX，Python 插件改不动）；`raw` 档位为兼容保留但已停止回报，避免原币数值冒充美元。
 - 汇率 `multiply` 是手工静态值，请定期自己更新。
 - 按次计费（`calls`）以 `session_model_usage.api_call_count` 为准。
 - **「无价目」不是 0 元**：价目表缺条目时报表给 `无价目` 并按缺口计数，不计入「有价」——这是刻意的，静默按 0 计会把真实开销藏起来。补齐 `better-pricing.yaml` 对应模型条目即可恢复有价（本机首轮实测：66 行里 7 行原本被按 0 元记账，修后显式列为缺价）。
 - 配置查找顺序：`$BETTER_PRICING_CONFIG` → `$HERMES_HOME/better-pricing.yaml` → 插件目录 → 插件父目录（开发态）。**刻意不读当前工作目录**——`Path.cwd()` 兜底等于谁在哪个目录起进程谁就能塞一份价目表。
 - 报账钩子是全局 monkey-patch，但可卸载：注册时挂了 `ctx.on_unload(uninstall_report_hook)`，进程退出另有 `atexit` 兜底，禁用/重载插件会把 `estimate_usage_cost` 换回原函数（幂等，热重载不会套娃）。
+
+## 回归测试
+
+在 Hermes 实际运行的 Python 环境执行 `python -B -m unittest discover -s tests -v`（报表/回报同口径、字符串价、坏价形状、raw 停回报等 9 条；全部走临时假价目表 + 假 state.db，不联网、不碰真实库），另跑 `python -B tests/probe_n26_f16.py`（N26/F16/F17 历史回归探针，退出码 0 = 全过）。

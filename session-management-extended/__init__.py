@@ -16,11 +16,30 @@
 - ② dry_run 一律零写入: 被动钩子只记 ledger 日志; dust 目录改为落件时按需创建。
 - ③ 轮换收窄: 只删登记清单内、白名单文件名、realpath 校验落在 dust/<sid>/ 的自有文件;
   陌生文件与宿主库 (state.db 等) 永不触碰。
+
+2026-11-30 remediation-9QJbLS (D18) — 删除/留底一致性收口:
+- ④ 删除事务绑定已保存内容: 每笔删除同时带 expected_ids + expected_display
+  （宿主已有内容围栏, 对齐 hermes_cli/sessions_cmd.py delete-after-verified 的用法:
+  export_session(include_compacted=True) 的 wire 行 == 事务内 display 读数）。
+  留底 export.json 携 expected_display (export_version=2)。宿主动词签名不吃
+  expected_display（旧版/退化实现, inspect.signature 只读探测）时, 一切自动删除
+  直接拒绝——宿主核验不了内容与资格, 就不许自动写 (D6 不降级: 无真删则无假留底)。
+- ⑤ 留底索引先登记 (status=pending-delete) 再进删除事务; 每笔成功立刻把 removed
+  落账并只清实际 removed 的 transcript; 部分删除受保护（登记保留、整簇下轮重试,
+  pending/retry 件禁止轮换）; 缓存留底复用必须逐 ID 现读复核（版本/集簇/内容/
+  资格四关全过才作数, 过期即全路重导）; 空会话收割走同一双围栏事务
+  （delete_if_empty 无内容围栏, 不再调用）, 候选逐行核验 pin/hidden/标题/开放,
+  闭包内出现置顶/隐藏/exclude_platforms 成员 → 整簇不碰。
+- ⑥ 用户留底优先: dust/<sid>/ 内非本插件 export.json、损坏 export.json、USER-KEEP
+  一律 fail-closed——不覆盖、不删除、本轮拒绝并回话原因; dust-index 读坏时禁写回
+  并放弃全部自动删除; 被动钩子只补缺不覆盖, 有缺标 partial+skipped_existing;
+  空会话被外部删除也照常留底核验。
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -34,8 +53,10 @@ logger = logging.getLogger("sme")
 PLUGIN_ID = "session-management-extended"
 DAY = 86400.0
 SUMMARY_LIMIT = 10  # 慢段每轮最多补 N 件（省粮闸）
+EXPORT_VERSION = 2  # v2: 留底携带 expected_display（删除事务的内容围栏绑定）
 _ID_SAFE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _DUST_FILES = ("export.json", "summary.md", "transcript.jsonl", "session.json")  # 轮换白名单（audit2026）
+_USER_KEEP = "USER-KEEP"  # 用户留底哨兵: 本插件永不覆盖/删除
 
 _SETTINGS_DEFAULTS: dict[str, Any] = {
     "dry_run": False,
@@ -91,14 +112,22 @@ def _settings(ctx) -> dict[str, Any]:
 
 class _Files:
     """插件自有状态落 ctx.state.data_dir（PluginState 的 10MB state.json 装不下台账）。
-    audit2026: dust 目录不再在建对象时就建——dry_run 只读态零落盘（落件路径各自按需建）。"""
+    audit2026: dust 目录不再在建对象时就建——dry_run 只读态零落盘（落件路径各自按需建）。
+    remediation ⑥: dust-index 读坏 → _index_ok=False: save() 自拒写回（绝不把好件
+    覆盖成坏影）, 调用方据 index_healthy() 放弃本轮全部自动删除。
+    sessions_dir 由调用方注入（测试=scratch; 运行时回落 _sessions_dir()）。"""
 
-    def __init__(self, ctx) -> None:
+    def __init__(self, ctx, sessions_dir: Optional[Path] = None) -> None:
         self.root = Path(ctx.state.data_dir)
         self.dust = self.root / "dust"
+        self.sessions_dir = Path(sessions_dir) if sessions_dir else None
+        self._index_ok = True
 
     def _json(self, name: str) -> Path:
         return self.root / name
+
+    def transcript_dir(self) -> Path:
+        return self.sessions_dir if self.sessions_dir is not None else _sessions_dir()
 
     def load(self, name: str, dflt: Any) -> Any:
         try:
@@ -108,9 +137,29 @@ class _Files:
             return dflt
         except (OSError, ValueError):
             logger.warning("sme: state file %s unreadable; treating as empty", name)
+            if name == "dust-index.json":  # 台账损坏: 只读空影, 拒绝写回 (fail-closed)
+                self._index_ok = False
             return dflt
 
+    def index_healthy(self) -> bool:
+        """dust-index 可读且可安全写回? 文件缺失=健康; 存在但解析不了=坏——
+        读坏后一切自动删除与写回都拒绝（fail-closed, 绝不把好件覆盖成坏影）。"""
+        if not self._index_ok:
+            return False
+        try:
+            with open(self._json("dust-index.json"), encoding="utf-8") as fh:
+                json.load(fh)
+            return True
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            self._index_ok = False
+            return False
+
     def save(self, name: str, data: Any) -> None:
+        if name == "dust-index.json" and not self.index_healthy():
+            logger.warning("sme: dust-index unreadable — refusing to clobber it")
+            return
         path = self._json(name)
         tmp = path.with_suffix(path.suffix + ".tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -192,7 +241,7 @@ def _export_lineage(p, sid: str) -> Optional[dict[str, Any]]:
         return None
     return {
         "plugin": PLUGIN_ID,
-        "export_version": 1,
+        "export_version": EXPORT_VERSION,
         "requested_session_id": sid,
         "lineage_session_ids": [str(x) for x in lin.lineage_session_ids],
         "message_count": lin.message_count,
@@ -250,12 +299,35 @@ def _summary_meta(export: dict[str, Any]) -> str:
     ])
 
 
+def _user_protected(d: Path) -> Optional[str]:
+    """remediation ⑥: 目录里有 USER-KEEP 哨兵、或 export.json 解析不了/不是本插件
+    写的 → 该件归用户管, 本插件不写不删, 回话原因。"""
+    if (d / _USER_KEEP).exists():
+        return (f"{_USER_KEEP} sentinel in {d.name}/ — user-owned artifact, "
+                "delete and rotation both refused")
+    ep = d / "export.json"
+    if ep.exists():
+        try:
+            doc = json.loads(ep.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return f"existing export.json in {d.name}/ is not parseable — refusing to clobber"
+        if not isinstance(doc, dict) or doc.get("plugin") != PLUGIN_ID:
+            return (f"existing export.json in {d.name}/ not written by this plugin — "
+                    "refusing to clobber")
+    return None
+
+
 def _write_dust(files: _Files, sid: str, reason: str, export: dict[str, Any],
                 summary_text: Optional[str], copy_transcript: bool) -> Optional[dict[str, Any]]:
-    """落 export.json (+summary.md +可选 jsonl 副本), 全部核验通过才返回凭证。"""
+    """落 export.json (+summary.md +可选 jsonl 副本), 全部核验通过才返回凭证。
+    remediation ⑥: 落件前先过用户留底保护闸（本插件自写旧件允许刷新重写）。"""
     if not _ID_SAFE.match(sid):
         return None
     d = files.dust / sid
+    guard = _user_protected(d)
+    if guard:
+        logger.warning("sme: %s", guard)
+        return None
     d.mkdir(parents=True, exist_ok=True)
     blob = json.dumps(export, ensure_ascii=False).encode("utf-8")
     if not _atomic_write(d / "export.json", blob):
@@ -267,7 +339,7 @@ def _write_dust(files: _Files, sid: str, reason: str, export: dict[str, Any],
         return None
     copied = False
     if copy_transcript:
-        src = _sessions_dir() / f"{sid}.jsonl"
+        src = files.transcript_dir() / f"{sid}.jsonl"
         try:
             if src.exists():
                 copied = _atomic_write(d / "transcript.jsonl", src.read_bytes())
@@ -280,10 +352,11 @@ def _write_dust(files: _Files, sid: str, reason: str, export: dict[str, Any],
             "title": ((export.get("segments") or [{}])[0].get("session") or {}).get("title")}
 
 
-def _purge_transcripts(sid: str, removed_ids) -> None:
-    """raw 删除动词不发保养后续（探针 T5c 实锤泄漏）——插件自己扫掉链上 transcript 文件。"""
-    sd = _sessions_dir()
-    for rid in [str(x) for x in ([sid] + list(removed_ids or ()))]:
+def _purge_transcripts(files: _Files, removed_ids) -> None:
+    """raw 删除动词不发保养后续（探针 T5c 实锤泄漏）——只扫实际 removed 的 transcript。
+    remediation ⑤: 入参就是删除事务逐笔返回的 removed 集, 绝不连带未删成员。"""
+    sd = files.transcript_dir()
+    for rid in [str(x) for x in (removed_ids or ())]:
         if not _ID_SAFE.match(rid):
             continue
         for suffix in (".jsonl", ".json"):
@@ -294,8 +367,23 @@ def _purge_transcripts(sid: str, removed_ids) -> None:
 
 
 # ---------------------------------------------------------------------------
-# audit2026: 导出与删除同集合（先写留底回执, 再走 expected_ids 围栏删除）
+# audit2026/remediation: 导出与删除同集合 —— 留底先登记, 删除事务绑定内容围栏
 # ---------------------------------------------------------------------------
+
+_FENCE_MSG = ("host delete verb lacks transactional expected_ids, expected_display or "
+              "expected_state support — refusing all automatic deletes")
+
+
+def _display_fenced(p) -> bool:
+    """只有宿主声明在删除事务内比对 ID、已保存内容及会话资格才允许自动删除。"""
+    try:
+        params = inspect.signature(p.sessions.delete).parameters
+        named = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        return all(key in params and params[key].kind in named
+                   for key in ("expected_ids", "expected_display", "expected_state"))
+    except (TypeError, ValueError):
+        return False
+
 
 def _lineage_members(export: dict[str, Any]) -> list[str]:
     """导出留底真正覆盖的 ID 集合: segments 里每个会话行 + lineage_session_ids。"""
@@ -317,7 +405,8 @@ def _session_state(p, sid: str) -> Optional[dict[str, Any]]:
         return None
     return {"archived": bool(row.archived), "pinned": bool(row.pinned),
             "hidden": bool(row.hidden), "title": row.title or None,
-            "source": row.source}
+            "source": row.source, "ended_at": row.ended_at,
+            "message_count": row.message_count}
 
 
 def _delete_preview(p, sid: str) -> Optional[list[str]]:
@@ -330,6 +419,70 @@ def _delete_preview(p, sid: str) -> Optional[list[str]]:
     return t or None
 
 
+def _display_now(p, rid: str) -> Optional[list[dict[str, Any]]]:
+    """逐 ID 现读删除事务要比对的内容围栏读数——与宿主 delete-after-verified 同款
+    配对: export_session(include_compacted=True) 的 wire 行 == 事务内 display 投影
+    （hermes_cli/sessions_cmd.py:619-634 即此用法; include_inactive 必须保持默认,
+    带进 rewind 行会让围栏永不对齐）。"""
+    try:
+        exp = p.maintenance.export_session(rid, include_compacted=True)
+    except Exception:
+        return None
+    if exp is None:
+        return None
+    try:
+        return [m.as_wire_row() for m in exp.messages]
+    except Exception:
+        logger.warning("sme: display fence read failed for %s", rid, exc_info=True)
+        return None
+
+
+def _closure_display(p, ids) -> Optional[dict[str, list[dict[str, Any]]]]:
+    """为整个留底集逐 ID 读内容围栏: 任一在行成员读不到 → None (宁可不删)。
+    已消失成员跳过——它由删除事务自然裁掉, 不进留底绑定。"""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for rid in sorted({str(x) for x in ids}):
+        if _session_state(p, rid) is None:
+            continue
+        rows = _display_now(p, rid)
+        if rows is None:
+            return None
+        out[rid] = rows
+    return out
+
+
+def _register_pending(files: _Files, sid: str, receipt: dict[str, Any]) -> None:
+    """remediation ⑤: 删除事务之前, 留底索引先登记 pending-delete。"""
+    idx = files.load("dust-index.json", {})
+    if not files.index_healthy():
+        return
+    ent = {k: v for k, v in receipt.items() if k != "display"}
+    ent["status"] = "pending-delete"
+    ent["removed_ids"] = list(idx.get(sid, {}).get("removed_ids") or [])
+    ent["covered_ids"] = sorted(set(ent.get("covered_ids") or []) |
+                                set((idx.get(sid) or {}).get("covered_ids") or []))
+    idx[sid] = {**idx.get(sid, {}), **ent}
+    files.save("dust-index.json", idx)
+
+
+def _mark_status(files: _Files, sid: str, status: str,
+                 removed: Optional[list] = None) -> None:
+    """落账: pending-delete → dusted / retry; removed 只增不减。台账坏了 save() 自拒。"""
+    idx = files.load("dust-index.json", {})
+    if not files.index_healthy():
+        return
+    ent = idx.get(sid) or {}
+    ent["status"] = "dusted" if status in ("dusted", "reaped") else status
+    if removed:
+        merged = list(ent.get("removed_ids") or [])
+        for x in map(str, removed):
+            if x not in merged:
+                merged.append(x)
+        ent["removed_ids"] = merged
+    idx[sid] = ent
+    files.save("dust-index.json", idx)
+
+
 def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
                         copy_transcript: bool,
                         reuse_summary: bool = True) -> Optional[tuple[dict[str, list[str]], set[str], dict[str, Any]]]:
@@ -337,8 +490,10 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
     （本地血缘+委派级联）, 链上每个成员各自预览; 再把全部成员的导出并进同一份留底,
     covered ⊇ 将删全集才落件。返回 ({ID: 预览范围}, covered, 回执)；任一步失败返回 None →
     调用方绝不删。「先写留底回执后才删」闸门推广到全路径。回执与 export.json 同存
-    covered_ids/previews/state: 删除时逐 ID 传预览围栏, 宿主在同一写事务内重算比对,
-    漂移整笔拒绝——留底与实删由此绑定。"""
+    covered_ids/previews/state/expected_display: 删除时逐 ID 传双围栏（ID 集 + 已保存
+    内容）, 宿主在同一写事务内重算比对, 漂移整笔拒绝——留底、内容、实删由此绑定。
+    缓存复用闸 (D18 修旧缺陷: 缓存旧导出直接作数): v2 格式 + previews 现算一致 +
+    逐 ID 现读内容与缓存 expected_display 全等 + 资格未变, 四关全过才复用。"""
     if not _ID_SAFE.match(sid):
         return None
     d = files.dust / sid
@@ -346,7 +501,11 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
     state = _session_state(p, sid)
     if state is None:
         return None
-    # 快路: 已有留底覆盖当前删除闭包且资格未变 → 复用（细粒度漂移交宿主围栏兜底）
+    guard = _user_protected(d)  # 用户留底在场: 不覆盖、不复用、不落新件
+    if guard:
+        logger.warning("sme: %s", guard)
+        return None
+    # 快路: 已有 v2 留底覆盖当前删除闭包且资格未变 → 逐 ID 现读复核通过才复用
     cached, cached_previews = None, {}
     try:
         cached = json.loads((d / "export.json").read_text(encoding="utf-8"))
@@ -354,13 +513,22 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
             cached_previews = {str(k): [str(x) for x in v] for k, v in cached["previews"].items()}
     except (OSError, ValueError, TypeError, AttributeError):
         cached, cached_previews = None, {}
-    if cached is not None and cached_previews and (d / "summary.md").exists() \
+    if cached is not None and int(cached.get("export_version") or 0) >= EXPORT_VERSION \
+            and cached_previews and isinstance(cached.get("expected_display"), dict) \
+            and (d / "summary.md").exists() \
             and old.get("state") == state:
         covered = {str(x) for x in cached.get("covered_ids") or []}
         to_delete = {x for t in cached_previews.values() for x in t}
         if to_delete <= covered and all(x in covered for x in cached_previews):
-            return cached_previews, covered, {**old, "covered_ids": sorted(covered),
-                                              "state": state}
+            fresh = _closure_display(p, covered | to_delete)
+            live = _delete_preview(p, sid)
+            if (fresh is not None and set(fresh) == set(cached["expected_display"])
+                    and all(fresh[rid] == cached["expected_display"][rid] for rid in fresh)
+                    and live is not None and sorted(live) == sorted(cached_previews.get(sid, []))):
+                receipt = {**old, "covered_ids": sorted(covered), "state": state,
+                           "status": "pending-delete", "display": fresh}
+                _register_pending(files, sid, receipt)
+                return cached_previews, covered, receipt
     # 全路: 删除闭包 + 链成员导出, 一次做齐
     previews: dict[str, list[str]] = {}
     exports: dict[str, dict[str, Any]] = {}
@@ -397,10 +565,14 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
     to_delete = {x for t in previews.values() for x in t}
     if not to_delete <= seen:
         return None  # 闭包后仍有将删 ID 未进留底 → 拒绝
+    display = _closure_display(p, seen | to_delete)
+    if display is None or not set(display) >= to_delete:
+        return None  # 内容围栏读数取不齐 → 宁可不删
     export["message_count"] = sum(len(s.get("messages") or []) for s in export.get("segments") or [])
     export["lineage_session_ids"] = sorted(seen)
     export["covered_ids"] = sorted(seen | to_delete)
     export["previews"] = {k: sorted(v) for k, v in previews.items()}
+    export["expected_display"] = {k: display[k] for k in sorted(seen | to_delete) if k in display}
     existing = _find_existing_summary(p, sid) if reuse_summary else None
     receipt = _write_dust(files, sid, reason, export, existing, copy_transcript)
     if receipt is None:
@@ -408,15 +580,27 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
     receipt["covered_ids"] = sorted(seen | to_delete)
     receipt["state"] = state
     receipt["lineage_ids"] = sorted(seen)
+    receipt["display"] = display
+    receipt["status"] = "pending-delete"
+    _register_pending(files, sid, receipt)
     return previews, set(export["covered_ids"]), receipt
 
 
-def _fenced_delete(p, sid: str, targets: set[str], mr: str) -> list:
-    """带 expected_ids 围栏的删除: 宿主在同一写事务内重算目标集并比对, 漂移整笔拒绝
-    （delete_session 1654-1714 实锤）。refuse_guarded 保留活租约/压缩锁拒绝。
-    不用 include_compression_chain=True: 那条路不吃围栏且会扫进未留底的旁系续接。"""
-    return list(p.sessions.delete(sid, expected_ids=sorted(targets), refuse_guarded=True,
-                                  media_root=mr))
+def _fenced_delete(p, sid: str, targets: set[str], mr: str,
+                   display: dict[str, list[dict[str, Any]]],
+                   expected_state: dict[str, dict[str, Any]]) -> list:
+    """双围栏删除: 宿主在同一写事务内重算目标集, expected_ids 比对 ID 集、
+    expected_display 比对逐 ID 已保存内容（delete_session 的两道围栏实锤）, 任一
+    漂移整笔拒绝。refuse_guarded 保留活租约/压缩锁拒绝。不用 include_compression_chain:
+    那条路不吃围栏且会扫进未留底的旁系续接。缺已保存内容的成员一律不发起删除。"""
+    targets = {str(t) for t in targets}
+    per_call = {rid: display[rid] for rid in targets if rid in display}
+    if set(per_call) != targets or set(expected_state) != targets:
+        return []  # 有成员没有已保存内容 → 无法绑定, 不删
+    return [str(x) for x in p.sessions.delete(
+        sid, expected_ids=sorted(targets), expected_display=per_call,
+        expected_state=expected_state,
+        refuse_guarded=True, media_root=mr)]
 
 
 def _preview_order(sid: str, previews: dict[str, list[str]]) -> list[str]:
@@ -440,11 +624,151 @@ def _preview_order(sid: str, previews: dict[str, list[str]]) -> list[str]:
     return order
 
 
+def _closure_gate(p, previews: dict[str, list[str]], excluded=frozenset()) -> Optional[str]:
+    """闭包成员资格闸（事务前、逐成员现读）: 置顶/隐藏 → 整族不碰;
+    exclude_platforms 来源成员 → 整簇不碰。返回 None=放行。"""
+    for rid in sorted({x for t in previews.values() for x in t}):
+        s = _session_state(p, rid)
+        if s is None:
+            continue  # 行已不在: 由删除事务自然裁掉
+        if s["pinned"] or s["hidden"]:
+            return f"pinned/hidden member {rid} in closure — whole lineage kept"
+        if excluded and s["source"] in excluded:
+            return f"excluded-platform member {rid} in closure — whole cluster kept"
+    return None
+
+
+def _execute_dust(p, files: _Files, sid: str,
+                  bound: tuple[dict[str, list[str]], set[str], dict[str, Any]],
+                  mr: str, excluded=frozenset()) -> tuple[list, str]:
+    """双围栏删除执行体（尘封与收割共用, remediation ⑤）:
+    1) 内容围栏读数齐备 + 种子资格复核——漂移即拒, 只标 retry, 不发起删除;
+    2) 闭包成员闸（pin/hidden/excluded）——整簇不碰;
+    3) 留底索引已由 _ensure_dust_backup 登记 pending-delete;
+    4) 逐成员双围栏事务, 每笔成功立刻落 removed 账并只清该批 transcript;
+    5) 全簇成功 → dusted; 中途被拒 → pending-delete/retry 保留（部分删除保护）。
+    返回 (实际 removed, 未删原因)。"""
+    if not _display_fenced(p):
+        return [], _FENCE_MSG
+    previews, covered, receipt = bound
+    display = receipt.get("display") or {}
+    if not display:
+        _mark_status(files, sid, "retry")
+        return [], "saved content fence unavailable — delete refused"
+    if _session_state(p, sid) != receipt.get("state"):
+        _mark_status(files, sid, "retry")
+        return [], "eligibility drifted after backup — delete refused"
+    gate = _closure_gate(p, previews, excluded)
+    if gate:
+        _mark_status(files, sid, "retry")
+        return [], gate
+    removed: list = []
+    aborted = False
+    for i in _preview_order(sid, previews):  # 级联父先删; 只删留底盖住的
+        if _session_state(p, i) is None:
+            continue  # 行已不在（被级联带走）: 无删除对象
+        try:
+            targets = {str(x) for x in previews[i]}
+            states = {rid: _session_state(p, rid) for rid in targets}
+            if (any(state is None or state["pinned"] or state["hidden"]
+                    or state["source"] in excluded for state in states.values())
+                    or (sid in states and states[sid] != receipt.get("state"))):
+                aborted = True
+                break
+            got = _fenced_delete(p, i, targets, mr, display, states)
+        except Exception:
+            logger.warning("sme: dust delete raised %s (member %s) — kept, retry next sweep",
+                           sid, i, exc_info=True)
+            aborted = True
+            break  # 围栏异常: 停手; 已删的成员都有留底, 剩余整件下轮重试
+        if not got:
+            aborted = True
+            break
+        removed += got
+        _mark_status(files, sid, "pending-delete", removed=got)  # 每笔即落账
+        _purge_transcripts(files, got)                           # 只清实际 removed
+    if not removed or aborted:
+        _mark_status(files, sid, "retry" if not removed else "pending-delete")
+        return removed, ("partial delete (drift/guard mid-closure) — artifact protected, "
+                         "retry next sweep" if removed else
+                         "delete refused (guard/drift) — artifact protected, retry next sweep")
+    if not covered.issuperset(removed):
+        logger.warning("sme: delete removed ids outside backup scope %s: %s",
+                       sid, sorted(set(removed) - covered))
+    _mark_status(files, sid, "dusted")
+    return removed, ""
+
+
+def _dust_delete(p, files: _Files, sid: str, mr: str, *, copy_transcript: bool,
+                 reuse_summary: bool, reason: str = "auto",
+                 excluded=frozenset()) -> tuple[list, str]:
+    """主动尘封一步式 (remediation D18): 台账健康 → 围栏能力探测 → 留底绑定 →
+    双围栏删除。任何一步不过闸: removed 为空, 删除绝不发生, 用户留底与台账完好。"""
+    if not files.index_healthy():
+        return [], "dust-index unreadable — refusing automatic deletes (fail-closed)"
+    if not _display_fenced(p):
+        return [], _FENCE_MSG
+    guard = _user_protected(files.dust / sid)
+    if guard:
+        return [], guard
+    state = _session_state(p, sid)
+    if not state or not state["archived"] or state["pinned"] or state["hidden"] or state["source"] in excluded:
+        return [], "archived-session eligibility changed — delete refused"
+    bound = _ensure_dust_backup(p, files, sid, reason, copy_transcript,
+                                reuse_summary=reuse_summary)
+    if bound is None:
+        return [], "export/delete scope not bound (D6) — never delete-then-rescue"
+    if bound[2]["state"] != state:
+        return [], "archived-session eligibility changed during export — delete refused"
+    return _execute_dust(p, files, sid, bound, mr, excluded=excluded)
+
+
+def _reap_delete(p, files: _Files, sid: str, mr: str, *, copy_transcript: bool,
+                 excluded=frozenset()) -> tuple[list, str]:
+    """空会话收割 (remediation ⑤): 候选逐行核验（零消息/无标题/已结束/未置顶/未
+    隐藏/独立单行簇）, 删除走与尘封同一双围栏事务——delete_if_empty 没有内容围栏,
+    不再调用; 空内容也逐 ID 绑定, 事务窗口内混入新子 → 宿主 ID 围栏整笔拒。"""
+    if not files.index_healthy():
+        return [], "dust-index unreadable — refusing automatic deletes (fail-closed)"
+    if not _display_fenced(p):
+        return [], _FENCE_MSG
+    row = p.sessions.get(sid)
+    if row is None:
+        return [], "row gone"
+    if (getattr(row, "pinned", False) or getattr(row, "hidden", False)
+            or getattr(row, "title", None) or not getattr(row, "ended_at", None)
+            or getattr(row, "message_count", 1)):
+        return [], "not a disposable empty session (pin/hidden/title/open/has-messages)"
+    t = _delete_preview(p, sid)
+    if t is None or sorted(t) != [sid]:
+        return [], "session is not an independent single-row cluster (children/lineage present)"
+    state = _session_state(p, sid)
+    if (not state or state["archived"] or state["pinned"] or state["hidden"]
+            or state["title"] or not state["ended_at"] or state["message_count"]
+            or state["source"] in excluded):
+        return [], "empty-session eligibility changed — delete refused"
+    bound = _ensure_dust_backup(p, files, sid, "reap", copy_transcript, reuse_summary=False)
+    if bound is None:
+        return [], "backup gate not passed — never delete-then-rescue"
+    previews, covered, receipt = bound
+    if receipt["state"] != state:
+        return [], "empty-session eligibility changed during export — delete refused"
+    if sorted({x for tt in previews.values() for x in tt}) != [sid]:
+        return [], "closure drifted away from a single empty row — delete refused"
+    return _execute_dust(p, files, sid, bound, mr, excluded=excluded)
+
+
 def _rotate_dust_dir(files: _Files, sid: str, ent: dict[str, Any]) -> Optional[str]:
-    """D7 轮换收窄 (audit2026): 只删登记清单内、白名单文件名、realpath 仍落在
-    dust/<sid>/ 之内的自有文件。先预扫描: 目录里有未登记文件就整目录不碰（登记与实物
-    不分家）; 登记名越白名单、路径逃逸 (realpath 出目录) 一律拒绝并回话原因。
-    返回 None=成功, 否则为未删原因。宿主库 (state.db 等) 永不在扫描面内。"""
+    """D7 轮换收窄 (audit2026 + remediation ⑤⑥): 只删登记清单内、白名单文件名、
+    realpath 仍落在 dust/<sid>/ 之内的自有文件, 且该件已尘埃落定 (dusted)。
+    pending-delete/retry = 删除只走了一半, 留底必须整目录保住（部分删除保护）;
+    USER-KEEP 在场 (登记或磁盘) 一律拒绝。返回 None=成功, 否则为未删原因。
+    宿主库 (state.db 等) 永不在扫描面内。"""
+    status = str(ent.get("status") or "dusted")  # 旧台账无 status: 视为已尘封
+    if status in ("pending-delete", "retry"):
+        return f"artifact status {status} — partial delete protected, rotation refused"
+    if _USER_KEEP in [str(n) for n in (ent.get("files") or [])]:
+        return f"{_USER_KEEP} registered — artifact is user-owned, rotation refused"
     d = files.dust / sid
     try:
         real_d = d.resolve()
@@ -453,6 +777,8 @@ def _rotate_dust_dir(files: _Files, sid: str, ent: dict[str, Any]) -> Optional[s
         return "dust root unreadable"
     if not d.is_dir() or real_d.parent != dust_root:
         return "registered dir missing or escaped dust root"
+    if (d / _USER_KEEP).exists():
+        return f"{_USER_KEEP} sentinel on disk — artifact is user-owned, rotation refused"
     registered = [str(n) for n in (ent.get("files") or [])]
     if any(n not in _DUST_FILES for n in registered):
         return "file name outside whitelist"
@@ -486,6 +812,60 @@ def _rotate_dust_dir(files: _Files, sid: str, ent: dict[str, Any]) -> Optional[s
         logger.warning("sme: rotate rmdir failed %s", d, exc_info=True)
         return "rmdir failed"
     return None
+
+
+def _merge_save_index(files: _Files, base: dict[str, Any], gone: set[str]) -> None:
+    """sweep 收尾的合并写账 (D18 ⑤): 开轮读入的 dust_index 只是快照——过程中的
+    登记/落账是直接写文件的, 结尾整表覆盖会把 pending-delete/retry 冲回旧账,
+    还可能把用户手工加的账本条目抹掉。合并规则:
+    - gone (本轮销账的 sid, 含轮换出账): 磁盘上也删;
+    - 两边都在账的条目: 磁盘字段优先（保留过程写入与用户手工字段）,
+      内存独有字段兜底补充;
+    - 仅内存有的（本轮新登记且磁盘尚未落）: 以内存为准写入。
+    台账坏了时 save 自拒（fail-closed）。"""
+    disk = files.load("dust-index.json", {})
+    merged: dict[str, Any] = {}
+    for sid, ent in disk.items():
+        if sid in gone:
+            continue
+        if sid in base:
+            merged[sid] = {**base[sid], **ent}
+        else:
+            merged[sid] = ent
+    for sid, ent in base.items():
+        if sid not in merged and sid not in gone:
+            merged[sid] = ent
+    files.save("dust-index.json", merged)
+
+
+def _dust_refresh_summary(files: _Files, sid: str, export: dict[str, Any],
+                          text: str) -> bool:
+    """慢段补 summary 的唯一写口 (D18 ⑥): summary.md 若不再是本插件的占位件
+    （用户改过/被动留底件）→ 不覆盖、不销账, 回 False 让调用方保留待办。
+    成功重写必须把 sha256_of_export 一起回写——留底自述 (export.json blob) 与
+    summary.md 落件必须同一时刻对齐, 不许留旧 hash。"""
+    d = files.dust / sid
+    sp = d / "summary.md"
+    if sp.exists():
+        try:
+            head = sp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        if not head.startswith(f"# 尘封会话 {sid}\n\n"):
+            logger.warning("sme: summary.md for %s is user-modified — not overwriting", sid)
+            return False
+    if not _atomic_write(sp, (f"# 尘封会话 {sid}\n\n{_summary_meta(export)}{text}\n").encode("utf-8")):
+        return False
+    if not (d / "export.json").exists():
+        return False  # 留底主体都不在: 半件不许销账
+    blob = (d / "export.json").read_bytes()
+    ent = files.load("dust-index.json", {})
+    if sid in ent:
+        ent[sid]["summary_done"] = True
+        ent[sid]["sha256_of_export"] = hashlib.sha256(blob).hexdigest()
+        ent[sid]["files"] = sorted(set(ent[sid].get("files") or []) | {"export.json", "summary.md"})
+        files.save("dust-index.json", ent)
+    return True
 
 
 def _llm_summary(ctx, export: dict[str, Any]) -> Optional[str]:
@@ -564,6 +944,7 @@ def sweep(ctx) -> Optional[str]:
     dust_index = files.load("dust-index.json", {})
     counts = {"archive": 0, "keep": 0, "dust": 0, "summarized": 0, "rotated": 0, "reaped": 0, "skip": 0}
     dry = st["dry_run"]
+    index_gone: set[str] = set()  # 本轮销账的 sid: 收尾合并写账时磁盘同步删除
 
     def skipped(sid, action, why):
         counts["skip"] += 1
@@ -647,6 +1028,7 @@ def sweep(ctx) -> Optional[str]:
                 skipped(sid, "keep_last_n", "verb raised")
 
     # ---- ③④ 尘封: 已归档+有确切归档时间+超龄+仍归档 → 先落件后删 ----
+    fence: Optional[bool] = None  # 每轮探测一次, 拒绝原因进 sweep 报告 (D18 ④)
     if st["dust_days"] > 0:
         for e in _iter_rows(p, archived=True):
             sid = str(e.session.session_id)
@@ -662,54 +1044,28 @@ def sweep(ctx) -> Optional[str]:
                 counts["dust"] += 1
                 files.ledger({"action": "dust", "policy": "dust_days", "session_id": sid, "dry_run": True})
                 continue
-            # audit2026: 删除范围 = 留底覆盖集合, 先写回执后删; 资格状态逐 ID 复核 +
-            # 每 ID 带 expected_ids 围栏（宿主写事务内重算比对, 漂移整笔拒绝）
-            bound = _ensure_dust_backup(p, files, sid, "auto", st["dust_copy_transcript"],
-                                        reuse_summary=st["dust_reuse_summary"])
-            if bound is None:
-                skipped(sid, "dust", "export/delete scope not bound (D6) — never delete-then-rescue")
+            if fence is None:
+                fence = _display_fenced(p)
+            if not fence:
+                skipped(sid, "dust", _FENCE_MSG)
                 continue
-            previews, covered, receipt = bound
-            if _session_state(p, sid) != receipt["state"]:
-                skipped(sid, "dust", "eligibility drifted after backup — delete refused")
-                continue
-            if any((s := _session_state(p, i)) and (s["pinned"] or s["hidden"])
-                   for i in previews):  # 闭包内有置顶/隐藏成员: 整族不碰, 宁可不删
-                skipped(sid, "dust", "pinned/hidden member in closure — whole lineage kept")
-                continue
-            removed: list = []
-            aborted = False
-            for i in _preview_order(sid, previews):  # 级联父先删; 只删留底盖住的
-                if _session_state(p, i) is None:
-                    continue  # 行已不在（被级联带走）: 无删除对象
-                try:
-                    got = _fenced_delete(p, i, {str(x) for x in previews[i]}, mr)
-                except Exception:
-                    logger.warning("sme: dust delete raised %s (member %s) — kept, retry next sweep",
-                                   sid, i, exc_info=True)
-                    aborted = True
-                    break  # 围栏拒绝/异常: 停手; 已删的成员都有留底, 剩余整件下轮重试
-                if not got:
-                    aborted = True
-                    break
-                removed += got
-            if not removed or aborted:
-                if removed:  # 已删掉的部分都有留底: 扫掉它们的 transcript, 整体本轮算未尘封
-                    _purge_transcripts(sid, [x for x in removed if str(x) != sid])
+            # D18: 删除范围 = 留底覆盖集合, 留底先登记, 每笔事务带双围栏
+            # (expected_ids + expected_display); 部分删除保护与逐批清账在 _execute_dust 内。
+            removed, err = _dust_delete(p, files, sid, mr,
+                                        copy_transcript=st["dust_copy_transcript"],
+                                        reuse_summary=st["dust_reuse_summary"],
+                                        reason="auto", excluded=excl)
+            dust_index = files.load("dust-index.json", dust_index)  # 与即写台账同步
+            if not removed or err:
                 skipped(sid, "dust",
-                        ("partial delete (drift/guard mid-closure) — artifact kept, retry next sweep"
-                         if removed else "delete refused (guard/drift) — artifact kept, retry next sweep"))
+                        err or "delete refused (guard/drift) — artifact kept, retry next sweep")
                 continue
-            if not covered.issuperset(str(x) for x in removed):
-                logger.warning("sme: delete removed ids outside backup scope %s: %s",
-                               sid, sorted({str(x) for x in removed} - covered))
-            _purge_transcripts(sid, [x for x in removed if str(x) != sid])
-            dust_index[sid] = {**receipt, "reason": "auto"}
             archived_at.pop(sid, None)
             counts["dust"] += 1
             files.ledger({"action": "dust", "policy": "dust_days", "session_id": sid,
-                          "removed": [str(x) for x in removed],
-                          "covered": sorted(covered), "dry_run": False})
+                          "removed": list(map(str, removed)),
+                          "covered": sorted((dust_index.get(sid) or {}).get("covered_ids") or []),
+                          "dry_run": False})
 
     # ---- D10 慢段: 补 summary（复用优先, 限额 K, 失败保持未决下轮重试） ----
     pending = [sid for sid, ent in dust_index.items() if not ent.get("summary_done")]
@@ -725,9 +1081,8 @@ def sweep(ctx) -> Optional[str]:
         text = _find_existing_summary(_open_store(), sid) or _llm_summary(ctx, export)
         if not text:
             continue
-        body = f"# 尘封会话 {sid}\n\n{_summary_meta(export)}{text}\n"
-        if _atomic_write(files.dust / sid / "summary.md", body.encode("utf-8")):
-            dust_index[sid]["summary_done"] = True
+        if _dust_refresh_summary(files, sid, export, text):  # D18 ⑥: 不覆盖用户件, hash 同步
+            dust_index = files.load("dust-index.json", dust_index)
             counts["summarized"] += 1
             done += 1
             files.ledger({"action": "summarize", "session_id": sid, "dry_run": False})
@@ -746,48 +1101,48 @@ def sweep(ctx) -> Optional[str]:
                 skipped(sid, "rotate", why)
                 continue
             dust_index.pop(sid, None)
+            index_gone.add(sid)  # 已轮换销账: 收尾磁盘也删 (D18 ⑤ 合并写账)
             counts["rotated"] += 1
             files.ledger({"action": "rotate", "session_id": sid, "dry_run": False})
 
     # ---- ⑤ 空会话收割（逐条 delete_if_empty: 事务内复检标题/子会话/租约; bulk 口不豁免 pin/title） ----
     if st["reap_empty_enabled"]:
+        if fence is None:
+            fence = _display_fenced(p)
         for e in _iter_rows(p, archived=False):
             s = e.session
             sid = str(s.session_id)
-            if s.source in excl or s.message_count or not s.ended_at or s.pinned or s.title:
+            if s.source in excl or s.message_count or not s.ended_at or s.pinned or s.title or s.hidden:
                 continue
             if dry:
                 counts["reaped"] += 1
                 files.ledger({"action": "reap", "session_id": sid, "dry_run": True})
                 continue
-            # audit2026: 收割同样先留底后删（空会话也要有回执, 防「删了没留底」）;
-            # delete_if_empty 本身在同一事务内复检标题/消息/子会话/租约——资格复核已绑定
-            bound = _ensure_dust_backup(p, files, sid, "reap",
-                                        st["dust_copy_transcript"], reuse_summary=False)
-            if bound is None:
-                skipped(sid, "reap", "backup gate not passed — never delete-then-rescue")
+            if not fence:
+                skipped(sid, "reap", _FENCE_MSG)
                 continue
-            previews, covered, receipt = bound
-            if _session_state(p, sid) != receipt["state"]:
-                skipped(sid, "reap", "eligibility drifted after backup — delete refused")
+            # D18 ⑤: 收割不再走无围栏的 delete_if_empty——与尘封同一双围栏事务,
+            # 空内容也逐 ID 绑定 expected_display, 候选资格 (含 hidden) 事务前逐行核验。
+            removed, err = _reap_delete(p, files, sid, mr,
+                                        copy_transcript=st["dust_copy_transcript"],
+                                        excluded=excl)
+            dust_index = files.load("dust-index.json", dust_index)  # 与即写台账同步
+            if not removed or err:
+                skipped(sid, "reap", err or "delete refused — artifact kept")
                 continue
-            try:
-                removed = p.sessions.delete_if_empty(sid, media_root=mr)
-            except Exception:
-                removed = []
-            if removed:
-                _purge_transcripts(sid, removed)
-                dust_index[sid] = {**receipt, "reason": "reap"}
-                counts["reaped"] += 1
-                archived_at.pop(sid, None)
-                files.ledger({"action": "reap", "session_id": sid, "dry_run": False,
-                              "removed": [str(x) for x in removed], "covered": sorted(covered)})
+            counts["reaped"] += 1
+            archived_at.pop(sid, None)
+            files.ledger({"action": "reap", "session_id": sid, "dry_run": False,
+                          "removed": list(map(str, removed)),
+                          "covered": sorted((dust_index.get(sid) or {}).get("covered_ids") or [])})
 
     if not dry:
         files.save("archived-at.json", archived_at)
         files.save("restored.json", restored)
-        files.save("dust-index.json", dust_index)
+        _merge_save_index(files, dust_index, index_gone)  # D18 ⑤: 合并写账, 不冲掉过程账
     warn = _official_conflicts()
+    if fence is False:
+        warn = warn + [_FENCE_MSG]
     summary = (f"[{'dry-run' if dry else 'sme'}] archived {counts['archive']}+{counts['keep']}, "
                f"dusted {counts['dust']} (summarized {counts['summarized']}), rotated {counts['rotated']}, "
                f"reaped {counts['reaped']}, skipped {counts['skip']}")
@@ -804,7 +1159,9 @@ def sweep(ctx) -> Optional[str]:
 def _on_session_delete(session_id: str = "", reason: str = "", deleted_ids=None,
                        sessions_dir=None, **kwargs: Any) -> None:
     """on_session_delete: DB 已提交、transcript 未清（尘封窗口, 探针 T2c 实锤）。
-    archive → 记归档时间; delete/prune → 尽力留底（被动路, 不承诺主动闸级别）。"""
+    archive → 记归档时间; delete/prune → 尽力留底（被动路, 不承诺主动闸级别）。
+    remediation ⑥: 既有文件一律不覆盖——只补缺; 有缺标 partial+skipped_existing;
+    台账读坏时不落新账（fail-closed）; 空会话被外部删除也照常核验留底。"""
     if not session_id:
         return
     try:
@@ -834,28 +1191,43 @@ def _on_session_delete(session_id: str = "", reason: str = "", deleted_ids=None,
                               "reason": reason, "detail": "dry_run: no rescue artifacts written",
                               "dry_run": True})
                 return
-            sd = Path(sessions_dir) if sessions_dir else _sessions_dir()
+            sd = Path(sessions_dir) if sessions_dir else files.transcript_dir()
             dust_index = files.load("dust-index.json", {})
+            if not files.index_healthy():  # 台账坏了: 不落新账, 免得把好件覆盖成坏影
+                logger.warning("sme: passive rescue deferred — dust-index unreadable")
+                return
             for sid in ids:
                 if sid in dust_index or not _ID_SAFE.match(sid):
                     continue
-                kept = {}
+                kept: dict[str, int] = {}
+                skipped_existing: list[str] = []
                 d = files.dust / sid
                 d.mkdir(parents=True, exist_ok=True)
                 for suffix, name in ((".jsonl", "transcript.jsonl"), (".json", "session.json")):
                     src = sd / f"{sid}{suffix}"
                     try:
+                        if (d / name).exists():  # 用户/旧件在场: 不覆盖, 明账
+                            skipped_existing.append(name)
+                            continue
                         if src.exists() and _atomic_write(d / name, src.read_bytes()):
                             kept[name] = src.stat().st_size
                     except OSError:
                         pass
-                if _atomic_write(d / "summary.md",
-                                 f"# 尘封会话 {sid}\n\n(被动删除留底, reason={reason}; 未总结)\n".encode("utf-8")):
+                if (d / "summary.md").exists():
+                    skipped_existing.append("summary.md")  # 不覆盖, 标 partial
+                elif _atomic_write(d / "summary.md",
+                                   f"# 尘封会话 {sid}\n\n(被动删除留底, reason={reason}; 未总结)\n".encode("utf-8")):
                     kept["summary.md"] = (d / "summary.md").stat().st_size  # audit2026: 写成了也要登记
                 else:
                     kept["summary.md"] = 0
-                dust_index[sid] = {"reason": f"passive:{reason}", "dusted_at": now,
-                                   "summary_done": False, "files": sorted(kept), "approx": True}
+                    skipped_existing.append("summary.md")
+                entry = {"reason": f"passive:{reason}", "dusted_at": now,
+                         "summary_done": bool(kept.get("summary.md")),
+                         "files": sorted(kept), "approx": True, "status": "dusted"}
+                if skipped_existing:
+                    entry["partial"] = True  # 有既有文件没敢写: 留底不完整, 明账
+                    entry["skipped_existing"] = sorted(set(skipped_existing))
+                dust_index[sid] = entry
             files.save("dust-index.json", dust_index)
             files.ledger({"action": "dust", "policy": "passive", "session_ids": ids, "reason": reason,
                           "dry_run": False})

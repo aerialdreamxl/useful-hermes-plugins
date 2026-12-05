@@ -11,7 +11,10 @@ Covers:
 * N36 — concurrent ``state.add`` from several processes never loses an entry
   and never leaves an invalid JSON store.
 * A1 — injection grants each capability separately (单项授权不连带) and refuses
-  an unknown/empty live tool surface outright (未知工具列表拒绝注入).
+  an unknown/empty live tool surface outright (未知工具列表拒绝注入); the
+  outgoing payload and the live agent publish exactly the host-granted action
+  subset (逐子动作授权, audit 2026-11-30), and the registered handlers refuse
+  any action whose host tools are not live at dispatch time.
 * A2 — a failed persistence write is reported as a failure, never as success;
   an opted-out or expired takeover is never revived after a restart
   (active-tombstone + validity check on every recovery path).
@@ -35,6 +38,8 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_ROOT = os.path.dirname(HERE)
@@ -47,6 +52,7 @@ registry = importlib.import_module("%s.dsh_modes.registry" % _PKG)
 inject = importlib.import_module("%s.dsh_modes.inject" % _PKG)
 middleware = importlib.import_module("%s.dsh_modes.middleware" % _PKG)
 commands = importlib.import_module("%s.dsh_modes.commands" % _PKG)
+plugin = importlib.import_module(_PKG)
 
 RESULTS = []
 
@@ -465,6 +471,162 @@ def test_inject_unknown_surface_refused(tmp: str) -> None:
     check("A1 unreadable tools refuses injection", changed2 is False, "changed=%s" % changed2)
 
 
+def test_request_matches_live_capabilities(tmp: str) -> None:
+    sid = "a1-request"
+    messages = [{"role": "user", "content": "hello"}]
+    chat_read = {"type": "function", "function": {"name": "read_file"}}
+    requests = {
+        "chat_completions": {"messages": messages, "tools": [chat_read], "tool_choice": "required"},
+        "codex_responses": {"input": messages, "tools": [{"name": "read_file"}], "tool_choice": "auto"},
+        "anthropic_messages": {"messages": messages, "tools": [{"name": "mcp__read_file"}],
+                               "system": [{"type": "text", "text": "You are Claude Code"}],
+                               "tool_choice": {"type": "auto"}},
+        "bedrock_converse": {"messages": messages, "toolConfig": {"tools": [
+            {"toolSpec": {"name": "read_file"}}, {"cachePoint": {"type": "default"}}]}},
+    }
+
+    def reply(api, request):
+        return middleware.on_llm_request(request, session_id=sid, api_mode=api)["request"]
+
+    def tool_defs(request):
+        return request.get("tools") or request.get("toolConfig", {}).get("tools", [])
+
+    agent = FakeAgent(("read_file", "terminal"), session_id=sid)
+    registry.set_mode(sid, "minimal")
+    try:
+        with patch.object(inject, "_find_agents", return_value=[agent]), \
+                patch.object(middleware, "_reconcile"):
+            for api, req in requests.items():
+                defs = [t for t in tool_defs(reply(api, req)) if "cachePoint" not in t]
+                schemas = [d.get("function") or d.get("toolSpec") or d for d in defs]
+                enums = [(s.get("parameters") or s.get("input_schema") or
+                          s.get("inputSchema", {}).get("json", {})).get("properties", {})
+                         .get("command", {}).get("enum") for s in schemas]
+                prefix = "mcp__" if api == "anthropic_messages" else ""
+                check("A1 %s advertises exactly the live-granted pair" % api,
+                      [s["name"] for s in schemas]
+                      == [prefix + "bash", prefix + "str_replace_editor"]
+                      and enums == [None, ["view"]]
+                      and _injected_names(agent) == set(inject.OUR_TOOL_NAMES), str(enums))
+
+            check("A1 default path hides the OAuth-alias names",
+                  middleware._strip_ours({"tools": [{"name": "mcp__str_replace_editor"},
+                                                    {"name": "mcp__bash"},
+                                                    {"name": "keepme"}]})["tools"]
+                  == [{"name": "keepme"}])
+            agent.tools = []
+            agent.valid_tool_names.clear()
+            for api, req in requests.items():
+                empty = reply(api, req)
+                check("A1 %s empty live surface declares no tools" % api,
+                      not tool_defs(empty) and "tool_choice" not in empty and not _injected_names(agent))
+            # read_file 单独在面：只声明 view，不把读权限扩成 create/insert/str_replace。
+            agent.tools = [{"type": "function", "function": {"name": "read_file"}}]
+            agent.valid_tool_names = {"read_file"}
+            only_read = middleware.on_llm_request(
+                {"messages": messages, "tools": list(agent.tools)},
+                session_id=sid, api_mode="chat_completions")["request"]
+            ro = tool_defs(only_read)
+            check("A1 read-only surface declares view only",
+                  [d["function"]["name"] for d in ro] == ["str_replace_editor"]
+                  and ro[0]["function"]["parameters"]["properties"]["command"]["enum"] == ["view"]
+                  and "file_text" not in ro[0]["function"]["parameters"]["properties"]
+                  and _injected_names(agent) == {"str_replace_editor"})
+            # 只有 terminal：声明 bash，不连带 editor。
+            agent.tools = [{"type": "function", "function": {"name": "terminal"}}]
+            agent.valid_tool_names = {"terminal"}
+            ro2 = middleware.on_llm_request({"messages": messages, "tool_choice": "required"},
+                                            session_id=sid, api_mode="chat_completions")["request"]
+            check("A1 terminal-only surface declares bash only",
+                  [d["function"]["name"] for d in tool_defs(ro2)] == ["bash"]
+                  and _injected_names(agent) == {"bash"})
+            check("A1 tool_choice kept when tools remain", ro2.get("tool_choice") == "required")
+    finally:
+        registry.clear_mode(sid)
+
+
+def test_dispatch_checks_editor_actions(tmp: str) -> None:
+    sid = "a1-dispatch"
+    agent = FakeAgent(("read_file",), session_id=sid)
+    path = os.path.join(tmp, "example.txt")
+    _write_text(path, "sample\nexample\n")
+    calls = []
+    write_result: dict = {"success": True}
+
+    def handler(name, response):
+        def call(args, **kw):
+            calls.append(name)
+            return json.dumps(response)
+        return call
+
+    tools = SimpleNamespace()
+    terminal = SimpleNamespace(_handle_terminal=handler("terminal", {"output": "stub", "exit_code": 0}))
+    files = SimpleNamespace(
+        _handle_read_file=handler("read_file", {"content": "1|sample\n2|example", "file_size": 14, "total_lines": 2}),
+        _handle_write_file=handler("write_file", write_result),
+        _handle_patch=handler("patch", {"success": True}),
+    )
+    handlers = {}
+    ctx = SimpleNamespace(register_tool=lambda name, handler, **kw: handlers.update({name: handler}),
+                          register_command=lambda *a, **kw: None, register_middleware=lambda *a, **kw: None,
+                          register_hook=lambda *a, **kw: None)
+    request = {"messages": [{"role": "user", "content": "hello"}], "tools": list(agent.tools or [])}
+    registry.set_mode(sid, "minimal")
+    try:
+        with patch.dict(sys.modules, {"tools": tools, "tools.file_tools": files,
+                                     "tools.terminal_tool": terminal}), \
+                patch.object(state, "hydrate", return_value=0), patch.object(inject, "bind_ctx"), \
+                patch.object(inject, "_find_agents", side_effect=lambda key: [agent] if key == sid else []), \
+                patch.object(middleware, "_reconcile"):
+            plugin.register(ctx)
+            middleware.on_llm_request(request, session_id=sid, api_mode="chat_completions")
+            editor = handlers["str_replace_editor"]
+            viewed = editor({"command": "view", "path": path}, session_id=sid)
+            check("A1 registered view dispatch uses read_file", "sample" in viewed and calls == ["read_file"])
+            unauthorized = {
+                "create": {"path": os.path.join(tmp, "new.txt"), "file_text": "sample"},
+                "str_replace": {"path": path, "old_str": "sample", "new_str": "example"},
+                "insert": {"path": path, "insert_line": 1, "new_str": "example"},
+            }
+            for command, kwargs in unauthorized.items():
+                calls.clear()
+                editor(dict(kwargs, command=command), session_id=sid)
+                check("A1 read-only registration refuses %s before dispatch" % command, not calls, str(calls))
+            calls.clear()
+            editor({"command": "view", "path": path})
+            check("A1 missing dispatch session grants nothing", not calls, str(calls))
+            calls.clear()
+            handlers["bash"]({"command": "stub"}, session_id=sid)
+            check("A1 ungranted bash does not invoke terminal", not calls, str(calls))
+
+            file_tools = FakeAgent(("read_file", "write_file"))
+            agent.tools = file_tools.tools
+            agent.valid_tool_names = file_tools.valid_tool_names
+            request["tools"] = list(agent.tools or [])
+            middleware.on_llm_request(request, session_id=sid, api_mode="chat_completions")
+            calls.clear()
+            result = editor(dict(unauthorized["insert"], command="insert"), session_id=sid)
+            check("A1 permitted insert uses read and write only",
+                  "edited successfully" in result and calls == ["read_file", "write_file"], str(calls))
+            write_result.update(error="stub stale write refused", stale_write_blocked=True)
+            calls.clear()
+            result = editor(dict(unauthorized["insert"], command="insert"), session_id=sid)
+            check("A1 insert fallback does not invoke an ungranted patch",
+                  "stub stale write refused" in result and calls == ["read_file", "write_file"], str(calls))
+
+            agent.valid_tool_names.discard("read_file")
+            calls.clear()
+            editor({"command": "view", "path": path}, session_id=sid)
+            check("A1 revoked live grant disables the old view schema", not calls, str(calls))
+            agent.valid_tool_names.add("read_file")
+            registry.clear_mode(sid)
+            calls.clear()
+            editor({"command": "view", "path": path}, session_id=sid)
+            check("A1 absent minimal mode stops registered editor", not calls, str(calls))
+    finally:
+        registry.clear_mode(sid)
+
+
 # ---------------------------------------------------------------------------
 # A2 — persistence honesty / restart does not revive stale takeovers
 # ---------------------------------------------------------------------------
@@ -743,6 +905,8 @@ def main() -> int:
         test_store_lock_abandon(tmp)
         test_inject_per_capability(tmp)
         test_inject_unknown_surface_refused(tmp)
+        test_request_matches_live_capabilities(tmp)
+        test_dispatch_checks_editor_actions(tmp)
         test_add_reports_write_failure(tmp)
         test_optout_tombstone_never_revived(tmp)
         test_expired_not_revivable_end_to_end(tmp)

@@ -145,7 +145,7 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
   → PetWindow.play_reaction(kind) + tray.TrayFlash.start_flash(kind)。
   开关 `pet.event_reactions`（默认 true，缺键不落盘 A1）。最终 tick 接线见 §7。
 
-### 5.2 宿主 hook 清单（事件反应 7→9）
+### 5.2 宿主 hook 清单（事件反应 7→9 + 审批回执结案钩子 = 10）
 | hook | 回调 | 入队 kind | 用途 |
 |---|---|---|---|
 | pre_gateway_dispatch | _on_inbound | inbound | listening |
@@ -157,7 +157,12 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
 | agent_loop_stopped | _on_loop_stopped | turn_end(ok=False) | 旧 error（无结局标志，不产生 notice） |
 | **on_session_end** | _on_session_end | turn_end(completed/failed/interrupted) | **事件反应：per-turn 结局 notice** |
 | **pre_approval_request** | _on_pre_approval | await_input(source=approval) | **事件反应：等人类审批 notice** |
-- 所有回调只 `_put` 入队 O(1)，绝不阻塞 asyncio 主循环；派生/门控/去重全在消费线程状态机。
+| **post_approval_response** | _on_post_approval | （不入队，直调 approval_host） | **审批结案权威回执**：surface=transport:gateway-ui 且 request_id+digest 双匹配才记 withdrawn `choice` 字段（仅宿主事后判决到达时才有；无此钩子=弹窗端只报"已送达"） |
+- 常规遥测回调只 `_put` 入队 O(1)，绝不阻塞 asyncio 主循环；派生/门控/去重全在消费线程状态机。
+- 例外：agent_loop_stopped 的审批撤回（cancel_session）**同步直调** approval_host，
+  不经遥测队列——满队列丢的只是展示事件，控制信号（取消 pending 审批）绝不丢、
+  绝不 48 字符截断（remediation-9Q：旧版经 _Q 队列 + _clip(48) 双丢单）。
+  其余回调仍只 `_put` 入队 O(1)，绝不阻塞 asyncio 主循环。
 
 ## 6. settings 总线协议（设置界面 F7：官方 writer 通路，pet_cfg.json 退役）
 
@@ -173,23 +178,33 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
 
 ### 6.1 settings_req.json（worker 写，宿主消费）
 ```json
-{"id": "hex8", "ts": 1794630867.47, "key": "pet.scale", "value": 1.0,
+{"id": "hex32", "ts": 1794630867.47, "key": "pet.scale", "value": 1.0,
  "source": "settings|petmenu|petwindow", "token": "hex32"}
 ```
 - **总线鉴权（F5）**：宿主 `register` 时生成 32 位随机 token 写 `<总线目录>/.bus_token`
   （0600 尽力而为）；worker 每次请求现读该文件放进 `token` 字段，宿主用常量时间比较，
   不匹配即回执 `ok=false, error="bad bus token ..."` 并**不进**幂等表、不进校验、不碰官方
-  writer。token 文件写不出来时宿主降级放行（一次性 warning，回执带 `"token":"missing"`）。
+  writer。**token 不可用（宿主持久化失败）=同样拒写**（回执
+  `error="host bus token unavailable (writes refused)"`；remediation-9Q 修订：旧
+  "接受但留证"兼容层已根除——设置写路径绝不降级为无鉴权）。
   同用户进程仍能读 token 后伪造——这一层挡的是跨用户/盲写/误写，不是本机已被接管的场景。
 - `key` 白名单（宿主校验，越界拒绝）：顶层 5 键 `tray_enabled/bus_enabled/
   degrade_window_s/verbose_log/package_index_url` + pet 块 5 键（前缀 `pet.`）
   `enable-pet/slug/scale/roam/topmost`。
 - `id`：worker 生成（uuid4().hex[:8]），回执按 id 对账；同 id 重复请求幂等
-  （宿主记最近 64 个已处理 id）。
+  （宿主记最近 64 个已处理 id + 上次结果；**重放=重发上次回执，不再落盘**——
+  worker 超时重投依赖这条收敛）。
+- **outbox 单飞握手（remediation-9Q，丢单根除）**：单文件 req 总线同一时刻只允许
+  一条在途。worker 侧 `SETTINGS["outbox"]` 队列驻留全部未结算请求，队头写入
+  `settings_req.json` 记 inflight；回执 id==inflight 才出队并立即推下一头；
+  每 2 秒重投，队头满 15 秒仍无回执则报告保存未确认并读宿主快照。
+  队列满时拒绝新请求，不覆盖已接受的队头；匹配回执逐条直接交给窗口。
 - 宿主 watcher 0.25s 轮询 mtime：校验 key/value 类型与范围（scale 钳 0.1-3.0、
   degrade_window_s 钳 60-1800、bool 强转、slug 限已安装库存或空串、url 限
   **https 或空串**——明文 http 可被中间人换包，故直接拒）→ 合法则
-  `ctx.set_config(key, value)`（官方 writer）→ 写回执；非法则回执带 error，不写 config。
+  `ctx.set_config(key, value)`（官方 writer）→ **回读比对**（read-back mismatch=写
+  失败，回执 `ok=false, error="read-back mismatch after writer: <key>"`）→ 写回执；
+  非法则回执带 error，不写 config。
 - `balance.providers_dir` 额外要求：绝对路径、无 `..`、realpath 后**必须严格位于
   HERMES_HOME 之下**（等于根、同级前缀、跨盘一律拒）。否则等于让模型指定一个目录、
   宿主逐行 exec 里面的 .py——那是任意代码执行面。
@@ -197,12 +212,13 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
 
 ### 6.2 settings_ack.json（宿主写，worker 读）
 ```json
-{"id": "hex8", "ok": true, "key": "pet.scale", "value": 1.0,
+{"id": "hex32", "ok": true, "key": "pet.scale", "value": 1.0,
  "error": "", "ts": 1794630867.5, "token": "***"}
 ```
 - worker 每 tick 读；`ok=true` → 更新内存 cfg + 刷新 UI；`ok=false` → InfoBar
-  报错 + 卡片回滚到快照值。设置窗口据此给"已保存/保存失败"反馈。
+  报错 + 卡片回滚到快照值。worker 将每条匹配回执直接交给设置窗口，避免窗口再次轮询并漏掉中途回执。
 - 只保留最近一条回执（单槽）；worker 发请求前记 pending id，收到匹配回执即清。
+  非队头 id 的回执（stray）不推进 outbox；回执丢失由 worker 超时重投兜底。
 
 ### 6.3 settings_view.json（宿主写，worker 读；官方 get_config 快照）
 ```json
@@ -352,7 +368,11 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
   （单会话不升 busy）；error 30s 短窗优先、压过 happy/listening/idle；
   事件兜底分支经同字段统一生效。
 - supervisor.py：永不退出循环；tray_enabled=false 只杀 worker 不终止线程；
-  心跳判活（§4）；失败指数退避 3→6→12→30s 封顶，成功心跳清零；**绝无永久放弃**。
+  心跳判活（§4）；**任何 unhealthy 结算都记失败并退避**（remediation-9Q：旧版
+  退避门只在 spawn 异常路径记账，worker 早退/卡死结算后同拍无条件重拉=秒级
+  重启风暴）：早退（含 rc=0）、卡死 kill、spawn 异常三类统一走 _record_failure
+  （fails+=1，退避 6→12→24→30s 封顶，锚点=**结算时刻** _retry_at，不再复用
+  spawned_at），成功心跳清零；**绝无永久放弃**。
 - 更新检查：官方 hermes_cli.banner.get_latest_release_tag()（本地 tag，带缓存），
   与当前版本数值比较；900s 一次；fail-safe 查不到=不亮。
 - 宿主门控（站立判定）：argv 含 gateway+run/start 或 gateway.run 已在 sys.modules，
@@ -407,7 +427,7 @@ worker 启动命令行：`<env_python> -I -X utf8=1 <plugin>/worker/main.py --me
 
 ### 10.2 balance_refresh_req.json（worker 写，宿主消费）
 ```json
-{"id": "hex8", "ts": 1794630867.47, "provider_id": "" }
+{"id": "hex32", "ts": 1794630867.47, "provider_id": "" }
 ```
 - provider_id 空=全量刷新；非空=只刷该 provider。宿主 0.25s 轮询 mtime+签名，
   幂等（最近 64 id），执行后不写回执——刷新结果体现在 balance_view.json 本身。
@@ -507,12 +527,17 @@ pending 全量快照（present 登记/注销时重写）：
 - 端点层级（audit2026-1，见 §3）：supervisor 把 approval_host.worker_meta() 写进
   `approval` 子块并镜像顶层 `approval_endpoint`；worker 弹窗按「approval 子块优先、
   顶层回退」解析。端点解析为空 → 拒发（视同失败），绝不静默丢决策。
-- 送达时序（audit2026-2）：**发送成功（宿主回执 ok=true）才标已答+收窗**；发送失败/
-  异常 → 弹窗维持可重试（倒计时行红色提示「发送失败，请点击重试」，再点即重发），
-  宿主已判/撤销仍经 approval_withdrawn.jsonl 收窗。
+- 送达时序（audit2026-2 + remediation-9Q）：**宿主回执 ok=true 只代表决定已送达
+  暂存**（回执带 `status:"delivered"`）——worker 据此收窗防重复点击，但**结案判定
+  全在宿主**：消费发生在 present 轮询的同一锁窗口（线性化：先判撤回/到期再取
+  choice），暂存 ok 后宿主撤回/超时 → choice 作废 fail closed，绝不"暂存 ok 当结案"。
+  发送失败/异常 → 弹窗维持可重试（红色「发送失败，请点击重试」，再点即重发），
+  宿主已判/撤销仍经 approval_withdrawn.jsonl 收窗（收窗同时释放 answered 标记）。
 - 握手 token 由 Supervisor 经 spawn stdin 单传，不进 tray_meta.json、不进总线。
 - 宿主 `_receive_ipc` 五重校验（client PID=租约 pid + 租约新鲜 + token + spawn_token
-  + digest），过验入内存决定表，present 轮询（0.25s）一次性消费 →
+  + digest；**身份判定先于状态锁**，锁内不做磁盘 IO），过验入内存决定表；已撤回/
+  到期/封存（sealed）的 request_id 一律拒收（迟到决定 fail closed），present 轮询
+  （0.25s）在同一锁窗口原子消费 →
   `request.respond(choice)` 造 ApprovalDecision（request_id/digest 宿主绑定，插件不改算）。
 - choice 映射：永远放行=always / 会话放行=session / 单次放行=once / 拒绝=deny。
   choice ∉ allowed_choices → 宿主 `_validate_decision` 判 invalid fail-closed。
@@ -523,6 +548,9 @@ pending 全量快照（present 登记/注销时重写）：
 ```
 present `finally` 追加（注销 pending 后）；worker 增量读（byte offset，文件截断重置）
 据此收窗。req 快照移除亦收窗（双保险）。
+宿主 post_approval_response 钩子（request_id+digest 双匹配）另追加
+`{"reason":"host_result","choice":<宿主终局>}`——**仅这条才算结案证据**；
+无该钩子（旧宿主）时 withdrawn 行只代表已送达，UI/日志不得宣称已裁决。
 
 ### 11.4 present fail-closed 矩阵（全部 deny，不冒充用户拒绝）
 | 触发 | reason | 宿主归因 |

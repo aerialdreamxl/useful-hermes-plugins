@@ -173,6 +173,7 @@ class SettingsWindow(FluentWindow):
             pass
 
         # ---- 协议状态 ----
+        self.ack_via_worker = False
         self._pending = {}            # rid -> {"key","value"}
         self._view = None             # 最近快照（规范化后）
         self._view_mtime = 0.0
@@ -767,22 +768,25 @@ class SettingsWindow(FluentWindow):
                 return
             self._ack_mtime = mt
             self._ack_sig = raw
-            ack = json.loads(raw)
-            rid = str(ack.get("id") or "")
-            pend = self._pending.pop(rid, None)
-            if pend is None:
-                return    # 不是本窗口发的（桌宠菜单等），忽略
-            self._ack_processed += 1
-            key = pend["key"]
-            if ack.get("ok"):
-                self._info("success", "已保存",
-                           f"{key} = {ack.get('value', pend['value'])!r}")
-            else:
-                err = str(ack.get("error") or "未知错误")
-                self._info("error", "保存失败", f"{key}：{err}")
-                self._rollback(key)
+            self.accept_ack(json.loads(raw))
         except Exception as exc:
             self._log_error(exc)
+
+    def accept_ack(self, ack: dict) -> None:
+        rid = str(ack.get("id") or "")
+        pend = self._pending.pop(rid, None)
+        if pend is None:
+            return
+        self._ack_processed += 1
+        key = pend["key"]
+        if ack.get("ok"):
+            self._info("success", "已保存", f"{key} = {ack.get('value', pend['value'])!r}")
+        else:
+            err = str(ack.get("error") or "未知错误")
+            self._info("error", "保存未确认", f"{key}：{err}")
+            self._poll_view()
+            if not self._has_pending(key):
+                self._rollback(key)
 
     def _rollback(self, key: str) -> None:
         """ack fail：卡片回滚到快照值（blockSignals，绝不触发再写）。"""
@@ -868,6 +872,8 @@ class SettingsWindow(FluentWindow):
         except Exception as exc:
             self._log_error(exc)
             self._info("error", "请求发送失败", f"{key}：{exc}")
+            if not self._has_pending(key):
+                self._rollback(key)
             return None
 
     def _on_tray_toggle(self, checked: bool) -> None:
@@ -1135,7 +1141,8 @@ class SettingsWindow(FluentWindow):
     def _tick(self) -> None:
         try:
             self._poll_view()
-            self._poll_ack()
+            if not self.ack_via_worker:
+                self._poll_ack()
             self._update_about()
         except Exception as exc:
             self._log_error(exc)

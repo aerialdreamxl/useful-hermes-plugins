@@ -138,7 +138,7 @@ v1.0→v1.2 动因：RSS 蜜罐静默降级（≥4 词甚至 2 词返回长得�
 
 ### 6.1 v1.3 目标架构
 ```
-search() → ladderSearchHtml()
+search() → searchHtmlEntry() → ladderSearchHtml()   # v1.6 起返回 (results, debug)，诊断随单次查询
              ├─ crawlBing2RawHtmlSearch()  primp 钉死桌面指纹(chrome_152) + 可选伪装头 + 锁中文(setlang=zh-CN&ensearch=0)
              │                             【默认关闭首页预热——目标2实测有害】
              ├─ rssLooksBlocked()          硬封禁 → 抛错
@@ -263,13 +263,17 @@ extract() → crawlUrlRawHtmlStealth()       伪装版抓页(伪装头 + Bing Re
 - **venv 测试需 PYTHONPATH 指 Hermes 源码** / agent.web_search_provider 基类在 Hermes 源码树，隔离 venv 没有 / 测试时 PYTHONPATH 指向 Hermes 源码 workspace；PM 读取函数还需 ruamel（用 Hermes 自己的 venv 跑）。
 
 ### v1.3.1 质量实测阶段新增（2026-11-12 晚）
-
 - **蜜罐不止打长查询** / 3-4 词查询也返回首词 homepage 垃圾（python primp→python.org，obsidian dataview→obsidian.md，英伟达RTX5090→nvidia 首页）；v1.3 默认配置 8 查询仅 12/70 相关 / 回退阶梯必须默认开（v1.3.1 改 true），出厂 48/68。
 - **中文无空格分词盲区** / 「英伟达RTX5090显卡价格」整串一个 token，截词/挑词全失效；纯中文长句「酸面团酵头怎么培养」同样拆不开 / CJK↔拉丁/数字边界切分 + 品牌型号合并（RTX+5090→RTX5090）+ 纯中文长 token 前3字兜底候选（实测酸面团单发 10/10）。
 - **选词评分长度方向** / v1.0 scoreTokenInfo 按长度加分，长泛词（impersonate/显卡价格）碾压短稀有词（primp/dataview）；蜜罐恰拿泛词给 homepage / HTML 通道独立 htmlTokenScore：标识符最值钱、普通词逆长度（越短越稀有）。同长词（dataview/obsidian）离线分不出是理论上限，交阶梯多发候选。
 - **垃圾判定器不能堆规则** / 「任意一条沾任意词就放行」太松（homepage 标题带首词）；「锚词必须命中」会误杀真结果（KB 查询只有 kb 编号命中是正常的）；「泛词命中」垃圾与「泛但真」教程合集离线无法区分 / 只做高置信度双闸：标识符全灭=垃圾、覆盖率<1/3=垃圾；其余交阶梯提精度。12 真实样本回放验证。
 - **标识符匹配要压空格** / 品牌合并造出 RTX5090，真结果标题是 "RTX 5090" 带空格，标识符闸和覆盖率闸都得用压空格 blob，否则误杀 10/10 真结果。
 - **primp 在 Bing 中文索引真没有** / 单发 primp 返回抖音垃圾（不是插件 bug，是 Bing 无此内容）；这类查询回退也救不回，属合理无解。
+
+### v1.6 修复批次新增（2026-11-30·诊断随查询/失败输出净化）
+
+- **模块级"最近一次诊断"在并发下串诊** / v1.5 的 `_lastSearchDiag` 全局被并行查询互相覆盖，报错时挂的是别人的档数/URL / 诊断改随调用返回 `(results, debug)`，worker 信封与父进程逐调用透传，全局删除。
+- **失败输出复述输入 = 白送一次上下文** / debug 的 `final_query`/`final_url` 与 worker 异常文本会把调用方查询原文再抄进模型上下文/日志（worker 信封原样回传异常也曾带查询） / debug 只收白名单数值键（tiers_tried/final_html_bytes），`_scrubQuery` 把查询/URL（原文+编码形态）与一切 http(s) token 从失败文本抠掉；RSS 系函数标注已退役（保留不删）。
 
 ---
 

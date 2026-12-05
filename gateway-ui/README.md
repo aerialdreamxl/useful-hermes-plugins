@@ -15,7 +15,7 @@
 | A1 重启 enable-pet 必翻 false | `_pet_cfg()` 缺键补默认 false 并**立即回写固化**；左键误触也写配置 | config.py 三态解析：缺键≠false，enable-pet 默认值**永不落盘**；watcher 只写真实差异（缺键+文件 false 不写）；左键不碰配置 |
 | A2 左键误触关桌宠 | Trigger 直接翻转 enable-pet 写 pet_cfg.json | 左键=气泡 toggle（纯运行时）；开关权只属于菜单勾选与用户手改 config |
 | A3 worker 套娃 | 租约自检"同宿主陈旧租约自家接手"放行同宿主第二个 worker | 租约让位**不区分 owner**：新鲜+pid 活=无条件让位；supervisor spawn 前同款检查；每次 spawn 带唯一 token，心跳 pid+token 双匹配 |
-| A4 托盘 26 分钟后消失 | worker 卡死在启动期（stderr=DEVNULL 无痕）但进程活着，supervisor 只查 poll() 永不重拉；5 连败永久放弃 | supervisor 心跳判活（租约>12s 陈旧=卡死→kill+重拉）；worker 看门狗 20s 无 tick 自毁；失败指数退避 3→6→12→30s 封顶**永不放弃**；stderr 重定向 worker_stderr.log + 启动全阶段 trace 留证 |
+| A4 托盘 26 分钟后消失 | worker 卡死在启动期（stderr=DEVNULL 无痕）但进程活着，supervisor 只查 poll() 永不重拉；5 连败永久放弃 | supervisor 心跳判活（租约>12s 陈旧=卡死→kill+重拉）；worker 看门狗 20s 无 tick 自毁；**任何 unhealthy 结算（早退/卡死/spawn 异常）统一退避 6→12→24→30s 封顶**（remediation-9Q：旧版早退同拍重拉=秒级重启风暴）**永不放弃**；stderr 重定向 worker_stderr.log + 启动全阶段 trace 留证 |
 
 另修：petdex 帧数契约对齐官方 `FRAMES_PER_STATE=6`（旧版误取 8 帧，动画节奏一直不对）。
 
@@ -194,9 +194,17 @@ Fluent 设置窗口）/ 设置(VSCode) / 重启 / 退出。
 > 审批断头到超时）——仅确定自己总在场时开。
 
 **机制**（官方 approval transport 正门，CONTRACT §11）：宿主注册 transport（惰性），
-审批到达 → present 在宿主 daemon 线程写 `approval_req.json`（脱敏命令/说明/四 choice）
-→ worker 弹窗 → 点击经本地 IPC 送达（命名管道/unix socket，验 client PID+握手 token+digest+一次性消费）→ present 取回 `request.respond(choice)`；审批决定不再写 `approval_resp.json`（同用户进程伪造该文件=伪造放行，已根除；旧文件即使被预埋宿主也不读）
-注入 decision。policy/allowlist 持久化/YOLO 跳过全归宿主；digest 宿主绑定，插件不改算。
+审批到达 → present 在宿主 daemon 线程写 `approval_req.json`（pending 全量快照；
+req 文件 IO 移出状态锁，撤回不等磁盘——remediation-9Q）
+→ worker 弹窗 → 点击经本地 IPC 送达（命名管道/unix socket，验 client PID+握手 token+spawn_token+digest；
+**回执 ok=已送达暂存**，消费在 present 同一锁窗口线性化——撤回/超时后的迟到决定
+一律作废 fail closed，绝不"暂存 ok 当结案"）→ `request.respond(choice)`；审批决定
+不再写 `approval_resp.json`（同用户进程伪造该文件=伪造放行，已根除；旧文件即使被预埋宿主也不读）。
+policy/allowlist 持久化/YOLO 跳过全归宿主；digest 宿主绑定，插件不改算。
+**turn 打断的审批取消走同步直调**（不经可丢遥测队列、完整会话键不截断——旧版
+队列满即丢 cancel + 48 字符截断，同名前缀会话错杀/漏杀，已根除）；宿主
+`post_approval_response` 钩子（request_id+digest 双匹配）到达才在 withdrawn 记
+`host_result` 结案证据，否则 UI 只报"已送达"。
 
 **fail-closed**：worker 崩/没开开关/超时（timeout-5s 自终止）/turn 打断 → 一律 deny，
 归因 `transport_invalid`（**不冒充用户拒绝**）。worker 存活看 tray_lease mtime。
@@ -224,8 +232,9 @@ error 短窗与降级红仍优先）。清零即恢复。pending=0 字节级旧�
 住在 Gateway 进程里，设置窗口在隔离 Qt worker 进程调不到它。故通路：
 
 ```
-卡片改动 → settings_req.json（总线请求）→ 宿主校验 → 官方 writer 落 config.yaml
-         → settings_ack.json 回执 → 界面"已保存/保存失败"反馈
+卡片改动 → settings_req.json（总线请求，worker 单飞排队，队列满明确拒绝新请求）
+         → 宿主校验 → 官方 writer 落 config.yaml → 回读比对 → settings_ack.json 回执
+         → worker 逐条把回执交给窗口（无回执重投，15 秒后报告保存未确认）（token 不可用=拒写，fail closed，不降级无鉴权）
 读取：宿主官方 get_config 出 settings_view.json 快照 → 设置窗口/桌宠读快照
 ```
 
@@ -290,8 +299,8 @@ DIY 规范：缺键逐键自动补齐（官方 writer）；**enable-pet 例外�
 宿主 python（`<HERMES_HOME>/tools/python-3.14*/python.exe`）：
 - test_config.py — A1 三态/不回写/10 轮重启不翻（20 断言）
 - test_statemachine.py — 忙线判据+降级（内部链路标志/手动切换不误判/兜底启发式）+权威源+notice 派生/平台门控/幂等（81 断言）
-- test_supervisor.py — A3/A4 心跳判活/永不放弃/退避/venv 蹦床回归（30 断言）
-- test_register.py — 宿主总装冒烟：门控四形态/9 hook 接线/settings watcher 回写/幂等/非法拒写（40 断言）
+- test_supervisor.py — A3/A4 心跳判活/永不放弃/退避（结算锚点）/venv 蹦床回归（31 断言）
+- test_register.py — 宿主总装冒烟：门控四形态/10 hook 接线/settings watcher 回写/幂等/非法拒写（40 断言）
 - test_settings_bus.py — settings 协议：validate_request 白名单/钳制 + build_view 快照/三态 + watcher 集成 + balance 四键链 + approval 两键链（94 断言）
 - test_notice_host.py — 事件反应 notice 宿主管线：on_session_end/approval/clarify→notice 集成（24 断言）
 - test_notices.py — NoticeTracker 纯逻辑：seq 去重/首轮不回放/过期/seq 回退基线（32 断言）
@@ -299,8 +308,10 @@ DIY 规范：缺键逐键自动补齐（官方 writer）；**enable-pet 例外�
 - test_integration_smoke.py — 真集成：Supervisor 真实 spawn side-env worker，蹦床心跳 15s 无误杀+优雅停止无孤儿（12 断言，约 30s）
 - test_balance_host.py — 余额气泡宿主余额：provider 发现/子进程隔离/超时钳/normalize/密钥打码/手动刷新节流/SLOW 慢拉/签名去重/lines 透传(含 bar fraction)/extra_env 注入/Token Plan 版本选择（133 断言）
 - test_peak_rules.py — 余额气泡峰谷纯函数：ds_cn 边界/节假日/windows 优先/next_boundary 严格大于/倒计时格式（64 断言，宿主+side-env 双跑）
-- test_bus_guard.py — 总线鉴权/代执行/资源回归：F5 token/F26 投放目录根内+子进程环境白名单/N18 并发写 view/N19 日志闸/N20 租约回读/N21 https/N22 未知键保全/N23 超时杀进程树（70 断言）
+- test_bus_guard.py — 总线鉴权/代执行/资源回归：F5 token（不可用=拒写 fail closed）/F26 投放目录根内+子进程环境白名单/N18 并发写 view/N19 日志闸/N20 租约回读/N21 https/N22 未知键保全/N23 超时杀进程树（71 断言）
 - test_approval_host.py — 审批弹窗宿主桥接（R28）+ R29 平台分流：真 ApprovalRequest digest/respond 绑定/pending 登记注销/req 快照白名单/resp 消费/fail-closed 矩阵（invalid/worker 死/自终止/cancel/stop）/withdrawn/并发多 pending/hint 上限/分流分类器（local/cli/desktop/tui 白名单+未知平台交还）/远程即时交还零副作用/takeover=true 全接管/cfg_fn 异常安全侧（68 断言）
+- test_remediation_supervisor.py — 监管退避统一（remediation-9Q）：早退（含 rc=0）记失败、卡死退避从结算时刻起算、心跳清零、spawn 异常 6→12→24→30 封顶永不放弃（4 用例 14 断言，unittest）
+- test_remediation_approval.py — 审批竞态（remediation-9Q）：满队列下取消仍生效+完整键不截断、cancel 先于 present、迟到 IPC 拒收、暂存过期作废、post 钩子相关性过滤 host_result（5 用例 17 断言）
 - test_approval_state.py — 审批弹窗状态机+配置（R28-5/R29）：await 档优先级（error 短窗/红仍优先）/压过活跃会话阶段与展示层/pending=0 字节级旧行为/150 拍单调无跳变/黄灯/config approval 白名单三键/三态/fill 不播种修改类/transport_selected+fallback_builtin 探针/整块合并（55 断言）
 
 side-env python（`<HERMES_HOME>/environments/gateway-ui-qt/gen-*/venv/Scripts/python.exe`，offscreen）：
@@ -315,7 +326,9 @@ side-env python（`<HERMES_HOME>/environments/gateway-ui-qt/gen-*/venv/Scripts/p
 - test_tray_flash.py — 闪动交替帧/自动恢复/刷新/纯函数像素断言（46 断言）
 - test_notice_wire.py — 事件反应收口接缝：路由/门控/stopped 只闪/tick guard（20 断言）
 - test_worker_lease.py — 租约让位三态+左键气泡 toggle 不写配置+静态租约/mtime 心跳（35 断言）
-- test_worker_settings.py — worker settings 协议：请求/回执/快照/改道/A2 保留/单实例（27 断言）
+- test_worker_settings.py — worker settings 协议：outbox 单飞握手/请求/回执/快照/改道/A2 保留/单实例（30 断言）
+- test_remediation_settings.py — 设置丢单（remediation-9Q）：真协议连发 5 键全结算、幂等重放只重发回执、writer 回读不符=拒、token 不可用拒写、outbox 乱序/丢回执/重投/换 token（7 用例 25 断言）
+- test_remediation_popup.py — 弹窗竞态（remediation-9Q）：已送达未消费跨多拍 sync 不重建不重发、last_resp.status=delivered 非结案、拒收可重试恰好一次、样例零写（3 用例 14 断言）
 - test_settings_window.py — Fluent 设置窗口：卡片→请求映射/刷新不回写/回执回滚/活体预览/事件反应卡片（91 断言）
 - test_pet_click.py — 余额气泡单击/拖拽门槛：CLICK_MAX_PX=6/on_click 回调/None 字节级旧行为/5 位置参构造（37 断言）
 - test_balance_bubble.py — 余额气泡窗：四段式渲染/箭头循环/峰谷倒计时跨边界/新鲜度变灰/错误截断/跟随翻转/立即刷新请求/lines 图一排版(含进度条 bar)（121 断言）

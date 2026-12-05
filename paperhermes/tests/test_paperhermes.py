@@ -5,9 +5,11 @@
 """
 import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))   # tests/ -> paperhermes/ -> 仓根（包名的父目录）
@@ -340,25 +342,29 @@ class WiringBase(unittest.TestCase):
                   "    - recipe-x: long description here for folding test purposes only\n",
         "messages": [{"role": "user", "content": "hi"}],
         "tools": [{"name": "web_search", "description": LONG_DESC,
-                   "input_schema": TestParamFolds.SCHEMA}],
+                   "input_schema": TestParamFolds.SCHEMA},
+                  {"name": "tool_describe", "description": "Read a deferrable tool.", "input_schema": {}},
+                  {"name": "read_file", "description": "Read a local file.", "input_schema": {}}],
         "max_tokens": 1000,
     }
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="ph_v5_")
-        os.environ["HERMES_HOME"] = self.tmp
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="ph_v5_"))
+        self.enterContext(patch.dict(os.environ, {"HERMES_HOME": self.tmp}))
+        self.enterContext(patch.object(mod, "_home", return_value=self.tmp))
+        self.enterContext(patch.object(mod, "_readback_candidates", return_value=frozenset({"web_search"})))
+        self.enterContext(patch.object(mod, "_other_transform_callbacks", return_value=()))
+        self.enterContext(patch.object(mod, "_local_spill_allowed", return_value=True))
         mod._observer = None
-        mod._snapshots = {}
-        mod._snapshot_bad = set()
-        mod._freezes_bypass = False
+        mod._attempts = {}
+        mod._seen_shapes = {}
+        mod._errored = {}
         mod._session_signals = {}
         mod._last_payload_tools = []
-        mod._freezes_loaded = False
         mod._tool_originals = {}
         mod._compact_store = None
         mod._compact_loaded = False
         mod._rearm_pending = {}
-        mod._switch_counts = {}
         # 默认不让 backfill 真写（面板/请求路径不应写配置；backfill 有专测）
         self._orig_probe = mod._settings_keys_present
         mod._settings_keys_present = lambda: set(mod.DEFAULTS)
@@ -370,6 +376,14 @@ class WiringBase(unittest.TestCase):
         ctx = FakeCtx(settings)
         mod.register(ctx)
         return ctx
+
+    def _store(self):
+        return mod._freeze_store()
+
+    def _snap(self, sid="s1"):
+        snap = self._store().lookup(sid)[1]
+        assert snap is not None
+        return snap
 
     def _req(self):
         return json.loads(json.dumps(self.REQUEST))
@@ -387,10 +401,10 @@ class TestFreezeContract(WiringBase):
     def test_all_off_zero_touch_and_inert_snapshot(self):
         ctx = self._mk({"observe": False})
         self.assertIsNone(self._call(ctx))
-        snap = mod._snapshots.get("s1")
+        snap = self._snap()
         self.assertIsNotNone(snap)                 # OFF 状态也冻结
         self.assertFalse(snap["decision"]["act"])
-        self.assertTrue(os.path.exists(mod._freezes_path()))
+        self.assertTrue((self._store().root / "session_freezes.sqlite3").is_file())
         # 全关无"介入自检行"（tools↓），但要有可诊断的 OFF 冻结告警
         self.assertFalse(any("tools↓" in m for _l, m in ctx.logs))
         self.assertTrue(any("frozen OFF" in m for _l, m in ctx.logs))
@@ -401,7 +415,7 @@ class TestFreezeContract(WiringBase):
         self.assertIsInstance(res, dict)
         new = res["request"]
         self.assertLess(len(new["tools"][0]["description"]), len(LONG_DESC))
-        self.assertIn("部分工具描述已折叠", new["system"])
+        self.assertIn(engine.SESSION_TOOL_NOTICES["zh"], new["system"])
         sch = new["tools"][0]["input_schema"]
         self.assertLess(len(sch["properties"]["query"]["description"]), 120)
         self.assertEqual(sch["required"], ["query"])           # 结构守恒
@@ -420,20 +434,20 @@ class TestFreezeContract(WiringBase):
     def test_commit_on_post_api_request_and_reload_restore(self):
         ctx = self._mk(dict(self.ON))
         res = self._call(ctx)
-        snap = mod._snapshots["s1"]
-        self.assertFalse(snap["committed"])
+        self.assertFalse(self._snap()["committed"])
+        ctx.hooks["post_api_request"](session_id="s1", api_request_id="not-r1", model="qwen3.8-flash")
+        self.assertFalse(self._snap()["committed"])
         ctx.hooks["post_api_request"](session_id="s1", api_request_id="r1",
                                       model="qwen3.8-flash", usage={"input_tokens": 10})
-        self.assertTrue(snap["committed"])
+        self.assertTrue(self._snap()["committed"])
         # 模拟热重载：清内存、关配置，从盘上恢复快照 → 同形态
-        mod._snapshots = {}
-        mod._freezes_loaded = False
+        mod._attempts.clear()
         ctx._s["fold_tool_desc"] = False
         res2 = self._call(ctx, arid="r9")
         self.assertIsNotNone(res2)
         self.assertEqual(json.dumps(res2["request"], ensure_ascii=False, sort_keys=True),
                          json.dumps(res["request"], ensure_ascii=False, sort_keys=True))
-        self.assertTrue(mod._snapshots["s1"]["committed"])
+        self.assertTrue(self._snap()["committed"])
 
     def test_gate_blocks_tiny(self):
         ctx = self._mk({"observe": False, "fold_tool_desc": True, "min_savings_chars": 2048})
@@ -443,6 +457,30 @@ class TestFreezeContract(WiringBase):
         self.assertIsNone(self._call(ctx, sid="s4", req=req, model="gpt-4o"))
         self.assertNotIn("notice", json.dumps(req))
 
+    def test_losing_readback_between_requests_retains_originals(self):
+        ctx = self._mk(dict(self.ON))
+        self.assertIsNotNone(self._call(ctx))
+        with patch.object(mod, "_readback_candidates", return_value=frozenset()):
+            self.assertIsNone(self._call(ctx, arid="r2"))
+        self.assertTrue(self._snap()["decision"]["act"])
+
+    def test_changed_tool_source_cannot_reuse_frozen_compact_text(self):
+        ctx = self._mk(dict(self.ON))
+        self.assertIsNotNone(self._call(ctx))
+        changed = self._req()
+        changed["tools"][0]["input_schema"]["examples"] = [{"query": "new example"}]
+        self.assertIsNone(self._call(ctx, req=changed, arid="r2"))
+        self.assertIsNotNone(self._call(ctx, arid="r3"))
+
+    def test_durable_save_failure_leaves_request_and_results_untouched(self):
+        ctx = self._mk({**self.ON, "minify_json_tool_results": True})
+        with patch.object(mod.FreezeStore, "save_if_missing", return_value=("bypass", None)):
+            self.assertIsNone(self._call(ctx))
+        self.assertEqual(self._store().lookup("s1"), ("missing", None))
+        self.assertNotIn("s1", mod._attempts)
+        self.assertIsNone(ctx.hooks["transform_tool_result"](session_id="s1", api_request_id="r1",
+                                                               tool_name="web_search", result='{ "x": 1 }'))
+
     def test_bypass_unknown_mode(self):
         ctx = self._mk(dict(self.ON))
         self.assertIsNone(self._call(ctx, sid="s5", mode="codex_responses"))
@@ -450,12 +488,14 @@ class TestFreezeContract(WiringBase):
     def test_error_breaker_suggests_next_session_only(self):
         ctx = self._mk(dict(self.ON))
         self._call(ctx)
-        snap = mod._snapshots["s1"]
-        for _ in range(5):
-            mod._record_error("s1", RuntimeError("x"))
-        self.assertTrue(snap["suggest_disable_next"])
-        res = self._call(ctx, arid="r6")   # 形态不变（本会话不熔断）
-        self.assertIsNotNone(res)
+        before = self._snap()
+        with self.assertLogs("paperhermes", level="WARNING") as logs:
+            for _ in range(5):
+                mod._record_error("s1", RuntimeError("x"))
+        self.assertIn("连续 5 次异常", logs.output[-1])
+        self.assertEqual(self._snap(), before)
+        self.assertIsNotNone(self._call(ctx, arid="r6"))
+        self.assertNotIn("s1", mod._errored)
 
 
 class TestMeltdown(WiringBase):
@@ -469,7 +509,7 @@ class TestMeltdown(WiringBase):
         self.assertIsNotNone(self._call(ctx))           # 先冻结 ON 形态
         out = self._meltdowned(ctx)
         self.assertIn("急停", out)
-        self.assertTrue(mod._snapshots["s1"]["melted"])
+        self.assertEqual(self._store().lookup("s1"), ("melted", None))
         self.assertTrue(any("meltdown engaged" in m for _l, m in ctx.logs))
         # 熔断后原样透传
         self.assertIsNone(self._call(ctx, arid="r2"))
@@ -477,10 +517,8 @@ class TestMeltdown(WiringBase):
         out2 = self._meltdowned(ctx)
         self.assertIn("已处于", out2)
         # 模拟热重载：从盘恢复仍熔断
-        mod._snapshots = {}
-        mod._freezes_loaded = False
         self.assertIsNone(self._call(ctx, arid="r3"))
-        self.assertTrue(mod._snapshots["s1"]["melted"])
+        self.assertEqual(self._store().lookup("s1"), ("melted", None))
         # settings 零写入
         self.assertEqual(ctx.seed_sink, {})
 
@@ -489,6 +527,22 @@ class TestMeltdown(WiringBase):
         self._meltdowned(ctx, "sA")
         res = self._call(ctx, sid="sB", arid="r5")      # 新会话正常折叠
         self.assertIsNotNone(res)
+
+    def test_other_process_melt_blocks_a_pending_result_and_rearm(self):
+        ctx = self._mk({**self.ON, "minify_json_tool_results": True})
+        self.assertIsNotNone(self._call(ctx))
+        disk = mod.FreezeStore(self._store().root)
+        self.assertTrue(disk.melt("s1"))
+        self.assertIn("s1", mod._attempts)  # This process still has its original request token.
+        self.assertIsNone(ctx.hooks["transform_tool_result"](session_id="s1", api_request_id="r1",
+                                                               tool_name="web_search", result='{ "x": 1 }'))
+        command = ctx.cmd_handler
+        assert command is not None
+        for _ in range(2):
+            self.assertIn("拒绝", command("rearm", session_id="s1"))
+        ctx.hooks["post_api_request"](session_id="s1", api_request_id="r1")
+        self.assertEqual(disk.lookup("s1"), ("melted", None))
+        self.assertIsNone(self._call(ctx, arid="r2"))
 
     def test_model_cannot_trigger(self):
         # 无任何工具注册面：register 只挂 middleware/hooks/command
@@ -499,9 +553,10 @@ class TestMeltdown(WiringBase):
 
 
 class TestResultProcessing(WiringBase):
-    def _tool_transform(self, ctx, sid, tool, result):
-        return ctx.hooks["transform_tool_result"](tool_name=tool, args={}, result=result,
-                                                  session_id=sid)
+    def _tool_transform(self, ctx, sid, tool, result, args=None, status="ok"):
+        arid = mod._attempts.get(sid, ("",))[0]
+        return ctx.hooks["transform_tool_result"](tool_name=tool, args=args or {}, result=result,
+                                                  session_id=sid, api_request_id=arid, status=status)
 
     def test_melted_and_missing_snapshot_passthrough(self):
         ctx = self._mk({"observe": False, "minify_json_tool_results": True})
@@ -518,8 +573,10 @@ class TestResultProcessing(WiringBase):
         self.assertEqual(json.loads(out), {"items": [1, 2, 3]})
         self.assertLess(len(out), len(pretty))
         noisy = "\r10%\r50%\r100% done\nsame\nsame\nlast"
-        out2 = self._tool_transform(ctx, "s1", "browser", noisy)
-        self.assertEqual(out2, "100% done\nsame\nlast")
+        self.assertIsNone(self._tool_transform(ctx, "s1", "browser", noisy))
+        original = json.dumps({"status": "running", "output": noisy})
+        out2 = self._tool_transform(ctx, "s1", "process_manage", original, {"action": "poll"})
+        self.assertEqual(json.loads(out2), {"status": "running", "output": "100% done\nsame\nsame\nlast"})
 
     def test_terminal_never_touched(self):
         ctx = self._mk({"observe": False, "minify_json_tool_results": True})
@@ -532,7 +589,7 @@ class TestResultProcessing(WiringBase):
                         "spill_large_tool_results": True, "spill_min_chars": 1024,
                         "spill_head_chars": 100, "spill_tail_chars": 100})
         self._call(ctx)
-        big = "H" * 100 + "M" * 5000 + "T" * 100
+        big = "H" * 100 + "\r\n" + ("中간。\r\n" * 1000) + "T" * 100
         out = self._tool_transform(ctx, "s1", "web_extract", big)
         self.assertIn("paperhermes", out)
         self.assertTrue(out.startswith("H" * 100))
@@ -540,17 +597,120 @@ class TestResultProcessing(WiringBase):
         import re as _re
         m = _re.search(r"外置到 (.*?)[，,]", out)
         self.assertIsNotNone(m)
-        with open(m.group(1).strip(), encoding="utf-8") as f:
-            self.assertEqual(f.read(), big)   # 逐字节取回
+        self.assertEqual(Path(m.group(1)).read_bytes(), big.encode("utf-8"))
         # 排除表内工具不外置
         ctx2 = self._mk({"observe": False, "spill_large_tool_results": True,
                          "spill_min_chars": 1024, "spill_exclude_tools": ["web_extract"]})
         self._call(ctx2, sid="s9")
         self.assertIsNone(self._tool_transform(ctx2, "s9", "web_extract", big))
 
+    def test_keyword_hint_keeps_exact_original_and_existing_preview(self):
+        ctx = self._mk({"observe": False, "spill_large_tool_results": True,
+                        "spill_search_hint": True, "spill_min_chars": 1024,
+                        "spill_head_chars": 32, "spill_tail_chars": 32})
+        req = self._req()
+        req["tools"].append({"name": "search_files", "input_schema": {"type": "object"}})
+        self.assertIsNone(self._call(ctx, req=req))  # 请求前缀无变化，提示只随结果出现
+        big = ("头部记录\r\n" * 500) + "唯一证据: metric=0.0133700\r\n" + ("尾部记录\r\n" * 500)
+        out = self._tool_transform(ctx, "s1", "web_extract", big)
+        assert out is not None
+        self.assertIn("search_files", out)
+        self.assertIn("单文件", out)
+        self.assertIn("read_file", out)
+        self.assertNotIn("metric=0.0133700", out)
+        files = list((self._store().root / mod._SPILL_DIR).glob("*.txt"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_bytes(), big.encode("utf-8"))
+        self.assertEqual(out[:32], big[:32])
+        self.assertEqual(out[-32:], big[-32:])
+
+    def test_keyword_hint_respects_frozen_settings_and_current_tool_list(self):
+        settings = {"observe": False, "spill_large_tool_results": True, "spill_min_chars": 1024,
+                    "spill_head_chars": 24, "spill_tail_chars": 24}
+        ctx = self._mk(settings)
+        req = self._req()
+        req["tools"].append({"name": "search_files", "input_schema": {"type": "object"}})
+        big = "unchanged raw text\r\n" * 200
+        self._call(ctx, req=req)
+        off = self._tool_transform(ctx, "s1", "web_extract", big)
+        assert off is not None
+        self.assertNotIn("search_files", off)
+        ctx.set_config("spill_search_hint", True)
+        self._call(ctx, req=req, arid="r2")
+        frozen = self._tool_transform(ctx, "s1", "web_extract", big)
+        assert frozen is not None
+        self.assertNotIn("search_files", frozen)
+        self._call(ctx, sid="s2", req=req)
+        on = self._tool_transform(ctx, "s2", "web_extract", big)
+        assert on is not None
+        self.assertIn("search_files", on)
+        self._call(ctx, sid="s2", arid="r3")  # 本轮工具面不含 search_files
+        denied = self._tool_transform(ctx, "s2", "web_extract", big)
+        assert denied is not None
+        self.assertNotIn("search_files", denied)
+        req["tools"] = [tool for tool in req["tools"] if tool["name"] != "read_file"]
+        self._call(ctx, sid="s2", req=req, arid="r4")
+        self.assertIsNone(self._tool_transform(ctx, "s2", "web_extract", big))
+
+    def test_keyword_hint_cannot_spill_errors_or_structured_results(self):
+        ctx = self._mk({"observe": False, "spill_large_tool_results": True,
+                        "spill_search_hint": True, "spill_min_chars": 1024})
+        req = self._req()
+        req["tools"].append({"name": "search_files", "input_schema": {"type": "object"}})
+        self._call(ctx, req=req)
+        big = "raw text\n" * 1200
+        self.assertIsNone(self._tool_transform(ctx, "s1", "web_extract", big, status="error"))
+        self.assertIsNone(self._tool_transform(ctx, "s1", "web_extract", json.dumps({"text": big})))
+        self.assertIsNone(self._tool_transform(ctx, "s1", "terminal", big))
+        self.assertFalse((self._store().root / mod._SPILL_DIR).exists())
+        with patch.object(mod.result_spill, "write_spill", return_value=None):
+            self.assertIsNone(self._tool_transform(ctx, "s1", "web_extract", big))
+        self.assertFalse((self._store().root / mod._SPILL_DIR).exists())
+
+    def test_keyword_hint_falls_back_if_it_consumes_remaining_savings(self):
+        ctx = self._mk({"observe": False, "spill_large_tool_results": True,
+                        "spill_search_hint": True, "spill_min_chars": 1024,
+                        "spill_head_chars": 800, "spill_tail_chars": 0})
+        req = self._req()
+        req["tools"].append({"name": "search_files", "input_schema": {"type": "object"}})
+        self._call(ctx, req=req)
+        root = self._store().root / mod._SPILL_DIR
+        sample = str(root / mod.result_spill.sample_filename())
+        head = "x" * 800
+        original = head + "y" * (len(engine.spill_render(head, "", 999, sample)) - len(head) + 20)
+        out = self._tool_transform(ctx, "s1", "web_extract", original)
+        assert out is not None
+        self.assertLess(len(out), len(original))
+        self.assertNotIn("search_files", out)
+        files = list(root.glob("*.txt"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_bytes(), original.encode("utf-8"))
+
     def test_path_sanitized(self):
         self.assertEqual(engine.safe_filename_piece("../../etc/passwd"), "etc_passwd")
         self.assertEqual(engine.safe_filename_piece(""), "x")
+
+    def test_spill_zero_preview_lengths(self):
+        head = "H" * 16
+        middle = "M" * 10000
+        tail = "T" * 16
+        big = head + middle + tail
+        for heads, tails in ((0, 16), (16, 0), (0, 0)):
+            with self.subTest(head=heads, tail=tails):
+                sid = "s-%d-%d" % (heads, tails)
+                ctx = self._mk({"observe": False, "spill_large_tool_results": True,
+                                "spill_min_chars": 1024, "spill_head_chars": heads,
+                                "spill_tail_chars": tails})
+                self._call(ctx, sid=sid, arid=sid)
+                before = set((self._store().root / mod._SPILL_DIR).glob("*.txt"))
+                out = self._tool_transform(ctx, sid, "web_extract", big)
+                prefix, notice, suffix = out.split("\n")
+                self.assertEqual(prefix, head if heads else "")
+                self.assertEqual(suffix, tail if tails else "")
+                self.assertIn(str(len(big) - heads - tails), notice)
+                new = set((self._store().root / mod._SPILL_DIR).glob("*.txt")) - before
+                self.assertEqual(len(new), 1)
+                self.assertEqual(new.pop().read_bytes(), big.encode("utf-8"))
 
 
 class TestBackfill(WiringBase):
@@ -635,43 +795,47 @@ class TestModelSwitch(WiringBase):
     ON = {"observe": False, "fold_tool_desc": True, "fold_tool_param_desc": True,
           "fold_skills_index": True, "min_savings_chars": 16}
 
-    def test_model_switch_refreezes_as_new_session(self):
-        ctx = self._mk(dict(self.ON))
-        first = self._call(ctx, model="qwen3.8-flash")
-        self.assertEqual(mod._snapshots["s1"]["model"], "qwen3.8-flash")
-        self.assertIn("部分工具描述已折叠", first["request"]["system"])
-        # 改配置 + 切模型：缓存本来就没了 → 新会话吃新配置、告知行换语言
-        ctx._s["fold_first_sentence_max_chars"] = 40
-        second = self._call(ctx, model="gpt-4o", arid="r2")
-        self.assertIsNotNone(second)
-        snap = mod._snapshots["s1"]
-        self.assertEqual(snap["model"], "gpt-4o")
-        self.assertEqual(snap["model_switches"], 1)
-        self.assertLessEqual(len(second["request"]["tools"][0]["description"]), 40)
-        self.assertIn("Some tool descriptions are shortened", second["request"]["system"])
-        self.assertNotIn("部分工具描述已折叠", second["request"]["system"])
-        # 第三次同模型 → 又冻结住，不再重算
-        third = self._call(ctx, model="gpt-4o", arid="r3")
-        self.assertEqual(json.dumps(third["request"], ensure_ascii=False, sort_keys=True),
-                         json.dumps(second["request"], ensure_ascii=False, sort_keys=True))
-
-    def test_model_switch_persists_new_snapshot(self):
-        ctx = self._mk(dict(self.ON))
-        self._call(ctx, model="qwen3.8-flash")
-        self._call(ctx, model="gpt-4o", arid="r2")
-        mod._snapshots = {}
-        mod._freezes_loaded = False
-        self._call(ctx, model="gpt-4o", arid="r3")   # 重载后不误判成切换
-        self.assertEqual(mod._snapshots["s1"]["model"], "gpt-4o")
-
-    def test_legacy_snapshot_backfills_model_without_reshape(self):
+    def test_model_switch_bypasses_and_keeps_frozen_request(self):
         ctx = self._mk(dict(self.ON))
         first = self._call(ctx)
-        del mod._snapshots["s1"]["model"]           # 模拟旧版盘上快照
-        second = self._call(ctx, arid="r2")
-        self.assertEqual(mod._snapshots["s1"]["model"], "qwen3.8-flash")
-        self.assertEqual(json.dumps(second["request"], ensure_ascii=False, sort_keys=True),
-                         json.dumps(first["request"], ensure_ascii=False, sort_keys=True))
+        before = self._snap()
+        ctx._s["fold_first_sentence_max_chars"] = 40
+        self.assertIsNone(self._call(ctx, model="gpt-4o", arid="r2"))
+        self.assertEqual(self._snap(), before)
+        self.assertEqual(self._call(ctx, arid="r3"), first)
+
+    def test_model_switch_needs_confirmed_rearm(self):
+        ctx = self._mk(dict(self.ON))
+        self._call(ctx)
+        for _ in range(2):
+            ctx.cmd_handler("rearm", session_id="s1")
+        self.assertIsNotNone(self._call(ctx, model="gpt-4o", arid="r2"))
+        mod._attempts.clear()
+        self._call(ctx, model="gpt-4o", arid="r3")
+        self.assertEqual(self._snap()["model"], "gpt-4o")
+
+    def test_fallback_reusing_request_id_cannot_transform_results(self):
+        ctx = self._mk({**self.ON, "minify_json_tool_results": True})
+        mw = ctx.mw[1]
+        common = dict(request=self._req(), session_id="s1", api_request_id="r1",
+                      api_mode="anthropic_messages", model="same-model", provider="same-provider")
+        self.assertIsNotNone(mw(**common, base_url="https://main.invalid"))
+        self.assertIsNone(mw(**common, base_url="https://backup.invalid"))
+        ctx.hooks["post_api_request"](session_id="s1", api_request_id="r1", model="same-model",
+                                      provider="same-provider", base_url="https://backup.invalid")
+        self.assertFalse(self._snap()["committed"])
+        self.assertIsNone(ctx.hooks["transform_tool_result"](session_id="s1", api_request_id="r1",
+                                                               tool_name="web_search", result='{ "x": 1 }'))
+        self.assertIsNotNone(mw(**common, base_url="https://main.invalid"))
+
+    def test_legacy_snapshot_bypasses_without_rewriting_its_shape(self):
+        ctx = self._mk(dict(self.ON))
+        legacy = engine.inert_snapshot("s1", "anthropic_messages", dict(self.ON), "qwen3.8-flash")
+        legacy["decision"]["act"] = True
+        legacy["folded_tools"] = {"web_search": "Obsolete text."}
+        self.assertEqual(self._store().save_if_missing("s1", legacy)[0], "ok")
+        self.assertIsNone(self._call(ctx))
+        self.assertEqual(self._snap(), legacy)
 
     def test_meltdown_stays_sticky_across_model_switch(self):
         # 急停是用户显式安全态，不因换模型被悄悄撤销
@@ -679,7 +843,7 @@ class TestModelSwitch(WiringBase):
         self._call(ctx)
         ctx.cmd_handler("meltdown", session_id="s1")
         self.assertIsNone(self._call(ctx, model="gpt-4o", arid="r2"))
-        self.assertTrue(mod._snapshots["s1"]["melted"])
+        self.assertEqual(self._store().lookup("s1"), ("melted", None))
 
 
 class NoLogCtx(FakeCtx):
@@ -703,8 +867,8 @@ class TestCompactStore(WiringBase):
                "Call read_file on results when you need the full text.")
 
     def _write_originals(self):
-        ctx = self._mk({"observe": False})
-        self._call(ctx)                  # 折叠前收割原文
+        ctx = self._mk({"observe": False, "harvest_tool_originals": True})
+        self._call(ctx)                  # 显式开启后才收割
         return ctx
 
     def test_compact_entry_hashes_and_notice(self):
@@ -776,6 +940,18 @@ class TestCompactStore(WiringBase):
         self.assertIn("web_search", plan["compact_stale"])
         self.assertTrue(plan["act"])
 
+    def test_malformed_compact_entry_falls_back_without_blocking_param_fold(self):
+        ctx = self._mk({"observe": False, "use_compact_store": True, "fold_tool_desc": True,
+                        "fold_tool_param_desc": True, "min_savings_chars": 16})
+        with open(mod._compact_path(), "w", encoding="utf-8") as f:
+            json.dump({"version": engine.COMPACT_VERSION, "tools": {
+                "web_search": {"description": ["bad field"], "schema": {}}}}, f)
+        out = self._call(ctx)
+        assert out is not None
+        tool = out["request"]["tools"][0]
+        self.assertEqual(tool["description"], "Search the web for information.")
+        self.assertLess(len(tool["input_schema"]["properties"]["query"]["description"]), 120)
+
     def test_compact_hit_still_folds_params(self):
         entry = engine.make_compact_entry(LONG_DESC, TestParamFolds.SCHEMA,
                                           self.COMPACT, "query(str,必填)")
@@ -790,7 +966,7 @@ class TestCompactStore(WiringBase):
         self.assertIn("web_search", plan["folded_params"])
 
     def test_harvest_merge_does_not_nest(self):
-        ctx = self._mk({"observe": False})
+        ctx = self._mk({"observe": False, "harvest_tool_originals": True})
         self._call(ctx)
         self._call(ctx, arid="r2")
         with open(mod._originals_path(), encoding="utf-8") as f:
@@ -860,18 +1036,16 @@ class TestCompactStore(WiringBase):
     def test_rearm_requires_two_consecutive_inputs(self):
         ctx = self._mk({"observe": False, "fold_tool_desc": True, "min_savings_chars": 16})
         self.assertIsNotNone(self._call(ctx))
-        self.assertIn("s1", mod._snapshots)
+        self.assertEqual(self._store().lookup("s1")[0], "ok")
         first = ctx.cmd_handler("rearm", session_id="s1")
         self.assertIn("连续输入两次", first)
-        self.assertIn("s1", mod._snapshots)                 # 第一次不动
+        self.assertEqual(self._store().lookup("s1")[0], "ok")                 # 第一次不动
         ctx.cmd_handler("", session_id="s1")                 # 中间插别的命令 → 作废
         again = ctx.cmd_handler("rearm", session_id="s1")
         self.assertIn("连续输入两次", again)
         second = ctx.cmd_handler("rearm", session_id="s1")
         self.assertIn("已删除", second)
-        self.assertNotIn("s1", mod._snapshots)
-        with open(mod._freezes_path(), encoding="utf-8") as f:
-            self.assertNotIn("s1", json.load(f)["sessions"])
+        self.assertEqual(self._store().lookup("s1"), ("missing", None))
         res = self._call(ctx)                                # 重新定型
         self.assertIsNotNone(res)
 
@@ -901,11 +1075,11 @@ class TestRulePreservingFold(unittest.TestCase):
         once = engine.fold_description_keep_rules(self.DESC, 120)
         self.assertEqual(engine.fold_description_keep_rules(once, 120), once)
 
-    def test_budget_caps_growth(self):
+    def test_oversize_rule_payload_remains_intact(self):
         long_desc = "Short lead. " + " ".join(
             "You must keep rule %d in mind when running this tool." % i for i in range(30))
         out = engine.fold_description_keep_rules(long_desc, 120, rule_budget=260)
-        self.assertLessEqual(len(out), 120 + 260)
+        self.assertEqual(out, long_desc)
 
     def test_no_rules_equals_plain_fold(self):
         plain = "First sentence here. Second sentence without markers. Third one too."
@@ -966,8 +1140,14 @@ class TestSkillNoticeNet(unittest.TestCase):
         store = {"tools": {}}
         plan = engine.plan_session(self._req(), "chat_completions", st, "cn:hy4free",
                                    frozenset(), store, "")
-        # cn:hy4free → 中文告知；净益门必须按实际注入那条（带库路径的 compact 告知）计
+        # Chat Completions requires a system message, not a top-level system field.
+        self.assertEqual(plan["est"][3], 0)
+        self.assertFalse(plan["act"])
+        req = self._req()
+        req["messages"] = [{"role": "system", "content": req.pop("system")}]
+        plan = engine.plan_session(req, "chat_completions", st, "cn:hy4free", frozenset(), store, "")
         self.assertEqual(plan["lang"], "zh")
+        self.assertTrue(plan["act"])
         self.assertEqual(plan["est"][3], len(engine.NOTICES["zh"]["tools"]) + 1)
 
 
@@ -1120,6 +1300,37 @@ class TestV055(unittest.TestCase):
             self.assertTrue(os.path.exists(new))
             self.assertEqual(removed, 1)
 
+    def test_private_spill_cleanup_keeps_current_and_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(mod, "_home", return_value=d), \
+                patch.object(mod, "_spill_cleanup_at", 0.0):
+            now = __import__("time").time()
+            parent = mod._freeze_store().root
+            parent.mkdir()
+            root = parent / mod._SPILL_DIR
+            old_path = mod.result_spill.write_spill(root, "old")
+            fresh_path = mod.result_spill.write_spill(root, "fresh")
+            assert old_path and fresh_path
+            old, fresh = Path(old_path), Path(fresh_path)
+            unrelated = root / "unrelated.txt"
+            unrelated.write_text("untouched", encoding="utf-8")
+            cutoff = now - 25 * 3600
+            for path in (old, unrelated):
+                os.utime(path, (cutoff, cutoff))
+            mod._lazy_cleanup()
+            self.assertFalse(old.exists())
+            self.assertEqual(fresh.read_bytes(), b"fresh")
+            self.assertEqual(unrelated.read_bytes(), b"untouched")
+
+    def test_hint_cleanup_without_spill(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(mod, "_home", return_value=d), \
+                patch.object(mod, "_spill_cleanup_at", 0.0):
+            now = 100 * 86400
+            mod._save_hints({"old": now - 31 * 86400, "fresh": now - 86400})
+            with patch.object(mod.time, "time", return_value=now):
+                mod._lazy_cleanup()
+            self.assertEqual(mod._load_hints(), {"fresh": now - 86400})
+            self.assertFalse(os.path.exists(os.path.join(d, "paperhermes", "spill")))
+
     def test_error_streak_reset_semantics(self):
         # 连续异常语义：snap["error_streak"] 由成功路径清零（_llm_middleware 分支）
         # 这里只钉常量与阈值一致性
@@ -1199,7 +1410,7 @@ class TestV056AuditFixes(unittest.TestCase):
             "q": {"type": "string", "description": "Q long. " + "填。" * 30}}}
         folds, _ = engine.collect_param_folds(schema, 120)
         folds["gone.properties.x"] = "vanished."
-        req = {"messages": [{"role": "user", "content": "hi"}],
+        req = {"system": "System.", "messages": [{"role": "user", "content": "hi"}],
                "tools": [{"name": "web_search", "description": "d", "input_schema": schema}]}
         snap = engine._base_snapshot("s", "anthropic_messages", st, "en")
         snap["decision"] = {"act": True}
@@ -1219,11 +1430,12 @@ class TestV056AuditFixes(unittest.TestCase):
             big = "H" * 10 + "M" * 5000 + "T" * 10
             out = mod._spill(snap_excl, "sid1", "secret_tool", big)
             self.assertEqual(out, big)                       # 原样返回
-            root = os.path.join(tmp, "paperhermes", "spill")
+            root = os.path.join(tmp, "paperhermes", mod._SPILL_DIR)
             self.assertFalse(os.path.isdir(root))            # 没建目录没落盘
-            # 正常外置：POSIX 下权限位创建即 0600（Windows ACL 走 icacls，见 README）
+            # 正常外置：创建时验证私有权限，再写正文。
             snap = {"settings": {"spill_head_chars": 10, "spill_tail_chars": 10},
                     "spill_seq": 0}
+            os.makedirs(mod._freeze_store().root, exist_ok=True)
             rendered = mod._spill(snap, "sid1", "web_extract", big)
             self.assertIn("外置", rendered)
             files = [os.path.join(dp, f) for dp, _d, fs in os.walk(root) for f in fs]
@@ -1241,85 +1453,33 @@ class TestV056AuditFixes(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_broken_freeze_table_true_bypass_no_rebuild(self):
-        # 急停真旁路：坏全表置位后不再写（旧版整表写回会顺手重建坏表）、不再读出新形态
-        tmp = tempfile.mkdtemp(prefix="ph_bypass_")
-        old_home = os.environ.get("HERMES_HOME")
-        os.environ["HERMES_HOME"] = tmp
-        old_state = (dict(mod._snapshots), set(mod._snapshot_bad), mod._freezes_loaded,
-                     mod._freezes_bypass)
-        try:
-            fz = os.path.join(tmp, "paperhermes", "session_freezes.json")
-            os.makedirs(os.path.dirname(fz), exist_ok=True)
-            with open(fz, "w", encoding="utf-8") as f:
-                f.write("{ this is not json")
-            mod._snapshots = {}
-            mod._snapshot_bad = set()
-            mod._freezes_loaded = False
-            mod._freezes_bypass = False
-            mod._load_freezes()
-            self.assertTrue(mod._freezes_bypass)
-            # 不再读：_handle_request 直接旁路（无 ctx 也不该被触碰——旁路在其之前返回）
-            req = {"messages": [{"role": "user", "content": "hi"}],
-                   "tools": [{"name": "web_search", "description": "d",
-                              "input_schema": {}}]}
-            res, counts, action = mod._handle_request(req, None, "anthropic_messages",
-                                                      "sb1", "gpt-4o")
-            self.assertIsNone(res)
-            self.assertEqual(action, "freezes-bypass")
-            # 不再写：persist 拒写且坏表字节不变
-            mod._snapshots["sb1"] = {"session_id": "sb1", "decision": {"act": True}}
-            self.assertFalse(mod._persist_freezes("sb1"))
-            with open(fz, encoding="utf-8") as f:
-                self.assertEqual(f.read(), "{ this is not json")
-        finally:
-            mod._snapshots, mod._snapshot_bad = old_state[0], old_state[1]
-            mod._freezes_loaded, mod._freezes_bypass = old_state[2], old_state[3]
-            if old_home is None:
-                os.environ.pop("HERMES_HOME", None)
-            else:
-                os.environ["HERMES_HOME"] = old_home
-            import shutil
-            shutil.rmtree(tmp, ignore_errors=True)
+        with tempfile.TemporaryDirectory(prefix="ph_bypass_") as tmp, patch.object(mod, "_home", return_value=tmp):
+            store = mod._freeze_store()
+            legacy = store.root / "session_freezes.json"
+            store.root.mkdir()
+            before = b"{ this is not json"
+            legacy.write_bytes(before)
+            req = {"system": "System."}
+            self.assertEqual(mod._handle_request(req, None, "anthropic_messages", "sb1", "gpt-4o"),
+                             (None, {}, "freezes-bypass"))
+            self.assertIn("拒绝", mod._rearm(None, "sb1"))
+            self.assertIn("未能持久化", mod._meltdown(None, "sb1"))
+            self.assertEqual(legacy.read_bytes(), before)
+            self.assertFalse((store.root / "session_freezes.sqlite3").exists())
 
     def test_transactional_persist_keeps_other_sessions(self):
-        # 按会话事务化：本进程没有别会话的条目，写回不得把它从盘上抹掉（旧版整表替换会）
-        tmp = tempfile.mkdtemp(prefix="ph_txn_")
-        old_home = os.environ.get("HERMES_HOME")
-        os.environ["HERMES_HOME"] = tmp
-        old_state = (dict(mod._snapshots), set(mod._snapshot_bad), mod._freezes_loaded,
-                     mod._freezes_bypass)
-        try:
-            other = {"session_id": "other", "decision": {"act": True}, "melted": False,
-                     "committed": True}
-            path = mod._freezes_path()
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump({"version": engine.SNAPSHOT_VERSION, "sessions":
-                           {"other": other}}, f, ensure_ascii=False)
-            mod._snapshots = {"mine": {"session_id": "mine", "decision": {"act": False},
-                                       "melted": False, "committed": False}}
-            mod._freezes_loaded = True
-            mod._freezes_bypass = False
-            self.assertTrue(mod._persist_freezes("mine"))
-            with open(path, encoding="utf-8") as f:
-                sessions = json.load(f)["sessions"]
-            self.assertIn("other", sessions)     # 别进程/别会话条目保留
-            self.assertIn("mine", sessions)
-            # 再删本会话（rearm 场景），other 仍在
-            mod._snapshots = {}
-            self.assertTrue(mod._persist_freezes("mine"))
-            with open(path, encoding="utf-8") as f:
-                sessions = json.load(f)["sessions"]
-            self.assertIn("other", sessions)
-            self.assertNotIn("mine", sessions)
-        finally:
-            mod._snapshots, mod._snapshot_bad = old_state[0], old_state[1]
-            mod._freezes_loaded, mod._freezes_bypass = old_state[2], old_state[3]
-            if old_home is None:
-                os.environ.pop("HERMES_HOME", None)
-            else:
-                os.environ["HERMES_HOME"] = old_home
-            import shutil
-            shutil.rmtree(tmp, ignore_errors=True)
+        with tempfile.TemporaryDirectory(prefix="ph_txn_") as tmp, patch.object(mod, "_home", return_value=tmp):
+            store = mod._freeze_store()
+            other = {"session_id": "other", "decision": {"act": True}, "committed": True}
+            store.root.mkdir()
+            legacy = store.root / "session_freezes.json"
+            before = json.dumps({"sessions": {"other": other}}).encode()
+            legacy.write_bytes(before)
+            self.assertEqual(store.save_if_missing("mine", {"session_id": "mine", "decision": {}})[0], "ok")
+            self.assertTrue(store.rearm("mine"))
+            self.assertEqual(store.lookup("mine"), ("missing", None))
+            self.assertEqual(store.lookup("other"), ("ok", other))
+            self.assertEqual(legacy.read_bytes(), before)
 
 
 class TestV055Cli(WiringBase):

@@ -183,17 +183,25 @@ def _backend_is_local_for(keys) -> bool:
     """审计修复 (b) 2026-11-29：所有写入口共享的**按会话**本地后端判断。
     一个 gateway 进程多路复用多种 profile/后端（会话后端≠进程后端）时，进程级
     TERMINAL_ENV 会误报 local，把宿主路径钉进 ssh/docker 会话（terminal_tool
-    消毒或 exit 126/125，钉了必错）。优先解析会话所绑 profile 的后端；
-    tui_gateway 不在（纯 CLI 进程）时才退回进程后端。"""
-    be = _profile_backend(_keys_profile_home(keys))
-    if be:
-        return be == "local"
-    return _launch_backend() in ("", "local")
-
-
-def _launch_backend_is_local() -> bool:
-    """on_session_start 的起点闸门：会话记录可能尚未注册（钩子跑在宿主之前），
-    此时只有进程后端可用；随后 _apply 会按解析到的会话键复核并让位。"""
+    消毒或 exit 126/125，钉了必错）。判定阶梯：查到会话绑定的 profile_home 就按
+    该 profile 的后端裁定（绝不回退启动进程）；无记录但当前按轮 terminal scope
+    在位（cron/worker）按 scope 策略；都没有（纯 CLI）才看进程后端。"""
+    profile_home = _keys_profile_home(keys)
+    if profile_home:
+        # 发现绑定 → 按 profile 裁定，不回退启动后端/进程 env（多路复用 gateway 里
+        # 启动 profile 的后端与这个会话无关，退回去就是串线）。解析失败按非 local。
+        return _profile_backend(profile_home) == "local"
+    try:
+        from tools.terminal_scope import enforce_no_refusal, get_terminal_scope
+        scope = get_terminal_scope()
+        if scope is not None:
+            # 无活会话记录但在按轮 scope 内（cron/worker 等）：scope 即权威策略。
+            enforce_no_refusal()
+            return str(scope.get("TERMINAL_ENV") or "local").strip().lower() == "local"
+    except ImportError:
+        pass  # 老宿主没有按轮捕获的 terminal policy。
+    except Exception:  # noqa: BLE001 - 不可读的当前 policy 按非 local
+        return False
     return _launch_backend() in ("", "local")
 
 
@@ -421,10 +429,10 @@ def _apply(keys, cwd: Path, force: bool = False) -> Optional[str]:
     keys = {str(k) for k in keys if str(k or "").strip()}
     if not keys:
         return None
-    if not cwd.is_dir():
-        return f"目标目录不存在或已失效 → {cwd}"
     if not _backend_is_local_for(keys):
         return "该会话绑定非 local 终端后端（宿主路径在远端不存在），不钉目录"
+    if not cwd.is_dir():
+        return f"目标目录不存在或已失效 → {cwd}"
     target = str(cwd)
     from tools.terminal_tool import record_session_cwd, resolve_task_overrides
 
@@ -510,17 +518,16 @@ def _make_on_session_start(ctx: Any) -> Callable[..., None]:
             # 审计修复 (a)：默认值只在会话尚无显式目录时生效。会话已有宿主登记的
             # explicit_cwd（桌面挑选/恢复的工作区）或已记录的换目录状态 → 让位，
             # 起点钉值不得压过用户/宿主已定的目录。
-            if not _launch_backend_is_local():
-                return  # 进程后端非 local：宿主路径注进去只会触发消毒/报错，不干预
-                        # （会话级复核在 _apply 里，按解析到的键再判一次）
+            # terminal 有两条消费键：_plan_execution 用 task_id、_resolve_command_cwd
+            # 用审批 contextvar（terminal_tool.py:1229 → v0.23.1 :1528-1530）。轮内两者
+            # 通常同源，但不赌——都钉。
+            keys = {_session_key(task_id or session_id), task_id, session_id} - {""}
+            if not _backend_is_local_for(keys):
+                return  # 先按活会话/当前 policy 查后端，再解析本地目录。
             surface = _surface(platform)
             target = _surface_default_dir(ctx, surface)
             if target is None:
                 return  # 该表面未配置/配置无效：不干预
-            # terminal 有两条消费键：_plan_execution 用 task_id、_resolve_command_cwd
-            # 用审批 contextvar（terminal_tool.py:1229 → v0.23.1 :1528-1530）。轮内两者
-            # 通常同源，但不赌——都钉。
-            keys = {_session_key(session_id), str(task_id or session_id or "")}
             if any(_is_explicit_workspace(k) for k in keys):
                 logger.info("%s: session %s already owns an explicit workspace; default not applied",
                             PLUGIN_ID, sorted(keys))
@@ -645,11 +652,24 @@ def _make_pre_llm_call(ctx: Any) -> Callable[..., Any]:
                 # 那正是把用户合法 cd 改回初始值的提示词版本。
                 if not want or key in _released:
                     return None  # 本插件未接管（或已让位）该会话 → 无漂移可言
+            keys = {key, task_id} - {""}
+            if not _backend_is_local_for(keys) or any(_is_explicit_workspace(k) for k in keys):
+                return None
+            from tools.terminal_tool import get_session_cwd, resolve_task_overrides
+            for k in keys:
+                recorded = get_session_cwd(k)
+                override = resolve_task_overrides(k) or {}
+                override_cwd = override.get("cwd")
+                if not (recorded or override_cwd):
+                    return None  # 不能用 _pinned 内存替代宿主的实际目录载体
+                if any(cwd and not _same_cwd(cwd, want) for cwd in (recorded, override_cwd)):
+                    return None  # 宿主改绑/显式 cd/漂移尚未修复：此刻不能宣称生效
+            if not Path(want).is_dir():
+                return None
             from agent.runtime_cwd import resolve_agent_cwd
             prompt_cwd = resolve_agent_cwd()
             if not prompt_cwd or _same_cwd(prompt_cwd, want):
                 return None  # 通道已一致（核心版修复生效后此路静默直通）
-            key = _session_key(task_id)
             cur_len = len(conversation_history) if isinstance(conversation_history, list) else None
             with _pin_lock:
                 sig = _cwd_note_sent.get(key)
@@ -766,10 +786,12 @@ def _effective_cwd_report(key: str, surface: str) -> str:
 def _set_session_cwd(raw_path: str, task_id: str = "") -> str:
     if not raw_path.strip():
         return f"[{PLUGIN_ID}] 用法: /terminal-cwd <路径>（'.'=启动目录 {_LAUNCH_CWD}，'default'=清除钉值）"
+    key = _session_key(task_id)
+    if not _backend_is_local_for({key, task_id} - {""}):
+        return f"[{PLUGIN_ID}] 切换失败：该会话绑定非 local 终端后端，不钉宿主目录"
     p = _expand(raw_path)
     if p is None:
         return f"[{PLUGIN_ID}] 拒绝：目录不存在或无法解析 → {raw_path!r}（本工具不创建目录，请用真实存在的路径）"
-    key = _session_key(task_id)
     # 显式切换按用户意图执行（force：覆盖 cd 让位状态、清掉 pending 记账），
     # 拒写原因由 _apply 如实带回，不静默。
     err = _apply(key, p, force=True)

@@ -1,5 +1,5 @@
 /**
- * desktop-usage v0.5 — DSH-style usage board for Hermes Desktop.
+ * desktop-usage v0.5.2 — DSH-style usage board for Hermes Desktop.
  * The home board stays in the React-owned composer contribution and is
  * positioned above the composer only while the normal greeting is present.
  * Usage ranking keeps distinct routes and displays configured provider labels.
@@ -566,8 +566,11 @@ function ModelRow({ row, whole, max }) {
   const barPct = max > 0 ? Math.max(2, (row.tokens / max) * 100) : 0
   const provider = `(${row.provider || '未知来源'})`
   return jsxs('div', {
-    className: 'flex min-w-0 items-center',
+    className: 'flex min-w-0 cursor-pointer items-center',
+    'data-usage-model': row.model,
     style: { gap: 10, padding: '5px 0' },
+    title: '点击在下方点云中定位该模型（斩杀区/被斩杀区）',
+    onClick: () => clickRankingModel(row.model),
     children: [
       jsx('div', {
         className: 'flex shrink-0 items-center justify-center rounded-full',
@@ -1021,7 +1024,10 @@ function loadLeaderboards(force) {
   // Data is global, but scope discipline matches the report store: a
   // connection/profile switch revalidates against the new gateway.
   const key = currentReportKey()
-  if (activeLeaderboards?.key !== key) activeLeaderboards = { key, snap: EMPTY_LEADERBOARDS, pending: false }
+  if (activeLeaderboards?.key !== key) {
+    activeLeaderboards = { key, snap: EMPTY_LEADERBOARDS, pending: false }
+    setLbSelection(null)
+  }
   const entry = activeLeaderboards
   const previous = entry.snap
   const age = Date.now() - previous.updatedAt
@@ -1047,6 +1053,9 @@ async function fetchLeaderboards(ctx, entry, previous, force) {
     for (const fn of lbListeners) fn()
     return
   }
+  if (next.status === 'ready' && lbSelection.value && !selectedLbPoint(next.data, lbSelection.value)) {
+    setLbSelection(null)
+  }
   setLeaderboards(entry, next)
 }
 
@@ -1057,11 +1066,59 @@ function useLeaderboards() {
     return entry?.key === key ? entry.snap : EMPTY_LEADERBOARDS
   })
   useEffect(() => { loadLeaderboards(false) }, [key])
-  return snap
+  return { key, snap }
 }
 
 function refreshLeaderboards() {
   loadLeaderboards(true)
+}
+
+// v0.5.2 selection store: one source of truth shared by the scatter card, the
+// right-side list AND the usage ranking rows (module-level, no props drilling).
+const lbSelection = { value: null, listeners: new Set() }
+
+function setLbSelection(value) {
+  if (lbSelection.value === value) return
+  lbSelection.value = value
+  for (const fn of lbSelection.listeners) fn()
+}
+
+function lbPointIdentity(point) {
+  // pN is only unique in one response. Keep the exact board label (including
+  // version/effort), not the folded name used for fuzzy joins.
+  return JSON.stringify([point.arena ? 'arena' : 'aa', point.name, point.org])
+}
+
+function selectedLbPoint(data, selection) {
+  const matches = data?.points?.filter(p => lbPointIdentity(p) === selection.identity)
+  return matches?.length === 1 ? matches[0] : null
+}
+
+function toggleLbSelection(point, data) {
+  const entry = activeLeaderboards
+  if (entry?.key !== currentReportKey() || entry.snap.data !== data) return
+  const value = { scope: entry.key, identity: lbPointIdentity(point) }
+  if (!selectedLbPoint(data, value)) return
+  const previous = lbSelection.value
+  setLbSelection(previous?.scope === value.scope && previous.identity === value.identity ? null : value)
+}
+
+function subscribeLbSelection(fn) {
+  lbSelection.listeners.add(fn)
+  return () => lbSelection.listeners.delete(fn)
+}
+
+// A ranking row knows its raw local model name; find the point whose local
+// payload attached that exact raw name (backend echoes them in local.models).
+function clickRankingModel(name) {
+  const entry = activeLeaderboards
+  const data = entry?.key === currentReportKey() ? entry.snap.data : null
+  const point = data?.points?.find(p => Array.isArray(p.local?.models) && p.local.models.includes(name))
+  if (!point) {
+    host.notify?.({ kind: 'info', message: `${name} 不在榜单点云中（两源皆无分数）` })
+    return
+  }
+  toggleLbSelection(point, data)
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,6 +1163,7 @@ function lbTipText(p) {
   const localLine = loc
     ? `${fmtInt(loc.tokens)} tokens · ${fmtInt(loc.calls)} 次调用（${loc.match || '—'}）`
     : '—'
+  const configLine = p.config ? `${(p.config.providers || []).map(n => n || '未知线路').join(' · ')}（${p.config.match || '—'}）` : '—'
   const routes = loc && loc.routes?.length
     ? loc.routes.map(r => `${r.name || '未知来源'} ${fmtCompact(r.tokens)} tokens/${fmtInt(r.calls)}次`).join(' · ')
     : '—'
@@ -1117,6 +1175,7 @@ function lbTipText(p) {
     `blended：${blended} · task：${task}`,
     `榜单匹配：${p.match || '—'}`,
     `本机：${localLine}`,
+    `已配置：${configLine}`,
     `线路：${routes}`
   ].join('\n')
 }
@@ -1176,8 +1235,20 @@ function scatterLayout(points, source, cost) {
     } else {
       x = xFor(d.cost)
     }
-    placed.push({ ...d, x, y: yFor(d.score), lane: d.cost == null, weak: lbWeak(d.p), local: d.p.local != null })
+    placed.push({ ...d, x, y: yFor(d.score), lane: d.cost == null, weak: lbWeak(d.p), local: d.p.local != null, configured: d.p.config != null })
   }
+
+  // Pareto frontier (v0.5.2): among cost-carrying points, keep those not
+  // dominated by any cheaper-or-equal-cost point with a strictly higher score.
+  const pareto = placed
+    .filter(d => d.cost != null)
+    .sort((a, b) => a.cost - b.cost)
+    .filter((d, i, arr) => {
+      for (let j = 0; j < i; j += 1) {
+        if (arr[j].score >= d.score) return false
+      }
+      return true
+    })
 
   const yTicks = [0, 1, 2, 3].map(i => {
     const v = yMin + ((yMax - yMin) * i) / 3
@@ -1190,7 +1261,7 @@ function scatterLayout(points, source, cost) {
       xTicks.push({ v, x: xFor(v), label: `$${Number(v.toPrecision(3))}` })
     }
   }
-  return { placed, yTicks, xTicks, laneCount: lane.length, laneL, plotL, plotR, plotB, hasLane: lane.length > 0 }
+  return { placed, yTicks, xTicks, laneCount: lane.length, laneL, plotL, plotR, plotB, hasLane: lane.length > 0, pareto }
 }
 
 function attachScatterTipHandlers(wrapEl, tipEl) {
@@ -1255,22 +1326,40 @@ function LbPills({ options, value, onChange, attr }) {
 }
 
 function LeaderboardScatter() {
-  const snap = useLeaderboards()
+  const { key, snap } = useLeaderboards()
+  const selection = useSyncExternalStore(subscribeLbSelection, () => lbSelection.value)
   const [source, setSource] = useState('aa')
   const [cost, setCost] = useState('blended')
+  const [onlyLocal, setOnlyLocal] = useState(false)
+  const [query, setQuery] = useState('')
+  const [hover, setHover] = useState(null)
   const [wrapEl, setWrapEl] = useState(null)
   const [tipEl, setTipEl] = useState(null)
 
   const data = snap.data
+  const selectedKey = selection?.scope === key ? selectedLbPoint(data, selection)?.key : null
+  const hoverKey = hover?.data === data ? hover.key : null
   const refreshing = snap.status === 'loading' || snap.status === 'idle'
   const loading = !data && snap.status !== 'error'
   const failed = !data && snap.status === 'error'
   const unavailable = !!data && ((!data.arena && !data.aa) || !(data.points || []).length)
   const filtered = useMemo(() => {
     if (!data || unavailable) return []
-    return (data.points || []).filter(p => (source === 'arena' ? p.arena != null : p.aa != null && p.aa.index != null))
-  }, [data, source, unavailable])
+    return (data.points || []).filter(p => {
+      if (source === 'arena' ? p.arena == null : !(p.aa != null && p.aa.index != null)) return false
+      // 仅显示本机：本机用过 ∪ 本机已配置（v0.5.1）
+      if (onlyLocal && p.local == null && p.config == null) return false
+      return true
+    })
+  }, [data, source, unavailable, onlyLocal])
   const layout = useMemo(() => scatterLayout(filtered, source, cost), [filtered, source, cost])
+  const rows = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return filtered
+      .map(p => ({ p, score: source === 'arena' ? p.arena?.rating : p.aa?.index }))
+      .sort((a, b) => (b.score ?? -Infinity) - (a.score ?? -Infinity) || a.p.name.localeCompare(b.p.name))
+      .filter(r => !q || r.p.name.toLowerCase().includes(q))
+  }, [filtered, source, query])
 
   useEffect(() => {
     if (!wrapEl || !tipEl || !layout) return
@@ -1278,7 +1367,35 @@ function LeaderboardScatter() {
     return attachScatterTipHandlers(wrapEl, tipEl)
   }, [wrapEl, tipEl, layout])
 
+  // List-row hover/focus drives the same single tooltip pill, positioned over
+  // the matching dot (SVG viewBox scales, so map through the rendered width).
+  useEffect(() => {
+    if (!wrapEl || !tipEl || !layout) return
+    if (!hoverKey) return
+    const d = layout.placed.find(x => x.p.key === hoverKey)
+    if (!d) return
+    const scale = wrapEl.getBoundingClientRect().width / LB_W
+    tipEl.textContent = lbTipText(d.p)
+    const cx = d.x * scale
+    const cy = d.y * scale
+    const tipW = tipEl.offsetWidth
+    const clampedX = Math.max(4, Math.min(cx - tipW / 2, wrapEl.clientWidth - tipW - 4))
+    tipEl.style.setProperty('--du-lb-tip-x', `${Math.round(clampedX)}px`)
+    tipEl.style.setProperty('--du-lb-tip-y', `${Math.round(Math.max(4, cy - tipEl.offsetHeight - 10))}px`)
+    tipEl.style.opacity = '1'
+  }, [hoverKey, layout, wrapEl, tipEl])
+
   const localCount = filtered.filter(p => p.local != null).length
+  const configuredCount = filtered.filter(p => p.config != null).length
+  const selectedDot = layout ? layout.placed.find(d => d.p.key === selectedKey) || null : null
+  // Killline semantics on the current plane: A kills B iff A.score > B.score
+  // AND A.cost < B.cost. Lane points (no cost) cannot be compared.
+  const killCount = selectedDot && selectedDot.cost != null
+    ? layout.placed.filter(d => d.cost != null && d.score < selectedDot.score && d.cost > selectedDot.cost).length
+    : 0
+  const deadCount = selectedDot && selectedDot.cost != null
+    ? layout.placed.filter(d => d.cost != null && d.score > selectedDot.score && d.cost < selectedDot.cost).length
+    : 0
   const weakCount = filtered.filter(lbWeak).length
   const laneCount = layout ? layout.laneCount : 0
   const staleNotes = []
@@ -1301,8 +1418,12 @@ function LeaderboardScatter() {
             }`
           }, 'dates'),
           jsx('span', {
-            children: `当前 ${filtered.length} 点 · 本机 ${localCount} · 弱匹配 ${weakCount} · 无成本泳道 ${laneCount}`
+            children: `当前 ${filtered.length} 点 · 本机 ${localCount} · 弱匹配 ${weakCount} · 无成本泳道 ${laneCount} · 已配置 ${configuredCount}`
           }, 'counts'),
+          jsx('span', {
+            'data-lb-legend': '',
+            children: '实心=本机用过 · 外圈=本机已配置 · 虚线=帕累托前沿 · 点列表/排行选中模型显示斩杀区（右下=被它斩杀，左上=斩杀它）'
+          }, 'legend'),
           data.stats
             ? jsx('span', {
                 children: `Arena ${fmtInt(data.stats.arenaCount)} 行 · AA ${fmtInt(data.stats.aaCount)} 模型 · 双源匹配 ${fmtInt(data.stats.joined)} · 本机 ${fmtInt(data.stats.localModels)}（匹配 ${fmtInt(data.stats.localMatched)} / 未匹配 ${fmtInt(data.stats.localUnmatched)}）`
@@ -1315,7 +1436,17 @@ function LeaderboardScatter() {
               style: { color: 'var(--ui-text-secondary)' },
               children: `⚠ 陈旧缓存（${n.label} 数据时点 ${lbEpoch(n.at)}）${n.errors.length ? ` · ${n.errors.slice(0, 2).join('；')}` : ''}`
             })
-          )
+          ),
+          selectedDot
+            ? jsx('span', {
+                key: 'selection',
+                'data-lb-selection-note': '',
+                style: { color: 'var(--ui-text-secondary)' },
+                children: selectedDot.cost != null
+                  ? `选中：${selectedDot.p.name} · 斩杀 ${killCount} · 被斩杀 ${deadCount}（无成本点不参与比较）`
+                  : `选中：${selectedDot.p.name}（无成本数据，不画斩杀区）`
+              })
+            : null
         ]
       })
     : null
@@ -1359,9 +1490,94 @@ function LeaderboardScatter() {
   } else {
     const axisColor = 'var(--ui-stroke-secondary)'
     const labelColor = 'var(--ui-text-tertiary)'
+    const listPanel = jsxs('div', {
+      'data-lb-list': '',
+      className: 'flex min-w-0 flex-col',
+      style: { flex: '1 1 190px', maxWidth: 300, gap: 6 },
+      children: [
+        jsx('input', {
+          'data-lb-search': '',
+          value: query,
+          onChange: e => setQuery(e.target.value),
+          placeholder: `搜索模型（${rows.length}/${filtered.length}）`,
+          className: 'rounded-md border px-2 py-1',
+          style: {
+            fontSize: 12,
+            borderColor: 'var(--ui-stroke-secondary)',
+            background: 'transparent',
+            color: 'var(--ui-text-primary, var(--foreground))'
+          }
+        }, 'search'),
+        jsxs('div', {
+          className: 'flex flex-col',
+          style: { overflowY: 'auto', maxHeight: 340, gap: 1 },
+          children: rows.length
+            ? rows.map(({ p, score }) =>
+                jsxs('button', {
+                  type: 'button',
+                  'data-lb-row': '',
+                  'data-model-key': p.key,
+                  'data-local': p.local != null ? '1' : undefined,
+                  'data-configured': p.config != null ? '1' : undefined,
+                  onPointerEnter: () => setHover({ data, key: p.key }),
+                  onPointerLeave: () => setHover(null),
+                  onFocus: () => setHover({ data, key: p.key }),
+                  onBlur: () => setHover(null),
+                  onClick: () => toggleLbSelection(p, data),
+                  className: 'flex items-center cursor-pointer rounded',
+                  style: {
+                    gap: 6,
+                    padding: '3px 4px',
+                    textAlign: 'left',
+                    fontSize: 11.5,
+                    background: p.key === hoverKey || p.key === selectedKey ? 'color-mix(in srgb, var(--foreground, currentColor) 9%, transparent)' : 'transparent',
+                    opacity: lbWeak(p) ? 0.55 : 1
+                  },
+                  children: [
+                    jsx('span', {
+                      style: {
+                        width: 7,
+                        height: 7,
+                        borderRadius: '50%',
+                        flexShrink: 0,
+                        background: p.local != null ? modelColor(p.name) : 'transparent',
+                        border: `1.5px solid ${p.local != null ? 'var(--ui-accent)' : modelColor(p.name)}`,
+                        outline: p.config != null ? '1px solid var(--ui-accent)' : 'none',
+                        outlineOffset: 1.5
+                      }
+                    }, 'swatch'),
+                    jsx('span', {
+                      className: 'truncate',
+                      style: { flex: 1, minWidth: 0, color: 'var(--ui-text-secondary)' },
+                      title: p.name,
+                      children: p.name
+                    }, 'name'),
+                    jsx('span', {
+                      className: 'tabular-nums',
+                      style: { flexShrink: 0, color: 'var(--ui-text-tertiary)', fontSize: 11 },
+                      children: source === 'arena' ? Number(score).toFixed(1) : String(score)
+                    }, 'score')
+                  ]
+                }, p.key)
+              )
+            : [jsx('div', {
+                key: 'empty',
+                role: 'status',
+                style: { fontSize: 11.5, color: 'var(--ui-text-tertiary)', padding: '6px 2px' },
+                children: filtered.length ? '没有匹配搜索的模型' : '当前筛选下没有模型（试试关闭「仅显示本机」或切换纵轴源）'
+              })]
+        }, 'rows')
+      ]
+    })
     body = jsxs('div', {
-      ref: setWrapEl,
-      className: 'relative',
+      className: 'flex',
+      style: { gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' },
+      children: [
+        jsxs('div', {
+          key: 'chart',
+          ref: setWrapEl,
+          className: 'relative',
+          style: { flex: '3 1 420px', minWidth: 0 },
       children: [
         jsxs('svg', {
           viewBox: `0 0 ${LB_W} ${LB_H}`,
@@ -1439,23 +1655,131 @@ function LeaderboardScatter() {
                   ]
                 })
               : null,
-            ...layout.placed.map(d =>
-              jsx('circle', {
+            layout.pareto.length > 1
+              ? jsx('polyline', {
+                  key: 'pareto',
+                  'data-lb-pareto': '',
+                  'data-lb-pareto-count': String(layout.pareto.length),
+                  points: layout.pareto.map(d => `${d.x},${d.y}`).join(' '),
+                  fill: 'none',
+                  stroke: 'var(--ui-accent)',
+                  strokeWidth: 1.2,
+                  strokeDasharray: '6 4',
+                  opacity: 0.55
+                })
+              : null,
+            selectedDot && selectedDot.cost != null
+              ? jsxs('g', {
+                  key: 'zones',
+                  children: [
+                    jsxs('g', {
+                      'data-lb-deadzone': '',
+                      'data-count': String(deadCount),
+                      children: [
+                        jsx('rect', {
+                          x: layout.plotL,
+                          y: LB_PAD_T,
+                          width: Math.max(0, selectedDot.x - layout.plotL),
+                          height: Math.max(0, selectedDot.y - LB_PAD_T),
+                          fill: 'color-mix(in srgb, var(--foreground, currentColor) 6%, transparent)',
+                          stroke: 'none'
+                        }),
+                        jsx('text', {
+                          x: layout.plotL + 8,
+                          y: LB_PAD_T + 14,
+                          fontSize: 10,
+                          fill: labelColor,
+                          children: `被斩杀区（${deadCount}）`
+                        })
+                      ]
+                    }),
+                    jsxs('g', {
+                      'data-lb-killzone': '',
+                      'data-count': String(killCount),
+                      children: [
+                        jsx('rect', {
+                          x: selectedDot.x,
+                          y: selectedDot.y,
+                          width: Math.max(0, layout.plotR - selectedDot.x),
+                          height: Math.max(0, layout.plotB - selectedDot.y),
+                          fill: 'color-mix(in srgb, var(--ui-accent) 9%, transparent)',
+                          stroke: 'none'
+                        }),
+                        jsx('text', {
+                          x: selectedDot.x + 8,
+                          y: Math.min(layout.plotB - 8, selectedDot.y + 16),
+                          fontSize: 10,
+                          fill: labelColor,
+                          children: `斩杀区（${killCount}）`
+                        })
+                      ]
+                    }),
+                    jsx('line', {
+                      'data-lb-guide': '',
+                      x1: LB_AXIS_L,
+                      y1: selectedDot.y,
+                      x2: selectedDot.x,
+                      y2: selectedDot.y,
+                      stroke: 'var(--ui-accent)',
+                      strokeWidth: 1,
+                      strokeDasharray: '3 3',
+                      opacity: 0.5
+                    }),
+                    jsx('line', {
+                      'data-lb-guide': '',
+                      x1: selectedDot.x,
+                      y1: selectedDot.y,
+                      x2: selectedDot.x,
+                      y2: layout.plotB,
+                      stroke: 'var(--ui-accent)',
+                      strokeWidth: 1,
+                      strokeDasharray: '3 3',
+                      opacity: 0.5
+                    })
+                  ]
+                })
+              : null,
+            ...layout.placed.map(d => {
+              const active = d.p.key === hoverKey || d.p.key === selectedKey
+              const selected = d.p.key === selectedKey
+              const dimmed = !!query.trim() && !d.p.name.toLowerCase().includes(query.trim().toLowerCase()) && !active
+              return jsxs('g', {
                 key: d.p.key,
-                'data-model-key': d.p.key,
-                'data-local': d.local ? '1' : undefined,
-                'data-weak': d.weak ? '1' : undefined,
-                'data-lb-nocost': d.lane ? '1' : undefined,
-                'data-du-lb-tip': lbTipText(d.p),
-                cx: d.x,
-                cy: d.y,
-                r: 5.5,
-                fill: d.local ? modelColor(d.p.name) : 'transparent',
-                stroke: d.local ? 'var(--ui-accent)' : modelColor(d.p.name),
-                strokeWidth: d.local ? 2 : 1.5,
-                opacity: d.weak ? 0.45 : d.local ? 1 : 0.75
+                children: [
+                  d.configured
+                    ? jsx('circle', {
+                        'data-config-ring': '1',
+                        'data-ring-for': d.p.key,
+                        cx: d.x,
+                        cy: d.y,
+                        r: active ? 8.5 : 6,
+                        fill: 'none',
+                        stroke: 'var(--ui-accent)',
+                        strokeWidth: 1,
+                        opacity: dimmed ? 0.08 : active ? 1 : 0.8
+                      }, 'ring')
+                    : null,
+                  jsx('circle', {
+                    'data-model-key': d.p.key,
+                    'data-local': d.local ? '1' : undefined,
+                    'data-configured': d.configured ? '1' : undefined,
+                    'data-weak': d.weak ? '1' : undefined,
+                    'data-lb-nocost': d.lane ? '1' : undefined,
+                    'data-lb-active': active ? '1' : undefined,
+                    'data-lb-selected': selected ? '1' : undefined,
+                    'data-lb-dim': dimmed ? '1' : undefined,
+                    'data-du-lb-tip': lbTipText(d.p),
+                    cx: d.x,
+                    cy: d.y,
+                    r: active ? 6 : 3.5,
+                    fill: d.local ? modelColor(d.p.name) : 'transparent',
+                    stroke: d.local ? 'var(--ui-accent)' : modelColor(d.p.name),
+                    strokeWidth: active ? 2.5 : d.local ? 1.8 : 1.2,
+                    opacity: dimmed ? 0.08 : d.weak ? 0.45 : d.local ? 1 : 0.75
+                  }, 'dot')
+                ]
               })
-            )
+            })
           ]
         }),
         jsx('div', {
@@ -1475,6 +1799,9 @@ function LeaderboardScatter() {
           },
           children: ''
         })
+          ]
+        }),
+        listPanel
       ]
     })
   }
@@ -1515,6 +1842,21 @@ function LeaderboardScatter() {
                 options: [['blended', '$/1M tokens'], ['task', 'USD/任务']],
                 value: cost,
                 onChange: setCost
+              }),
+              jsx('button', {
+                key: 'onlylocal',
+                type: 'button',
+                'data-lb-only-local': onlyLocal ? '1' : '0',
+                'aria-pressed': onlyLocal,
+                onClick: () => setOnlyLocal(v => !v),
+                className: 'cursor-pointer rounded-md border px-2.5 py-0.5',
+                style: {
+                  fontSize: 12,
+                  borderColor: onlyLocal ? 'var(--ui-accent)' : 'var(--ui-stroke-secondary)',
+                  color: onlyLocal ? 'var(--ui-accent)' : 'var(--ui-text-tertiary)',
+                  background: onlyLocal ? 'color-mix(in srgb, var(--ui-accent) 10%, transparent)' : 'transparent'
+                },
+                children: '仅显示本机'
               }),
               jsx('button', {
                 key: 'refresh',
@@ -1559,6 +1901,9 @@ export default {
     ctxRef = ctx
     ctxAddListener =
       typeof ctx.addEventListener === 'function' ? (t, ev, fn) => ctx.addEventListener(t, ev, fn) : null
+    const offLbScope = subscribeReportScope(() => {
+      if (lbSelection.value && lbSelection.value.scope !== currentReportKey()) setLbSelection(null)
+    })
 
     ctx.register({
       id: 'page',
@@ -1581,10 +1926,13 @@ export default {
     })
 
     ctx.onDispose(() => {
+      offLbScope()
       ctxRef = null
       ctxAddListener = null
       activeReport = null
       activeLeaderboards = null
+      setLbSelection(null)
+      lbSelection.listeners.clear()
     })
   }
 }

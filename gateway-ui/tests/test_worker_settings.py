@@ -42,21 +42,33 @@ R = []
 def ck(name, ok):
     R.append((name, bool(ok)))
 
-# ============ request_setting：写请求文件 + 乐观更新 ============
+# ============ request_setting：outbox 单飞握手 + 乐观更新 ============
+def settle(rid, key, value):
+    """模拟宿主回执（新协议：回执匹配队头才推进下一条）。"""
+    (BUS / "settings_ack.json").write_text(json.dumps(
+        {"id": rid, "ok": True, "key": key, "value": value, "error": "",
+         "ts": time.time()}), encoding="utf-8")
+    time.sleep(0.01)
+    wk.SETTINGS["ack_sig"] = None      # 强制跨 mtime tick 也重读
+    wk.read_ack()
+
 rid = wk.request_setting("pet.scale", 1.0, source="settings")
 req = json.loads((BUS / "settings_req.json").read_text(encoding="utf-8"))
 ck("req file written", req["id"] == rid and req["key"] == "pet.scale" and req["value"] == 1.0)
 ck("req source carried", req["source"] == "settings")
-ck("req id is hex8", len(rid) == 8)
+ck("req id is a full hex UUID", len(rid) == 32 and int(rid, 16) >= 0)
+ck("req queued inflight", wk.SETTINGS["inflight"] == rid)
 ck("optimistic pet cfg updated", wk.PET["cfg"]["scale"] == 1.0)
 ck("pending recorded", rid in wk.SETTINGS["pending"])
+ck("outbox tracks request", len(wk.SETTINGS["outbox"]) == 1)
 ck("NO pet_cfg.json written (retired)", not (BUS / "pet_cfg.json").exists())
-
+settle(rid, "pet.scale", 1.0)
 # 顶层键请求不乐观改 pet cfg
 rid2 = wk.request_setting("tray_enabled", False, source="settings")
 req2 = json.loads((BUS / "settings_req.json").read_text(encoding="utf-8"))
 ck("top key request written", req2["key"] == "tray_enabled" and req2["value"] is False)
 ck("top key does not touch pet cfg", "tray_enabled" not in wk.PET["cfg"])
+settle(rid2, "tray_enabled", False)
 
 # ============ set_pet_cfg 改道 → request_setting ============
 rid3 = wk.set_pet_cfg("roam", False)
@@ -71,7 +83,8 @@ ck("set_pet_cfg returns rid", rid3 == req3["id"])
     encoding="utf-8")
 wk.read_ack()
 ck("ack ok clears pending", rid not in wk.SETTINGS["pending"])
-ck("last_ack stored for UI", (wk.SETTINGS["last_ack"] or {}).get("id") == rid)
+ck("stray ack leaves last matched result in place",
+   (wk.SETTINGS["last_ack"] or {}).get("id") == rid2)
 # mtime 不变 → 不重复处理
 wk.read_ack()
 ck("ack mtime dedup (no reprocess)", True)

@@ -257,8 +257,8 @@ README 必含一张**逐选项四列表**，每个 settings 键一行：**改什
 | `strip_terminal_progress_noise` | bool | false | M5b：去 ANSI、进度条中间帧与连续重复行。 |
 | `spill_large_tool_results` | bool | false | M6：对超过阈值的非 terminal 结果做本地外置，保留头尾与读取路径。 |
 | `spill_min_chars` | int | `20000` | M6 触发阈值；须低于宿主 `tool_output.max_bytes`（默认 50000），否则永不触发。冻结后不可改。 |
-| `spill_head_chars` | int | `4000` | M6 头部保留字符数。 |
-| `spill_tail_chars` | int | `4000` | M6 尾部保留字符数。 |
+| `spill_head_chars` | int | `4000` | M6 头部保留字符数。0 为合法值（载荷不保留头部；不得回退默认、不得用 `text[-0:]` 内联整段）。v0.5.6 零值修复。 |
+| `spill_tail_chars` | int | `4000` | M6 尾部保留字符数。0 为合法值（同上）。 |
 | `spill_exclude_tools` | list[str] | `[]` | M6 按工具名排除；terminal 永远内建排除。 |
 | `fold_skills_trigger_only` | bool | false | M7：技能索引保留名字与触发句/首句，而非仅名字。依赖 `fold_skills_index=true`。 |
 | `use_compact_store` | bool | false | M8：工具描述改用辅助模型生成的忠实摘要（`hermes paperhermes compact-tools`）。缺失/过期的工具逐条退回首句折叠，不会让整轮折叠归零。 |
@@ -447,3 +447,42 @@ v0.4 基线由私有母版脱敏生成；v0.5 增量直接维护在这份公开�
 - 具体模型槽标识与账户相关 URL 片段（3.3 节）→ 仅保留已验证协议范围。
 - 个人账号有无、个人使用场景与「本机个人插件」表述（9.3/9.4/10 节）→ 中性的测试环境或产品定位描述。
 - v0.5 只使用 `$HERMES_HOME` 相对路径、协议名称与匿名测试编号，不包含本机绝对路径、个人配置、真实会话内容或 API 凭据。
+
+
+## v0.5.7 增量：审查后行为契约
+
+以下覆盖本文件旧版本的相关描述：
+
+- **会话边界**：无 `session_id` 旁路。中间件收到的 `model` 是本次有效线路，不是切换来源；模型、提供方、端点或协议不同就旁路且不覆盖主快照。手动换模型需新会话或确认 `rearm`。已急停时禁止 `rearm`；急停须持久化并被其他新版进程读取。
+- **Schema 与规则**：只遍历子 Schema，路径可无歧义编码。默认值、示例、枚举和其他实例数据不进入遍历。M1/M3 所识别的规则无法完整保留即不折；M8 的原文校验加逐条规则核验。旧方案不可盲目套用。无可用告知位置或会话内回读路径的工具不得折；完整工具目录不向模型提供作回读通道。
+- **结果**：M5a 只移除合法 JSON 的字符串外空白。M5b 只识别 `process_manage` 查询中的明确回车进度帧。M6 只在本机可确认可读且安全权限能在内容写入前设定时保存合格纯文本；保留原始 UTF-8 字节。结构化和失败结果交给宿主，避免丢失回执与 LCM 回读取证语义。遇同接缝竞争或安全条件未知时旁路。
+- **摘要库**：显式 CLI 才调用辅助模型；不另选默认模型重发。`--dry-run` 仍调用但不发布，`--only` 及部分失败均保留原有未替换条目。新方案按库签名刷新；冻结方案不读新库重新生成。会话工具原文收割由默认 `false` 的 `harvest_tool_originals` 控制。
+- **安全性与收益验收分开**：本地测试验证字节、状态和旁路。新版省量、技能召回及实际提供方缓存账不沿用旧版样本，需单独 A/B。旧的设置示例、0.5.5/0.5.6 运行结果与本增量冲突时不作为当前行为承诺。
+
+- **迁移与存储**：`session_freezes.json` 只读迁移到本机 `session_freezes.sqlite3`，按会话更新；急停标记独立保存。旧快照只用于保留状态，不再应用旧折叠。切换版本前停止同 profile 的所有旧进程；恢复时保留 SQLite、journal 和旧 JSON，并核对全部急停状态。M6 使用全新的 `spill-private/`，24 小时清理只处理本版认得的文件。
+
+## 后续方案：减少大结果进入上下文（2026-12-01 调研；当前实现见 v0.5.8 增量）
+
+基线是 v0.5.7。对外先给模型可恢复的短视图；完整原文不改。可回读只意味着证据还在，模型能否主动找回仍须 A/B 验证。
+
+### 优先：复用宿主现有工具
+
+- **外置结果按关键词定位。** M6 成功且本会话有 `search_files` 时，用回执给出的**单文件路径**搜关键词，拿到原文行号后用 `read_file` 分页。无命中、搜索不完整或要求全文时回退分页，禁止扩大到共享外置目录。隔离探针在本机宿主 `a428f5344f` 通过：129,625 B 的合成原文 → 8,325 B 预览 + 883 B 单文件搜索回复；预览之外的第 914 行可精确恢复。这个差额含已有 M6 的效果，不能归给搜索提示，也不等于 token 收益。v0.5.8 实现为独立默认关的 `spill_search_hint`，按下文行为契约执行；自动提示的增益要单独测定。来源：[Context Mode](https://github.com/mksglu/context-mode)。
+- **批量只读数据在模型外做筛选。** 用宿主已有、确实可用的 `execute_code` / 工具原生字段选择来计数、排序、抽取，返回必要字段、覆盖数、错误数和证据定位。单次小结果照常直读；不能把截断页当全量，要求全文、逐字或穷尽时必须补足。PaperHermes 不新增执行桥、不自动重写命令、不把写操作改成程序化批量。来源：[Anthropic Advanced Tool Use](https://www.anthropic.com/engineering/advanced-tool-use)、[Hermes Code Execution](https://hermes-agent.nousresearch.com/docs/user-guide/features/code-execution)。
+
+### 条件试验与交给宿主的功能
+
+- **终端精简输出**：优先选生产者自己的简洁档，且用户只要状态/计数；不静默过滤未知输出、告警、失败、唯一现场或审计记录。若试验命令专用过滤，必须保留原始产物、退出码和精确回读，单开关默认关。参考 [RTK](https://github.com/rtk-ai/rtk/blob/master/README.md)，不采用通用命令拦截。
+- **冷工具与重复回执**：冷工具由宿主 `tools.tool_search.defer` 与 PaperHermes M4 只读审计处理，`clarify` 等关键工具不做自动降档。宿主已有未变化文件读回执与相同调用/结果循环检测；暂不做插件级全局去重。来源：[Hermes Tool Search](https://hermes-agent.nousresearch.com/docs/user-guide/features/tool-search)。
+- **历史旧结果**：由当前上下文引擎处理，保留近期、失败、一次性证据和精确回读。PaperHermes 不逐请求裁历史，不把 LCM 原文降级成只能展开的预览。研究佐证：[The Complexity Trap](https://arxiv.org/abs/2508.21433)、[Anthropic Context Editing](https://anthropic.com/news/context-management)。
+- **不纳入**：逐词压系统规则、用户约束、代码或 Schema；固定比例切掉任意结果；把缓存命中折算为上下文缩短。守住已冻结的工具、系统前缀与急停契约。参考 [LLMLingua-2](https://aclanthology.org/2024.findings-acl.57/) 与 [OpenAI Prompt Caching](https://openai.com/index/api-prompt-caching/)。
+
+### 验收门
+
+分别比较「v0.5.7」「加关键词定位」「按需筛选」，禁止混算。用强弱模型各跑，覆盖中段唯一证据、相似数字、全文需求、多命中/零命中、失败/告警、过期/沙箱不可读、急停。成功/失败状态、逐字引用和数字不许错；累计输入（含回读、缓存读写分栏）、输出、额外往返、耗时和任务成功率一起结算。只测过字节或回读能力时，不能宣称模型效果已验。
+
+## v0.5.8 增量：单文件搜索提示
+
+- `spill_search_hint` 默认 `false`。仅本轮直接可见 `search_files` 和 `read_file`、且 M6 按现有安全门成功写出原文时，才在工具结果回执加一句提示。以冻结快照为准，旧快照缺键视为 `false`；无搜索工具仍沿用分页回执，无分页工具旁路 M6。保留既有急停、旁路和清理期限。
+- 提示使用回执已经给出的**单个文件路径**，不另开权限、不执行搜索、不扫目录。命中可按行回读，无命中、结果不全或要求全文时仍分页。提示按冻结语言选择，不改请求的 system/tools、历史或原文，保留每个原预览字符。新增文本令结果不再比原文短（字符数或 UTF-8 字节数）时，仍用原回执。
+- 只交付已验证的回读路径，不自动筛选、清除或改写证据。程序化只读筛选仍由任务显式选用，终端和历史行为不变。模型召回率、真实请求 token 与缓存账仍待 A/B。

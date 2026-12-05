@@ -4,11 +4,11 @@
 （hermes_cli.web_server）以 mock 顶替，不需要 Dashboard 服务在跑。
 
 覆盖：
-1. 无令牌回环来源 /export → 403（loopback 不再豁免）
-2. 带令牌 /export → 从假库导出 OpenAI messages[]
+1. 无令牌回环来源 /export → 403（loopback 不豁免；?token= 不再受接受）
+2. 带令牌 /export → OpenAI 重放只取 active 行、校验配对；archive 口径逐列保留原值
 3. 外层已认证主体（token_authenticated / native_http_principal）→ 放行
 4. _connect() 是真只读连接（file: URI + mode=ro，无 immutable）
-5. 列表/消息只读接口不受影响
+5. 消息浏览走宿主 DISPLAY 投影：撤回/model_only/压缩副本不重复夹带，血缘按压缩规则
 
 运行：python -m unittest discover -s tests -v （在插件根目录）
 """
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import os
 import shutil
 import sqlite3
@@ -74,17 +75,21 @@ def _make_fake_db(path: Path) -> None:
         "CREATE TABLE sessions (id TEXT PRIMARY KEY, display_name TEXT, title TEXT,"
         " model TEXT, source TEXT, profile_name TEXT, message_count INTEGER,"
         " tool_call_count INTEGER, started_at REAL, last_activity_at REAL,"
-        " archived INTEGER, system_prompt TEXT)"
+        " archived INTEGER, system_prompt TEXT, system_prompt_hash TEXT, tool_names TEXT,"
+        " parent_session_id TEXT, end_reason TEXT, model_config TEXT)"
     )
     con.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT,"
         " content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT,"
         " timestamp REAL, reasoning TEXT, reasoning_content TEXT, compacted INTEGER,"
-        " active INTEGER)"
+        " active INTEGER, display_kind TEXT, display_metadata TEXT, message_uid TEXT,"
+        " display_identity BLOB, display_order INTEGER, _compressed_summary INTEGER DEFAULT 0,"
+        " absorbed_message_uids TEXT, tool_call_uid TEXT, tool_call_uids TEXT)"
     )
+    con.execute("CREATE TABLE system_prompts (hash TEXT PRIMARY KEY, prompt TEXT)")
     con.execute(
         "INSERT INTO sessions VALUES ('s1','演示会话','演示会话','m1','cli','default',"
-        " 3, 1, 1700000000, 1700000100, 0, '你是助手。')"
+        " 3, 1, 1700000000, 1700000100, 0, '你是助手。',NULL,NULL,NULL,NULL,NULL)"
     )
     con.execute(
         "INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls,"
@@ -116,7 +121,7 @@ class AuditFixTests(unittest.TestCase):
     def setUp(self):
         # 假库建在 scratch 下自建目录（任务约束），不用系统临时目录
         _scratch = Path(r"D:\01-AI\Hermes-Agent\Data\cache\scratch")
-        base = _scratch if _scratch.is_dir() else Path(tempfile.gettempdir())
+        base = Path(os.environ.get("TMPDIR", _scratch))
         self.tmpdir = Path(tempfile.mkdtemp(prefix="atv-audit2026-", dir=base))
         self.addCleanup(self._drop_tmpdir)
         self.db = self.tmpdir / "state.db"
@@ -138,6 +143,25 @@ class AuditFixTests(unittest.TestCase):
 
     def _run(self, coro):
         return asyncio.run(coro)
+
+    def _write(self, sql, params=()):
+        con = sqlite3.connect(self.db)
+        try:
+            con.execute(sql, params)
+            con.commit()
+        finally:
+            con.close()
+
+    def _append(self, role, content, *, call_id=None, calls=None, active=1, compacted=0,
+                kind=None, metadata=None, summary=0, uid=None, timestamp=1700000020, session="s1"):
+        self._write("INSERT INTO messages (session_id, role, content, tool_call_id, tool_calls,"
+                    " active, compacted, display_kind, display_metadata, _compressed_summary, message_uid, timestamp)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (session, role, content, call_id, calls, active, compacted, kind, metadata, summary, uid, timestamp))
+
+    def _export(self, **kwargs):
+        req = _FakeRequest(headers={"X-Hermes-Session-Token": FAKE_TOKEN})
+        return self._run(plugin_api.export_messages("s1", req, **kwargs))
 
     # ------------------------------------------------------------------
     # 1) 无令牌回环 → 403
@@ -177,16 +201,102 @@ class AuditFixTests(unittest.TestCase):
         self.assertEqual(out["messages"][0]["content"], "你是助手。")
         asst = out["messages"][2]
         self.assertEqual(asst["tool_calls"][0]["function"]["name"], "lookup")
-        self.assertEqual(asst["reasoning_content"], "先想一下")
+        self.assertNotIn("reasoning_content", asst)
+        self.assertNotIn("name", out["messages"][3])
         self.assertEqual(out["meta"]["message_count"], 4)
         self.assertEqual(out["meta"]["schema"], "openai-chat-completions-messages")
 
-    def test_export_with_bearer_and_query_token(self):
-        req = _FakeRequest(host="10.9.9.9", headers={"authorization": f"Bearer {FAKE_TOKEN}"})
-        self._run(plugin_api.export_messages("s1", req))  # 不抛即通过
+    def test_export_header_alternatives(self):
+        for headers in ({"authorization": f"Bearer {FAKE_TOKEN}"}, {"X-Hermes-Token": FAKE_TOKEN}):
+            req = _FakeRequest(host="10.9.9.9", headers=headers)
+            self.assertEqual(self._run(plugin_api.export_messages("s1", req))["meta"]["session_id"], "s1")
+
+    def test_query_token_alone_is_refused_before_read(self):
         req = _FakeRequest(host="10.9.9.9", token=FAKE_TOKEN)
-        out = self._run(plugin_api.export_messages("s1", req))
-        self.assertEqual(out["meta"]["session_id"], "s1")
+        with mock.patch.object(plugin_api, "_connect") as connect, self.assertRaises(HTTPException) as ctx:
+            self._run(plugin_api.export_messages("s1", req))
+        self.assertEqual(ctx.exception.status_code, 403)
+        connect.assert_not_called()
+
+    def test_replay_and_archive_have_distinct_content_and_visibility(self):
+        parts = [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "https://example.invalid/image"}}]
+        encoded = "\x00json:" + json.dumps(parts)
+        self._write("INSERT INTO system_prompts VALUES ('prompt-pin', 'Pinned prompt')")
+        self._write("UPDATE sessions SET system_prompt_hash = 'prompt-pin' WHERE id = 's1'")
+        self._append("assistant", "archived", active=0, compacted=1)
+        self._append("user", "rewound", active=0)
+        self._append("user", "display-only", kind="content_refused")
+        self._append("user", encoded)
+        self._append("user", "继续跑测试", kind="steer")
+        self._write("INSERT INTO messages (session_id, role, content, reasoning, active, compacted, timestamp)"
+                    " VALUES ('s1','assistant',NULL,'只想了一下',1,0,1700000030)")
+
+        replay = self._export()
+        self.assertEqual(replay["messages"][0]["content"], "Pinned prompt")
+        # steer persists the exact model-facing text, so it stays in the replay;
+        # the reasoning-only assistant row cannot be expressed in the chat
+        # schema — skipped, but counted in meta rather than silently lost.
+        self.assertEqual(replay["messages"][-1], {"role": "user", "content": "继续跑测试"})
+        self.assertEqual(replay["meta"]["skipped_reasoning_only_rows"], 1)
+        self.assertNotIn("rewound", str(replay))
+        self.assertNotIn("archived", str(replay))
+        self.assertNotIn("display-only", str(replay))
+
+        archive = self._export(format="archive")
+        self.assertNotIn("messages", archive)
+        self.assertEqual(archive["system_prompt"], "Pinned prompt")
+        self.assertEqual([row["content"] for row in archive["rows"][-6:]],
+                         ["archived", "rewound", "display-only", encoded, "继续跑测试", None])
+        self.assertEqual([(row["active"], row["compacted"]) for row in archive["rows"][-6:]],
+                         [(0, 1), (0, 0), (1, 0), (1, 0), (1, 0), (1, 0)])
+        self.assertEqual(archive["rows"][-1]["reasoning"], "只想了一下")
+        self.assertEqual(archive["rows"][1]["reasoning"], "先想一下")
+
+    def test_replay_validates_pairing_and_keeps_aliases_exact(self):
+        self._write("UPDATE messages SET tool_calls = ? WHERE id = 2", (json.dumps([
+            {"id": "item_1", "call_id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "other", "arguments": "{}"}},
+        ]),))
+        self._append("tool", "second result", call_id="call_2")
+        out = self._export()["messages"]
+        self.assertEqual([call["id"] for call in out[2]["tool_calls"]], ["item_1", "call_2"])
+        self.assertEqual([msg["tool_call_id"] for msg in out[3:]], ["item_1", "call_2"])
+
+    def test_replay_rejects_malformed_structures_and_incomplete_tool_rounds(self):
+        good_calls = '[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]'
+        for calls, tool_id, content in (
+            ("[null]", "call_1", "query"),
+            ('{"not":"an array"}', "call_1", "query"),
+            (good_calls.replace('"{}"', '{}'), "call_1", "query"),
+            (good_calls.replace('"{}"', '"bad json"'), "call_1", "query"),
+            (good_calls, "other_call", "query"),
+            (good_calls, None, "query"),
+            (good_calls, "call_1", '\x00json:[{"type":"text","text":1}]'),
+            (good_calls, "call_1", '\x00json:{"role":"assistant"}'),
+        ):
+            with self.subTest(calls=calls, tool_id=tool_id, content=content):
+                self._write("UPDATE messages SET content = ? WHERE id = 1", (content,))
+                self._write("UPDATE messages SET tool_calls = ? WHERE id = 2", (calls,))
+                self._write("UPDATE messages SET tool_call_id = ?, active = ? WHERE id = 3", (tool_id, int(tool_id is not None)))
+                with self.assertRaises(HTTPException) as ctx:
+                    self._export()
+                self.assertEqual(ctx.exception.status_code, 422)
+
+    def test_replay_rejects_duplicate_and_cross_turn_results(self):
+        self._append("tool", "duplicate", call_id="call_1")
+        self._write("UPDATE messages SET tool_calls = substr(tool_calls, 1, length(tool_calls)-1)"
+                    " || ', ' || substr(tool_calls, 2) WHERE id = 2")
+        with self.assertRaises(HTTPException) as ctx:
+            self._export()
+        self.assertEqual(ctx.exception.status_code, 422)
+        self._write("UPDATE messages SET tool_calls = substr(tool_calls, 1, instr(tool_calls, '}, ')) || ']' WHERE id = 2")
+        with self.assertRaises(HTTPException) as ctx:
+            self._export()
+        self.assertEqual(ctx.exception.status_code, 422)
+        self._write("UPDATE messages SET role='user', content='interruption', tool_call_id=NULL WHERE id=3")
+        with self.assertRaises(HTTPException) as ctx:
+            self._export()
+        self.assertEqual(ctx.exception.status_code, 422)
 
     def test_export_unknown_session_404_after_auth(self):
         req = _FakeRequest(host="127.0.0.1",
@@ -271,9 +381,36 @@ class AuditFixTests(unittest.TestCase):
         self.assertEqual(out["sessions"][0]["id"], "s1")
         msgs = self._run(plugin_api.session_messages(
             "s1", limit=300, offset=0, order="latest"))
-        self.assertEqual(msgs["count"], 4)
+        self.assertEqual(msgs["count"], 3)
         self.assertEqual([m["role"] for m in msgs["messages"]],
-                         ["user", "assistant", "tool", "session_meta"])
+                         ["user", "assistant", "tool"])
+
+    def test_display_uses_host_visibility_dedupe_and_compaction_projection(self):
+        self._append("user", "carried", active=0, compacted=1, uid="copy")
+        self._append("assistant", "historic", active=0, compacted=1, timestamp=1700000021)
+        self._append("user", "carried", uid="copy")
+        self._append("user", "rewound", active=0)
+        self._append("user", "model-only", metadata='{"model_only": true}')
+        self._append("user", "[CONTEXT SUMMARY]\nprivate handoff", kind="hidden", summary=1)
+        self._append("user", '\x00json:[{"type":"text","text":"structured"}]')
+
+        def page(order, limit, offset=0):
+            result = self._run(plugin_api.session_messages("s1", order=order, limit=limit, offset=offset))
+            return [m["content"] for m in result["messages"]]
+
+        self.assertEqual(page("oldest", 100), ["你好", "正在查", "42", "carried", "historic",
+                                               [{"type": "text", "text": "structured"}]])
+        self.assertEqual(page("latest", 2, 1), ["carried", "historic"])
+
+    def test_display_uses_verified_compression_lineage_not_raw_parentage(self):
+        self._write("UPDATE sessions SET end_reason = 'compression' WHERE id = 's1'")
+        self._write("INSERT INTO sessions (id, source, parent_session_id, started_at) VALUES ('tip','cli','s1',1)")
+        self._append("user", "tip turn", session="tip")
+        result = self._run(plugin_api.session_messages("tip", limit=100, offset=0, order="oldest"))
+        self.assertEqual([m["content"] for m in result["messages"]], ["你好", "正在查", "42", "tip turn"])
+        self._write("UPDATE sessions SET end_reason = 'branched' WHERE id = 's1'")
+        result = self._run(plugin_api.session_messages("tip", limit=100, offset=0, order="oldest"))
+        self.assertEqual([m["content"] for m in result["messages"]], ["tip turn"])
 
 
 if __name__ == "__main__":

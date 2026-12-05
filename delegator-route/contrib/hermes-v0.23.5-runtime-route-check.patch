@@ -1,0 +1,371 @@
+--- a/agent/delegation_provider.py
++++ b/agent/delegation_provider.py
+@@ -35,7 +35,8 @@
+ from __future__ import annotations
+ 
+ import abc
+-from typing import Any, Mapping
++from dataclasses import dataclass, field
++from typing import Any, Callable, Mapping
+ 
+ from agent.provider_base import ProviderBase
+ 
+@@ -57,6 +58,18 @@
+ class DelegationRouteError(ValueError):
+     """Raised by :meth:`DelegationProvider.route_task` to refuse a task; the message becomes the
+     ``delegate_task`` tool error the model reads, so phrase it as an instruction."""
++
++
++@dataclass(frozen=True)
++class RuntimeRoutePlan:
++    """Ephemeral check for the named-provider resolver. Never stored on a task or sent to a child.
++
++    `identity` partitions the per-batch route cache by the expected route, not by callback instance.
++    `validate` gets a read-only view of provider, base_url, api_mode, and whether a command exists.
++    """
++
++    identity: str = field(repr=False)
++    validate: Callable[[Mapping[str, Any]], None] = field(repr=False)
+ 
+ 
+ class DelegationProvider(ProviderBase):
+@@ -107,6 +120,17 @@
+         as :meth:`task_parameters`)."""
+         return ""
+ 
++    def runtime_route_plan(self, task: Mapping[str, Any], config: Mapping[str, Any]
++                           ) -> tuple[dict[str, Any], RuntimeRoutePlan | None]:
++        """Return the route and, optionally, a check on the actual runtime before building the child.
++
++        Backends requiring a check can override this entry point to derive the route and its check
++        from the same config snapshot. A check is supported only on the named-provider resolver path
++        for in-process plugins; hosted plugins continue to use the plain-data `route_task` contract.
++        Refuse with `DelegationRouteError`.
++        """
++        return self.route_task(task, config), None
++
+     @abc.abstractmethod
+     def route_task(self, task: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
+         """Return the route for one task (vocabulary in the module docstring).
+--- a/tools/delegate_tool_config.py
++++ b/tools/delegate_tool_config.py
+@@ -6,7 +6,8 @@
+ import os
+ from contextlib import contextmanager
+ from contextvars import ContextVar
+-from typing import Any, Dict, Iterator, List, NamedTuple, Optional
++from types import MappingProxyType
++from typing import Any, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional
+ from utils import base_url_hostname, is_truthy_value
+ from hermes_cli.fallback_config import scoped_fallback_chain
+ 
+@@ -428,7 +429,8 @@
+         _merge_request_overrides(request_overrides, explicit_request_overrides),
+     )
+ 
+-def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None) -> dict:
++def _runtime_provider_credentials(v: dict, explicit_request_overrides, explicit_base_url: Optional[str] = None, *,
++                                  validate_runtime: Optional[Callable[[Mapping[str, Any]], None]] = None) -> dict:
+     """``delegation.provider`` branch: full bundle via the runtime provider system. ``explicit_base_url`` is handed
+     to the resolver the way the main agent hands it ``model.base_url``: the provider keeps its own key on it."""
+     configured_provider = v["provider"]
+@@ -437,12 +439,35 @@
+         endpoint = {"explicit_base_url": explicit_base_url} if explicit_base_url else {}
+         runtime = resolve_runtime_provider(requested=configured_provider, target_model=v["model"], **endpoint)
+     except Exception as exc:
++        if validate_runtime is not None:
++            from agent.delegation_provider import DelegationRouteError
++            from hermes_cli.runtime_provider_custom import LocalRuntimeUnavailableError
++            if isinstance(exc, LocalRuntimeUnavailableError) and exc.retryable:
++                raise DelegationRouteError(
++                    'The local model server may still be starting; try again in a moment.'
++                ) from exc
++            raise DelegationRouteError(
++                f"Cannot resolve delegation provider '{configured_provider}'; check its route and credentials."
++            ) from exc
+         raise ValueError(
+             f"Cannot resolve delegation provider '{configured_provider}': {exc}. "
+             f"Check that the provider is configured (API key set, valid provider name), "
+             f"or set delegation.base_url/delegation.api_key for a direct endpoint. "
+             f"Available providers: openrouter, nous, zai, kimi-coding, minimax."
+         ) from exc
++
++    if validate_runtime is not None:
++        from agent.delegation_provider import DelegationRouteError
++        try:
++            validate_runtime(MappingProxyType({
++                "provider": runtime.get("provider"), "base_url": runtime.get("base_url"),
++                "api_mode": runtime.get("api_mode"), "has_command": bool(runtime.get("command")),
++            }))
++        except DelegationRouteError:
++            raise
++        except Exception as exc:
++            # The runtime metadata may include an endpoint with embedded credentials.
++            raise DelegationRouteError("The delegation backend failed to validate the runtime route.") from exc
+ 
+     api_key = runtime.get("api_key", "")
+     if not api_key:
+@@ -487,7 +507,8 @@
+         return (url or "").rstrip("/").removesuffix("/v1")
+     return sans_version(named["base_url"]) == sans_version(expected)
+ 
+-def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
++def _resolve_delegation_credentials(cfg: dict, parent_agent, *,
++                                    validate_runtime: Optional[Callable[[Mapping[str, Any]], None]] = None) -> dict:
+     """Child credential bundle from the ``delegation`` config section. Three branches: ``base_url`` set → direct
+     endpoint (``api_key`` None means inherit the parent's key, so providers keyed outside OPENAI_API_KEY work; a
+     named provider instead resolves its own key with base_url as the explicit endpoint);
+@@ -498,6 +519,11 @@
+     values["api_mode"] = str(cfg.get("api_mode") or "").strip().lower() or None
+     explicit_request_overrides = cfg.get("request_overrides") if isinstance(cfg.get("request_overrides"), dict) else None
+     is_native_sdk_provider = (values["provider"] or "").strip().lower() in _NATIVE_SDK_PROVIDERS
++
++    if validate_runtime is not None:
++        if (values["provider"] or "").lower() in ("", "auto", "custom") or values["base_url"] or values["api_key"] or values["api_mode"]:
++            raise ValueError("A checked delegation route requires only the ordinary named-provider resolver.")
++        return _runtime_provider_credentials(values, explicit_request_overrides, validate_runtime=validate_runtime)
+ 
+     if values["base_url"] and not is_native_sdk_provider:
+         if (values["provider"] or "").lower() not in ("", "custom", "auto") and not values["api_key"]:
+--- a/tools/delegate_tool_routes.py
++++ b/tools/delegate_tool_routes.py
+@@ -18,7 +18,7 @@
+ from typing import Any, Iterator, Mapping, Optional
+ 
+ from agent.delegation_provider import (
+-    RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError,
++    RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError, RuntimeRoutePlan,
+ )
+ from tools.delegate_tool_config import _resolve_delegation_credentials
+ 
+@@ -240,10 +240,16 @@
+     return route if inherited is None else {**route, "fallback_providers": inherited}
+ 
+ 
+-def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str) -> TaskRoute:
++def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str,
++                   runtime_plan: RuntimeRoutePlan | None = None) -> TaskRoute:
+     if route.get("profile"):
++        if runtime_plan is not None:
++            raise DelegationRouteError("A runtime check cannot be attached to a profile delegation route.")
+         return replace(_profile_route(_profile_home(route["profile"])), backend=backend)
+-    creds = _resolve_delegation_credentials(route, parent_agent)
++    if runtime_plan is None:
++        creds = _resolve_delegation_credentials(route, parent_agent)
++    else:
++        creds = _resolve_delegation_credentials(route, parent_agent, validate_runtime=runtime_plan.validate)
+     if route.get("service_tier") not in (None, ""):
+         from tools.delegate_tool_tuning import task_service_tier
+         creds = {**creds, **task_service_tier(str(route["service_tier"]), creds, parent_agent)}
+@@ -251,13 +257,16 @@
+ 
+ 
+ def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[str, TaskRoute],
+-                         config: Optional[Mapping[str, Any]] = None, backend: str = "default") -> TaskRoute:
++                         config: Optional[Mapping[str, Any]] = None, backend: str = "default",
++                         runtime_plan: RuntimeRoutePlan | None = None) -> TaskRoute:
+     label = route.get("label") if isinstance(route.get("label"), str) else None
+     route = _with_inherited_fallback(route, config or {})
+-    # The label is display-only: two labels on one route (or one profile) resolve once.
+-    key = json.dumps({k: v for k, v in route.items() if k != "label"}, sort_keys=True, default=str)
++    # The label is display-only; the expected runtime is not. Do not reuse a checked
++    # resolution after a different endpoint expectation, even for the same provider name.
++    key = json.dumps([{k: v for k, v in route.items() if k != "label"},
++                      runtime_plan.identity if runtime_plan is not None else None], sort_keys=True, default=str)
+     if key not in cache:
+-        cache[key] = _resolve_route(route, parent_agent, backend)
++        cache[key] = _resolve_route(route, parent_agent, backend, runtime_plan)
+     return replace(cache[key], label=label)
+ 
+ 
+@@ -295,7 +304,7 @@
+ 
+ 
+ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
+-               task: Mapping[str, Any], config: Mapping[str, Any]) -> dict[str, Any]:
++               task: Mapping[str, Any], config: Mapping[str, Any]) -> tuple[dict[str, Any], RuntimeRoutePlan | None]:
+     undeclared = sorted(name for name, value in task.items()
+                         if value is not None and name not in declared and name not in RESERVED_TASK_PARAMETERS)
+     if undeclared:
+@@ -307,7 +316,17 @@
+             raise DelegationRouteError(error)
+     payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index, **params}
+     try:
+-        return _clean_route(provider.name, provider.route_task(payload, config))
++        from hermes_cli.plugin_host import is_hosted_object
++
++        if is_hosted_object(provider):
++            # The existing plugin-host wire carries plain data, never live validators.
++            route, plan = provider.route_task(payload, config), None
++        else:
++            route, plan = provider.runtime_route_plan(payload, config)
++        if plan is not None and (not isinstance(plan, RuntimeRoutePlan) or not callable(plan.validate)
++                                 or not isinstance(plan.identity, str) or not plan.identity):
++            raise DelegationRouteError("The delegation backend returned an invalid runtime route plan.")
++        return _clean_route(provider.name, route), plan
+     except DelegationRouteError as exc:
+         raise DelegationRouteError(f"Task {index}: {exc}") from exc
+     except Exception as exc:
+@@ -333,10 +352,10 @@
+     routes: list[TaskRoute] = []
+     for i, task in enumerate(task_list):
+         try:
+-            route = _route_one(provider, declared, i, task, config)
++            route, plan = _route_one(provider, declared, i, task, config)
+             _check_backend_effort(i, route, config)
+             request = {name: task[name] for name in declared if task.get(name) is not None}
+-            routes.append(replace(_route_to_task_route(route, parent_agent, cache, config, provider.name),
++            routes.append(replace(_route_to_task_route(route, parent_agent, cache, config, provider.name, plan),
+                                   request=request))
+         except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals
+             routes.append(TaskRoute({}, {}, backend=provider.name, error=str(exc)))
+--- a/tools/delegate_tool.py
++++ b/tools/delegate_tool.py
+@@ -240,6 +240,8 @@
+     subagent_id: Optional[str] = None,
+     session_id: Optional[str] = None,
+     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
++    routing_backend: str = "default",
++    expect_route_fingerprint: Optional[str] = None,  # durable continue only
+ ):
+     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
+     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
+@@ -247,7 +249,7 @@
+     import uuid as _uuid
+     from run_agent import AIAgent
+     from agent.delegation_context import delegated_child_context
+-    from tools.delegate_tool_resumable import endpoint_identity
++    from tools.delegate_tool_resumable import endpoint_identity, route_fingerprint
+     from tools.delegate_tool_routes import delegated_profile_scope
+     # Role is depth-derived: a child may delegate iff the kill switch is on and
+     # depth budget remains below max_spawn_depth. The `role` arg is ignored.
+@@ -297,6 +299,10 @@
+                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
+                 "conversation cannot continue on the same backend. Spawn a new task instead."
+             )
++        fingerprint = route_fingerprint(routing_backend, profile_home, rt)
++        if expect_route_fingerprint is not None and fingerprint != expect_route_fingerprint:
++            raise ValueError(f"Subagent '{subagent_id}' cannot be continued after restart: its route changed. "
++                             "Spawn a new task instead.")
+         if override_service_tier:
+             rt["service_tier"] = override_service_tier
+         if override_request_overrides is not None:
+@@ -385,6 +391,7 @@
+     child._delegate_resume = {  # for action='continue'
+         "goal": goal, "context": context, "toolsets": list(child_toolsets),
+         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
++        "route_fingerprint": fingerprint,
+     }
+     if child_pool is not None:
+         child._credential_pool = child_pool
+@@ -500,6 +507,7 @@
+     return {
+         **_credential_overrides(route.creds, route.routing_cfg),
+         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
++        "routing_backend": route.backend,
+     }
+ 
+ 
+--- a/tools/delegate_tool_resumable.py
++++ b/tools/delegate_tool_resumable.py
+@@ -249,6 +249,24 @@
+     return provider, (hashlib.sha256(str(base_url).encode("utf-8")).hexdigest() if base_url is not None else None)
+ 
+ 
++def route_fingerprint(backend: str, profile_home: Optional[Path], runtime: dict[str, Any]) -> str:
++    """Versioned digest of selected child routing inputs, not its credentials or fallback policy."""
++    def text(value: Any) -> Optional[str]:
++        return value if isinstance(value, str) else None
++
++    reasoning = runtime.get("reasoning_config")
++    reasoning = reasoning if isinstance(reasoning, dict) else {}
++    enabled = reasoning.get("enabled")
++    identity = (
++        backend, str(profile_home) if profile_home is not None else None,
++        endpoint_identity(text(runtime["provider"]), runtime["base_url"]),
++        text(runtime["requested_provider"]), text(runtime["model"]),
++        text(runtime["api_mode"]), text(runtime["acp_command"]),
++        enabled if isinstance(enabled, bool) else None, text(reasoning.get("effort")),
++    )
++    return "v1:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode("utf-8")).hexdigest()
++
++
+ def _owner_identity() -> dict[str, Any]:
+     from gateway.status import get_process_start_time
+     started = get_process_start_time(os.getpid())
+@@ -264,7 +282,8 @@
+     route = build.get("route")
+     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
+             "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
+-            "session_id": session_id, "route_request": getattr(route, "request", None)}
++            "session_id": session_id, "route_request": getattr(route, "request", None),
++            "route_fingerprint": build.get("route_fingerprint")}
+ 
+ 
+ def record_start(run: Any) -> None:
+--- a/tools/delegate_tool_continue.py
++++ b/tools/delegate_tool_continue.py
+@@ -7,7 +7,8 @@
+ appends, like ``--resume``), and runs as a new one-task call through the normal delegate_task dispatch, so delivery,
+ the stale monitor and restart recovery are the spawn path's. After a restart or crash the registry is empty and the
+ durable record (``delegate_tool_resumable``) is the source: the route is re-resolved from the task's own routing
+-request and must land on the same endpoint. Either way the child resumes in the cwd and worktree it stopped in.
++request and must match its original route fingerprint. Either way the child resumes in the cwd and worktree it
++stopped in.
+ A continue is a normal dispatch: closed-chat refusal, capacity, depth and the spawn pause all apply."""
+ 
+ from __future__ import annotations
+@@ -140,7 +141,22 @@
+             _release_resume(sid, spec)
+         return None, None, durable_err
+     if spec is None and record is not None:
+-        spec, err = _durable_spec(sid, record, parent_agent)
++        fingerprint = record.get("route_fingerprint")
++        if not isinstance(fingerprint, str) or not fingerprint:
++            # An empty route_request may have selected a text marker or an implicit role; it is
++            # not proof this was an ordinary default route. Legacy records cannot prove equivalence.
++            err = (f"Subagent '{sid}' has a legacy durable record without a route fingerprint. "
++                   "Spawn a new task instead.")
++        else:
++            try:
++                spec, err = _durable_spec(sid, record, parent_agent)
++            except Exception:
++                # Resolver exceptions can contain credentials. Refuse without exposing details and
++                # hand back the claim just as for a normal routing refusal.
++                err = (f"Subagent '{sid}' could not be re-resolved after restart. "
++                       "Check the delegation configuration. Spawn a new task instead.")
++            if spec is not None:
++                spec["expect_route_fingerprint"] = fingerprint
+         if spec is None:
+             from tools.delegate_tool_resumable import release
+             release(parent_agent, sid, record)
+@@ -170,6 +186,9 @@
+     from tools.delegation_live_log import create_live_transcripts
+ 
+     route = spec["route"]
++    fingerprint = spec.get("expect_route_fingerprint")  # set only for a durable rebuild
++    # Check the model the route selects today, not a saved model overlaid on fresh credentials.
++    model = route.creds["model"] if fingerprint is not None else spec.get("model") or route.creds["model"]
+     if run_origin == "auto":  # the scheduler has no turn to join a result into: it only ever detaches
+         from tools.delegate_tool_dispatch import _resolve_async_wake_sid
+         origin = _capture_origin()
+@@ -186,15 +205,16 @@
+         task_list = [{"goal": message}]  # the run's user turn; the system prompt is rebuilt from the original goal
+         live_home = _parent_live_home(parent_agent)
+         live_id, writers, paths = create_live_transcripts(
+-            task_list, None, model=spec.get("model"), provider=route.creds.get("provider"), home=live_home,
++            task_list, None, model=model, provider=route.creds.get("provider"), home=live_home,
+         )
+         origin = _capture_origin()  # before the build: child construction clobbers the session-id binding
+         children, err = _build_children(
+             [{"goal": spec["goal"], "context": spec.get("context")}], [None], [route], top_role="leaf",
+             max_iterations=delegate_tool_config._load_config().get("max_iterations", DEFAULT_MAX_ITERATIONS), parent_agent=parent_agent,
+             live_deleg_id=live_id, live_writers=writers,
+-            rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
+-                      "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint")}],
++            rebuild=[{"toolsets": spec.get("toolsets") or None, "model": model, "subagent_id": sid,
++                      "session_id": session_id, "expect_endpoint": spec.get("endpoint"),
++                      **({"expect_route_fingerprint": fingerprint} if fingerprint is not None else {})}],
+         )
+         if err:
+             return None, err

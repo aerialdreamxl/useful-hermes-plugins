@@ -20,58 +20,145 @@
       "key": "p0",
       "name": "Claude Opus 5.5 (High)",
       "org": "Anthropic",
-      "arena": { "rating": 1514.1, "lower": 1508.0, "upper": 1520.2, "votes": 5211, "rank": 4 },
-      "aa": { "name": "Claude Opus 5.5 (High)", "index": 58.0, "task": 12.3, "blended": 8.2, "input": 5.0, "output": 25.0 },
+      "arena": {
+        "rating": 1514.1,
+        "lower": 1508.0,
+        "upper": 1520.2,
+        "votes": 5211,
+        "rank": 4
+      },
+      "aa": {
+        "name": "Claude Opus 5.5 (High)",
+        "index": 58.0,
+        "task": 12.3,
+        "blended": 8.2,
+        "input": 5.0,
+        "output": 25.0
+      },
       "match": "effort",
       "local": {
         "tokens": 123456,
         "calls": 42,
         "match": "effort",
         "routes": [
-          { "name": "我的线路", "tokens": 100000, "calls": 30 },
-          { "name": null, "tokens": 23456, "calls": 12 }
+          {
+            "name": "我的线路",
+            "tokens": 100000,
+            "calls": 30
+          },
+          {
+            "name": null,
+            "tokens": 23456,
+            "calls": 12
+          }
+        ],
+        "models": [
+          "claude-opus-5.5"
         ]
+      },
+      "config": {
+        "providers": [
+          "我的线路"
+        ],
+        "match": "effort"
       }
     },
     {
       "key": "p1",
       "name": "GPT-6.2 Astra (Max)",
       "org": "OpenAI",
-      "arena": { "rating": 1502.0, "lower": 1495.0, "upper": 1509.0, "votes": 4102, "rank": 7 },
-      "aa": { "name": "GPT-6.2 Astra (Max)", "index": 62.2, "task": 4.0, "blended": 3.1, "input": 2.0, "output": 10.0 },
+      "arena": {
+        "rating": 1502.0,
+        "lower": 1495.0,
+        "upper": 1509.0,
+        "votes": 4102,
+        "rank": 7
+      },
+      "aa": {
+        "name": "GPT-6.2 Astra (Max)",
+        "index": 62.2,
+        "task": 4.0,
+        "blended": 3.1,
+        "input": 2.0,
+        "output": 10.0
+      },
       "match": "cross-version",
-      "local": null
+      "local": null,
+      "config": null
     },
     {
       "key": "p2",
       "name": "Gemini 4 Carbon (High)",
       "org": "Google",
-      "arena": { "rating": 1538.9, "lower": 1532.0, "upper": 1545.8, "votes": 4255, "rank": 1 },
-      "aa": { "name": "Gemini 4 Carbon", "index": 57.1, "task": null, "blended": null, "input": null, "output": null },
+      "arena": {
+        "rating": 1538.9,
+        "lower": 1532.0,
+        "upper": 1545.8,
+        "votes": 4255,
+        "rank": 1
+      },
+      "aa": {
+        "name": "Gemini 4 Carbon",
+        "index": 57.1,
+        "task": null,
+        "blended": null,
+        "input": null,
+        "output": null
+      },
       "match": "base-only",
-      "local": null
+      "local": null,
+      "config": null
     },
     {
       "key": "p3",
       "name": "Grok 5 Heavy",
       "org": "xAI",
-      "arena": { "rating": 1480.5, "lower": 1472.1, "upper": 1488.9, "votes": 2890, "rank": 15 },
+      "arena": {
+        "rating": 1480.5,
+        "lower": 1472.1,
+        "upper": 1488.9,
+        "votes": 2890,
+        "rank": 15
+      },
       "aa": null,
       "match": null,
-      "local": null
+      "local": null,
+      "config": null
     },
     {
       "key": "p4",
       "name": "Qwen4-Max",
       "org": "Alibaba",
       "arena": null,
-      "aa": { "name": "Qwen4-Max", "index": 54.5, "task": 0.48, "blended": 0.9, "input": 0.6, "output": 2.4 },
+      "aa": {
+        "name": "Qwen4-Max",
+        "index": 54.5,
+        "task": 0.48,
+        "blended": 0.9,
+        "input": 0.6,
+        "output": 2.4
+      },
       "match": null,
       "local": {
         "tokens": 9876543,
         "calls": 310,
         "match": "effort",
-        "routes": [ { "name": "百炼", "tokens": 9876543, "calls": 310 } ]
+        "routes": [
+          {
+            "name": "百炼",
+            "tokens": 9876543,
+            "calls": 310
+          }
+        ],
+        "models": [
+          "qwen4-max"
+        ]
+      },
+      "config": {
+        "providers": [
+          "百炼"
+        ],
+        "match": "effort"
       }
     },
     {
@@ -79,23 +166,52 @@
       "name": "MiniMax M3 Pro (Thinking)",
       "org": "MiniMax",
       "arena": null,
-      "aa": { "name": "MiniMax M3 Pro (Thinking)", "index": 49.3, "task": null, "blended": null, "input": null, "output": null },
+      "aa": {
+        "name": "MiniMax M3 Pro (Thinking)",
+        "index": 49.3,
+        "task": null,
+        "blended": null,
+        "input": null,
+        "output": null
+      },
       "match": null,
-      "local": null
+      "local": null,
+      "config": {
+        "providers": [
+          "sub2api"
+        ],
+        "match": "base-only"
+      }
     },
     {
       "key": "p6",
       "name": "DeepSeek V4.1 Flash 0925",
       "org": "DeepSeek",
-      "arena": { "rating": 1455.0, "lower": 1448.0, "upper": 1462.0, "votes": 6120, "rank": 22 },
+      "arena": {
+        "rating": 1455.0,
+        "lower": 1448.0,
+        "upper": 1462.0,
+        "votes": 6120,
+        "rank": 22
+      },
       "aa": null,
       "match": null,
       "local": {
         "tokens": 555000,
         "calls": 88,
         "match": "base-only",
-        "routes": [ { "name": null, "tokens": 555000, "calls": 88 } ]
-      }
+        "routes": [
+          {
+            "name": null,
+            "tokens": 555000,
+            "calls": 88
+          }
+        ],
+        "models": [
+          "deepseek-v4.1-flash"
+        ]
+      },
+      "config": null
     }
   ],
   "stats": {
@@ -104,6 +220,8 @@
     "joined": 3,
     "localModels": 4,
     "localMatched": 3,
-    "localUnmatched": 1
+    "localUnmatched": 1,
+    "configuredModels": 3,
+    "configuredMatched": 3
   }
 }

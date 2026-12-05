@@ -88,3 +88,27 @@
 ## 测试夹具
 
 `tests/fixtures/leaderboards.sample.json` 是本契约的完整合法样本（7 个点覆盖：effort+多线路 local、cross-version、base-only、arena-only、aa-only 有成本+local、aa-only 无成本、arena-only+local base-only）。前端测试用它 mock `ctx.rest('/leaderboards')`；后端测试断言自己的输出能长成这个形状。
+---
+
+## v0.5.1 增量（2026-11-30，维护者反馈三项）
+
+1. **右侧模型列表**（修「图里极难导航」）：卡片主体两栏（图 `flex:3 1 420px` + 列表 `flex:1 1 190px`，maxWidth 300，flexWrap 换行）。列表按当前分数源降序，行带 `data-lb-row`/`data-model-key`/`data-local`/`data-configured`；搜索框 `data-lb-search` 过滤行并给不匹配点 `data-lb-dim="1"`（opacity 0.08）；悬停/聚焦行 → 对应点 `data-lb-active="1"`（r 6、strokeWidth 2.5），单 pill tooltip 定位到该点（viewBox 缩放经渲染宽度换算）。
+2. **点缩小**：主圆 r 5.5→**3.5**（激活 6）；描边 local 1.8 / 其他 1.2。
+3. **本机配置高亮 + 仅本机开关**：point 新增 `config: {"providers": [...], "match": "effort|cross-version|base-only"} | null`（配置线路显示名，读取 config.yaml providers 的 models/model/default_model + legacy custom_providers，只读；`cn:` 路由前缀与 `org/` 命名空间变体参与匹配）；stats 新增 `configuredModels`/`configuredMatched`。配置点加 accent 外圈（`data-config-ring="1"`，键用 `data-ring-for` 避免与主圆选择器撞车）；「仅显示本机」开关（`data-lb-only-local`，aria-pressed）把点集与列表收窄到 **本机用过 ∪ 已配置**。配置读取失败降级为空集不阻塞图。
+
+
+---
+
+## v0.5.2 增量（2026-11-30，维护者反馈三项）
+
+1. **点击选中**（模块级 `lbSelection` store + useSyncExternalStore，排行行与右列表共享）：右列表行 `onClick` toggle 选中（选中点 `data-lb-selected="1"`、r 6、两条虚线引导线 `data-lb-guide` 到两轴）；「模型用量排行」行（`data-usage-model=<raw model>`）点击经 `local.models` 反查点云选中——**local 载荷新增 `models: [raw 本机模型名]`**（后端 echo，多原始名合并排序）。反查无命中 → `host.notify` info（不在点云），不改变选中。
+2. **斩杀区**：选中点带成本时画两个半透明矩形——右下 `data-lb-killzone`（分数严格更低且成本严格更高 = 被它斩杀，accent 9% 填充）、左上 `data-lb-deadzone`（分数严格更高且成本严格更低 = 斩杀它，前景 6% 填充），各带计数 `data-count` 与文本标签；无成本点（泳道）不比较不画区；图注选中行显示「斩杀 N · 被斩杀 M」。
+3. **帕累托前沿**：`scatterLayout` 返回 `pareto`（成本升序下未被更便宜点以 ≥ 分数支配的点集），`data-lb-pareto` 虚线 polyline（strokeDasharray `6 4`，accent 55%）。
+
+---
+
+## v0.5.2 修复增量（2026-11-30 同日整改；版本号仍统一 0.5.2，未发新版）
+
+1. **选中态不再钉在 `pN`**：`key: "pN"` 只在单份响应内唯一，刷新/换源后点位重排，旧语义会把选中错误地平移到别的模型。`lbSelection` 现保存 `{scope, identity}`——identity 为 `[source, name, org]` 的稳定序列化（保留原始榜单标签含版本/effort，不用模糊 join 的折叠名）；渲染时按当前 `data.points` 重解析出该响应的 `key`，同 identity 命中多个点视为歧义、不选中。响应契约不变（后端仍逐响应发 `pN`）。
+2. **scope 切换清选中**：连接或 profile 变更时（含 lazy 重取路径）选中即清空，即使新网关返回同一榜单也不跨 scope 保留；刷新返回后原选中点从点集消失 → 同样清选中（斩杀区/引导线随点消失，不会悬空指向他点）。hover 键同样按快照身份失效。
+3. **配置高亮接宿主规范化列表**：`collect_configured_models` 改用宿主 `_normalize_provider_models`（接受 `models` dict、裸字符串列表、`[{id|name,...}]` 行，剥 `__discovered_model_catalog__`/`__explicit_model_allowlist__` 哨兵）与 `is_provider_enabled`——`enabled: false`（含引号字符串 "false"/"off"/"no"/"0"）的禁用线路不计、不高亮。响应 shape 与 stats 字段不变；读不到宿主模块时保持旧宽松行为。

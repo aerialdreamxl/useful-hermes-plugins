@@ -5,10 +5,12 @@ Run from the plugin directory:  python -m unittest discover -s tests -v
 Scratch databases live under MINIMEM_TEST_SCRATCH (default: system temp), never the real store.
 """
 
+import contextlib
 import importlib.util
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -279,14 +281,88 @@ class ExitFlushTest(unittest.TestCase):
         p.shutdown()
         self.assertTrue(Path(p._pending_path).exists(), "pending queue must be flushed at shutdown")
         with open(p._pending_path, "r", encoding="utf-8") as fh:
-            rows = [json.loads(line) for line in fh if line.strip()]
+            raw_lines = [line.rstrip("\n") for line in fh if line.strip()]
+            rows = [json.loads(line) for line in raw_lines]
         self.assertEqual([r["text"] for r in rows], ["queued-never-applied"])
-        self.assertEqual(p._pending, [], "persist takes items out of the queue (no double write)")
-        # a fresh provider restores them; the file is consumed exactly once
+        self.assertEqual(p._pending[0]["_puid"], provider._pending_line_uid(raw_lines[0]),
+                         "the in-memory handle matches the on-disk row (ack key agreement)")
+        # a fresh provider restores them without consuming the disk copy
         p2 = _make_provider(tmp)
+        with self.assertRaises(KeyboardInterrupt):
+            def interrupted(item):
+                self.assertEqual(item["_attempts"], 1, "retry budget survives the round trip")
+                raise KeyboardInterrupt
+
+            p2._apply_mirror = interrupted
+            p2._restore_pending()
+            p2._flush_pending(force=True)
+        self.assertTrue(Path(p._pending_path).exists(), "interrupted replay must not consume the file")
+        p3 = _make_provider(tmp)
+        p3._store = provider.Store(str(tmp / "test.db"))
+        self.addCleanup(p3._store.close)
+        p3._restore_pending()
+        p3._flush_pending(force=True)
+        self.assertIsNotNone(p3._store.find_by_text("queued-never-applied"))
+        self.assertFalse(Path(p._pending_path).exists())
+        # 重写语义：shutdown+atexit 双调用也只落一份快照，内存队列不因落盘而清空
+        self.assertEqual([r["text"] for r in rows], ["queued-never-applied"])
+
+    def test_failed_persist_keeps_the_in_memory_queue(self):
+        tmp = Path(tempfile.mkdtemp(prefix="minimem-audit2026-"))
+        p = _make_provider(tmp)
+        p._pending.append(self._item("retain on disk error"))
+        target = Path(p._pending_path)
+        target.mkdir()  # deterministic I/O failure on all platforms
+        p._persist_pending()
+        self.assertEqual([item["text"] for item in p._pending], ["retain on disk error"])
+        target.rmdir()
+        p._persist_pending()
+        self.assertEqual([json.loads(line)["text"] for line in target.read_text().splitlines()],
+                         ["retain on disk error"])
+
+    def test_replace_without_embedding_stays_pending(self):
+        tmp = Path(tempfile.mkdtemp(prefix="minimem-audit2026-"))
+        p = _make_provider(tmp)
+        p._store = provider.Store(str(tmp / "test.db"))
+        self.addCleanup(p._store.close)
+        mem_id = p._store.add("original entry", "fact", b"\1", "mock-model", 1)
+        p._pending.append(dict(self._item("replacement entry"), action="replace", previous="original entry"))
+        p._persist_pending()
+        p._pending.clear()
+        p2 = _make_provider(tmp)
+        p2._store = p._store
         p2._restore_pending()
-        self.assertEqual([i["text"] for i in p2._pending], ["queued-never-applied"])
-        self.assertEqual(p2._pending[0]["_attempts"], 1, "retry budget survives the round trip")
+        p._embed_document = lambda text: None
+        p2._embed_document = lambda text: None
+        p2._flush_pending(force=True)
+        self.assertEqual(p._store.get(mem_id)["text"], "original entry")
+        self.assertTrue(Path(p._pending_path).exists())
+        p2._embed_document = lambda text: _FakeResult()
+        p2._flush_pending(force=True)
+        self.assertEqual(p._store.get(mem_id)["text"], "replacement entry")
+        self.assertFalse(Path(p._pending_path).exists())
+
+    def test_replay_after_db_commit_does_not_duplicate_add(self):
+        tmp = Path(tempfile.mkdtemp(prefix="minimem-audit2026-"))
+        p = _make_provider(tmp)
+        p._store = provider.Store(str(tmp / "test.db"))
+        self.addCleanup(p._store.close)
+        p._pending.append(self._item("one committed entry"))
+        p._persist_pending()
+        apply = p._apply_mirror
+
+        def abort_after_commit(item):
+            apply(item)
+            raise KeyboardInterrupt
+
+        p._apply_mirror = abort_after_commit
+        with self.assertRaises(KeyboardInterrupt):
+            p._flush_pending(force=True)
+        p2 = _make_provider(tmp)
+        p2._store = p._store
+        p2._restore_pending()
+        p2._flush_pending(force=True)
+        self.assertEqual(p2._store.count(), 1)
         self.assertFalse(Path(p._pending_path).exists())
 
     def test_shutdown_full_path_persists_failing_item(self):
@@ -302,7 +378,8 @@ class ExitFlushTest(unittest.TestCase):
         p.shutdown()
         # one pass consumes one retry attempt; the item is persisted, not silently dropped
         self.assertEqual(p._stats_counters.get("mirror_quarantined", 0), 0)
-        self.assertEqual(p._pending, [])
+        self.assertEqual([i["text"] for i in p._pending], ["still-queued"],
+                         "the in-memory queue survives a failed persist (nothing lost)")
         with open(p._pending_path, "r", encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
         self.assertEqual([r["text"] for r in rows], ["still-queued"])
@@ -353,6 +430,47 @@ class SidecarWorkerFlushTest(unittest.TestCase):
     def test_exit_path_flushes_even_when_loop_aborts(self):
         text, flushes = self._run_main("", boom=True)
         self.assertGreaterEqual(flushes, 1, "finally-flush must run on the abort path")
+
+
+class V1BackupTest(unittest.TestCase):
+    def test_backup_includes_committed_rows_in_pinned_wal(self):
+        connect = sqlite3.connect
+        with tempfile.TemporaryDirectory(prefix="minimem-v1-") as tmp:
+            path = Path(tmp) / "v1.db"
+            migrated = None
+            writer = connect(path)
+            reader = connect(path)
+            try:
+                writer.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);
+                    INSERT INTO meta VALUES ('schema_version', '1');
+                    CREATE TABLE mem(id TEXT PRIMARY KEY, text TEXT, kind TEXT, imp REAL,
+                        created TEXT, updated TEXT, source TEXT, vec BLOB, vec_model TEXT, vec_dim INTEGER);
+                    PRAGMA wal_checkpoint(TRUNCATE);
+                """)
+                reader.execute("BEGIN")   # pins the WAL: a checkpoint cannot truncate now
+                self.assertEqual(reader.execute("SELECT count(*) FROM mem").fetchone(), (0,))
+                writer.execute("INSERT INTO mem (id, text) VALUES ('test', 'committed in WAL')")
+                writer.commit()
+
+                # The old file-copy backup with this reader pinned silently missed
+                # the WAL-resident row; the consistency API must not.
+                migrated = provider.Store(str(path))
+                self.assertEqual(migrated.get_meta("schema_version"), "2")
+                (backup,) = path.parent.glob("v1.db.v1-backup-*")
+            finally:
+                if migrated is not None:
+                    migrated.close()
+                reader.rollback()
+                reader.close()
+                writer.close()
+            with contextlib.closing(connect(backup)) as snapshot:
+                self.assertEqual(snapshot.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+                self.assertEqual(snapshot.execute("SELECT v FROM meta").fetchone(), ("1",))
+                self.assertEqual(snapshot.execute("SELECT text FROM mem").fetchall(),
+                                 [("committed in WAL",)])
+                snapshot.commit()
 
 
 if __name__ == "__main__":

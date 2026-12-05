@@ -225,6 +225,12 @@ P2 另议：`/session-policy` 状态卡（`ctx.register_command`）、`dust_rest
 - **D16 慢段路由钉死 `task="compression"`**（D4 的实现细节）：`ctx.llm.complete(..., task="compression")` 需 `plugins.entries.<id>.llm.allow_task_override=true`（`agent/plugin_llm.py:223-228` 源码实锤；未设=抛 `PluginLlmTrustError`）。未设时**保持 pending 下轮重试，绝不静默降级**——`task=None/"auto"` 落主模型，不是同一条路由（技能坑账同款）。README 写明该项由维护者设置。
 - **D17 快段导出用 `export_session_lineage`**（覆盖 §3.3 的 `export_session` 单行口）：`p.maintenance.export_session_lineage(sid, include_compacted=True, include_inactive=True)` 一次拿全压缩链分段（T9 实测 archived 行可导）；序列化面是 `SessionExportRow.as_dict()` + `as_wire_row()`（**没有** `as_session_row()`——首跑 TypeError 实锤）。被动路钩子只做文件直拷（T2c 尘封窗口实测 54B jsonl 在钩内可读、钩后被清）。
 
+- **D18 删除/留底一致性收口（2026-11-30 remediation-9QJbLS，覆盖 D16 的部分围栏方案）**。现盘源码复核：宿主 `p.sessions.delete` 除 `expected_ids` 外**已有** `expected_display` 内容围栏（`persistence/conversation/sessions.py:1030-1049`；事务内 `_display_messages_from_conn` 逐 ID 比对，`_store/sessions.py:1718-1724`；官方 CLI `--delete-after-verified` 即此用法，`hermes_cli/sessions_cmd.py:694-701`），且读数与 `export_session(rid, include_compacted=True)` 的 wire 行同款配对。审计确认旧实现三处缺口并修复：
+  ① 留底只带 `expected_ids`（ID 集围栏），**内容**不在事务内绑定——备份与删除之间正文被改写，宿主照删，留底与实删内容脱钩。改：export.json 升 `export_version=2` 携 `expected_display`（逐 ID 已保存内容），每笔删除同时传双围栏；留底文件、事务参数、实删行三者绑定。
+  ② `_ensure_dust_backup` 缓存快路只比对 `state` 字典与覆盖集，**不复读内容**——磁盘留底与行内容脱节也敢直接复用回执。改：复用必须四关全过（v2 格式、逐 ID 现读内容与缓存 `expected_display` 全等、预览集现算一致、资格未变），任一不符全路重导。
+  ③ 留底登记在删除**全部成功之后**才写 `dust_index[sid]`——中途崩溃/部分删除时「已删的行无账」。改：落件即登记 `status=pending-delete`（含 covered/removed 空账），每笔事务成功立刻 `removed_ids` 增记并只清该批 transcript；失败停手、登记保留、pending/retry 件禁止轮换（部分删除保护）。
+  配套纪律：空会话收割弃用无内容围栏的 `delete_if_empty`，改走同一双围栏事务且候选逐行核验 pin/hidden/标题/开放/独立单簇；`exclude_platforms` 升级为闭包成员闸（级联里有被排除来源 → 整簇不碰）；用户留底优先——`USER-KEEP` 哨兵、非本插件 export.json、解析不了的 export.json 一律不覆盖不删除；`dust-index.json` 读坏即 fail-closed（save 自拒写回、暂停全部自动删除）；被动钩子只补缺不覆盖，有缺标 `partial`+`skipped_existing`；慢段 summary 回写不踩用户改过的文件，成功补全同步 `sha256_of_export`。**宿主不能核验资格/内容 → 相应自动写一律拒绝**（`inspect.signature` 只读探测 `expected_display`，不可探测=停删，sweep 报告行说明）。回归：`tests/test_delete_consistency.py` 30 项（纯 stdlib 假宿主动词，无 live SQLite/无 monkeypatch），旧实现全 RED、新实现全 GREEN；`test_sweep.py` 30 项与 `test_sweep_audit2026.py` 37 项语义不变仍全绿。
+
 **实现轮坑账（追加，四段制）：**
 
 ### 2026-11-25 SessionExportRow 没有 as_session_row
@@ -246,6 +252,10 @@ P2 另议：`/session-policy` 状态卡（`ctx.register_command`）、`dust_rest
 - 验证：T7/T7b：titled/open/pinned 全存活，仅 plain 被收。
 
 **验收映射：** §11 的 13 项中 1/2/3/5/6/8/9/10/11/13 由 `tests/test_sweep.py` 30 断言覆盖（T1-T12）；4 由 T3+T4 覆盖（approx 闸形态）；7/12（D9 冲突行、并发）在 sweep 报告与真实 gateway 环境验证——假库无并发对手机器。维护者真机验收建议顺序：`dry_run=true` 开 keep_last_n=20 看候选 → 关干跑放归档 → dust_days 先设小值（如 1）在 scratch/低价值会话上验证尘封件完整，再上 30。
+
+### D18 验收裁定：当前宿主拒绝自动删除
+
+`expected_display` 能核对消息，但不会在删除事务里核对会话是否仍置顶、隐藏或符合原资格。`dust_days` 和 `reap_empty_enabled` 的实际删除需宿主显式提供并实现 `expected_state`，与 `expected_ids`、`expected_display` 一起逐 ID 核对。当前宿主缺这项，因此拒绝自动删除，预演、软归档和读取已有留底仍可用。
 
 ## 脱敏记录
 

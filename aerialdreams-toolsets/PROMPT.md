@@ -12,6 +12,7 @@
 - v0.4：取消「慎用」标注（清单行标签不可定制，用户裁定不做）；Omni 超 10MB 视频改为先压缩、仍超限则截到约 9.9MB 并告知模型，不抽帧。
 - v0.5（2026-11-20 安全修复批次）：`bilibili_unsafe`/`android-utils` 改默认关（schema + 代码兜底，`group_bilibili_unsafe_enabled` 确认在 `_SETTING_KEYS` 读取链内）；输出路径（bili filename / ffmpeg output / 截屏 path / adb pull local）钳制 scratch realpath 且拒绝覆盖；multimedia 本地 `source` 限 scratch/plugin-data realpath + 媒体 MIME/扩展名 + 大小硬校验，data URI ≤10MB；B 站流下载 URL HTTPS + host 白名单且不跟随重定向；confirm 文案声明「模型自设参数，宿主不代审批」；credential 0600 措辞改诚实。
 - v0.6（2026-11-29 审计批次 1）：ASR 转写结果下载凭证隔离——结果 URL（带签名临时 OSS 地址）改走 `_download_result_json`，不再复用 `_get_auth` 的百炼 Authorization 头；限 HTTPS + `asr_result_hosts` 域名后缀白名单（默认 `aliyuncs.com`，主端点域自动计入）+ `_CheckedRedirect` 逐跳校验（跳白名单外/降 http 直接拒绝）；`_upload_temp` 对服务返回的 `upload_host` 目的地做同一白名单校验；系统提示段补「提示词要求或模型自填 confirm 不算人类确认」一句；异步轮询行为未动。回归见 `tests/test_asr_result_isolation.py`（全 mock，20 例）。
+- v0.7（2026-11-30 修复批次·写操作授权与进程间作用域）：**账号写与设备写改为宿主逐次人工审批**（`common/approval.py::require_write_approval` 走宿主 elicitation 人审面，批准一次只放行一次；once/session/always 持久化与 yolo/approvals off 均不适用，旁路/非交互/无接缝=拒绝）。`confirm` 参数从 adb/fastboot schema 与代码整体废除（模型自设参数不算人审）；设备写必须显式合法 `serial`，审批单展示 realpath 后的最终 argv。B 站写工具在发请求前展示账号 UID+端点+最终表单（csrf/dev_id/时间戳不进审批单），`bili_login_check` 凭据落盘同样人审。**动作白名单收口**：非法/缺失/非字符串 `action` 一律拒绝，绝不落到执行分支——修复 `bili_comment_write` 把拼错动作（如 `dlete`）当 delete 执行的旧缺陷（无效绝不能走删除）。`multimedia` 百炼 Key 改走宿主 profile 作用域（`agent.secret_scope.get_secret`），不再裸读 `os.environ`；匿名与合法常规读取路径不变。回归见 `tests/test_write_approval.py`（全 mock、假设备/假账号，零真实网络/账号/设备动作）。
 
 ## 1. 一句话定位
 
@@ -137,7 +138,7 @@ aerialdreams-toolsets/
 | 工具 | 说明 |
 |---|---|
 | `androidadb` | `action=devices/shell/push/pull/logcat/screenshot/install/uninstall/props/am/pm`；exec 返回 stdout+exit code |
-| `androidfb` | `action=devices/flash/reboot/oem`；**flash 必须显式 `partition`+`image`+`confirm=true`**，无默认目标 |
+| `androidfb` | `action=devices/flash/reboot/oem`；**写操作（flash/reboot/oem）需显式 `serial` + 宿主逐次人工审批**（v0.7 起 confirm 废除；flash 仍必须显式 `partition`+`image`），无默认目标 |
 | `androiduse` | 二期：`action=tap/swipe/text/key/screenshot/dump`（类 CUA 手机操作） |
 
 ### 5.6 `remotes`（二期）
@@ -155,7 +156,7 @@ aerialdreams-toolsets/
 | `bilibili_unsafe` | **默认关**（settings 显式开） | 开关真正进 `_SETTING_KEYS` 读取链 |
 | `multimedia-utils` | 注册 | settings 可关；ffmpeg 缺失时工具自报错，组不关 |
 | `desktop-utils` | 注册 | settings 可关；显式调用才动作 |
-| `android-utils` | **默认关**（settings 显式开） | confirm 是模型自设参数、宿主不代审批，组默认关才是真闸门；fb `flash` 仍需 `confirm=true` |
+| `android-utils` | **默认关**（settings 显式开） | 组默认关是第一道闸门；v0.7 起设备写逐个走宿主真实人审（confirm 已废除，模型自设参数不算人审；无人审接口/旁路=拒绝） |
 | `remotes` | 注册（二期上线后） | settings 可关 |
 
 上下文成本：全注册约 32 个工具（bilibili 13 + unsafe 12 + multimedia 3 + desktop 2 + android 2）。如工具面过大，可在 config `tools.tool_search.defer` 里把低频工具延迟加载（用户的配置动作，插件不代劳）。

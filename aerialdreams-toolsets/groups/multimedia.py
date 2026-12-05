@@ -254,8 +254,20 @@ def _ffmpeg(args: dict) -> str:
 # ---------------------------------------------------------------------------
 
 def _api_key() -> str:
-    env_name = config.cfg("multimedia.api_key_env", "DASHSCOPE_API_KEY")
-    return os.environ.get(env_name, "") or os.environ.get("DASHSCOPE_API_KEY", "") or ""
+    """百炼 Key 走宿主 profile 作用域（agent.secret_scope），不再裸读进程 env。
+
+    单 profile 部署下宿主语义保留（无作用域时回落进程 env）；多 profile/
+    路由态绝不偷读其它 profile 的 env 值（未绑定作用域时宿主直接 raise，
+    这里如实上抛给调用方的 err 分支）。"""
+    env_name = str(config.cfg("multimedia.api_key_env", "DASHSCOPE_API_KEY") or "DASHSCOPE_API_KEY")
+    try:
+        from agent.secret_scope import get_secret
+    except Exception:  # 无宿主作用域层的旧环境：保持原 env 行为
+        return os.environ.get(env_name, "") or os.environ.get("DASHSCOPE_API_KEY", "") or ""
+    key = (get_secret(env_name, "") or "").strip()
+    if not key and env_name != "DASHSCOPE_API_KEY":
+        key = (get_secret("DASHSCOPE_API_KEY", "") or "").strip()
+    return key
 
 
 def _base_url() -> str:

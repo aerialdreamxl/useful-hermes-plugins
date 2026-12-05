@@ -1,11 +1,25 @@
 name: delegator-route
-version: 0.1.0
-description: "委派逐任务模型路由：delegate_task 的 tasks[] 增加 route={provider,model,effort} 参数，同批子代理可分别走不同供应商/模型/推理强度；省略 route 时沿用 delegation 默认路由。providers 设置解析并校验 max_batch（强制执行属核心 Gateway 额度管理器，阶段二）。"
+version: 0.2.0
+description: "委派逐任务选择供应商、模型和推理强度：支持显式 route 和可选角色预设，/swarm 注册命令提供主代理只读+派工的蜂群编排。providers 解析并校验 max_batch；强制执行属核心 Gateway 额度管理器（阶段二）。"
 author: "@AerialdreamXL + AI collaborator"
 manifest_version: 1
 kind: backend
+provides_tools: [list_delegation_routes]
 config_schema:
   providers:
     type: dict
     default: {}
     description: "供应商并发额度表：{<provider-id>: {max_batch: <int>}}。max_batch 只接受正整数、0 或未配置（0/未配置=不加供应商级限制）；小数、负数、布尔、字符串及多余字段一律配置错误，路由到该供应商的任务被拒绝。额度统计范围=当前 Gateway 内活跃会话+活跃子代理（PROMPT D8），由核心 Gateway 管理器强制执行（D10，阶段二）；本插件只解析校验并供表。缺键自动补 {}，显式值绝不回写覆盖。"
+  roles:
+    type: dict
+    default: {}
+    description: "子代理角色表：{角色名: {provider, model, effort}}。空表不新增角色字段；非法条目不参与选路。"
+  default_role:
+    type: string
+    default: ""
+    description: "未显式指定线路或角色时使用的角色。留空或名称无效时沿用 Hermes 默认委派线路。"
+  role_selector:
+    type: string
+    choices: [parameter, goal_prefix]
+    default: parameter
+    description: "parameter 使用 tasks[].worker_role；goal_prefix 使用 goal 首行标记，不增加角色工具字段。两档都保留 route。"

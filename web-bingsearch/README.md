@@ -14,6 +14,7 @@
 - **v1.3.1**（2026-11-12 晚）：质量实测驱动的蜜罐回退大修——CJK 边界分词+品牌型号合并（RTX 5090→RTX5090）、纯中文长句前3字兜底候选、高置信度垃圾判定器（标识符全灭/覆盖率<1/3）、选词逆长度评分。回退默认改为开。8 查询出厂实测 48/68 相关、6/8 真结果（v1.3 默认仅 12/70）。
 - **v1.4**（2026-11-16）：安全与健壮性收口——extract 通道也进子进程隔离（原先只有 search 隔离，一个卡死的 URL 能冻住网关）、extract 入口加 scheme/私网校验（SSRF 闸）、零命中从"静默成功空表"改为 `success:false`（可用 `allow_empty` 回退）、显式 `0` 超时不再被 `or default` 吞掉、结果缓存读改写同锁、容量闸改 while 收敛。
 - **v1.5**（2026-11-29 审计修复）：SSRF 闸 fail-closed + DNS 地址钉定——域名解析失败/超时不再放行（老逻辑 gaierror→判公网，等于"判不了=随便抓"）；解析加受控超时（隐式键 `dns_timeout_secs`，默认 5s）；校验后解析出的已验 IP 经进程内 pin 代理固定连接（primp 只连代理、永不二次解析），Host 头/SNI 保持原域名，DNS rebinding 的 TOCTOU 窗口关闭；`BING_ALLOW_PRIVATE_FETCH=1` 显式豁免时退回 v1.4 直连行为。版本号同时收口（plugin.yaml 此前停在 1.3.1）。
+- **v1.6**（2026-11-30 修复批次·诊断随查询）：F17 诊断改**随单次查询返回**——`ladderSearchHtml`/`searchHtmlEntry`/`runHtmlSearchBounded` 返回 `(results, debug)`，不再用模块级"最近一次"全局（并发查询会互相顶掉彼此的诊断，报错时挂的是别人的档数）。**失败输出不带查询原文与 URL**：debug 只收白名单数值键（`tiers_tried`/`final_html_bytes`），worker 失败信封与父进程异常文本经 `_scrubQuery` 抠掉查询/URL（原文+百分号编码形态）与一切 `http(s)://` token；worker 内部异常不再原样上送（防上游复述的查询经错误回灌模型上下文）。RSS 系函数（`crawlBing2RawRSS`/`parseBingRSS`/`crawlBing2RawRSSWithFingerprint`/`ladderSearch`）docstring 统一标注**已退役（保留不删）**。回归见 `tests/test_search_diagnostics.py`（假 ctx + 假信封 + 本地假服务，零真实网络），既有 `probe_v14`/`probe_v15` 同步迁到新返回形状。
 
 ## 安装与启用（依赖走 Hermes PM 新格式）
 

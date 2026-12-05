@@ -25,6 +25,8 @@ DSH Claude Code 风格的 Hermes 桌面用量看板。数据源是当前网关�
    - 本机用过的模型实心 + 强调色描边，tooltip 附本机 tokens/调用数与线路分摊；仅榜单模型空心弱色；名称对齐仅基名命中（base-only）的点弱化显示。AA 缺成本的模型进左侧「无成本数据」泳道，不丢弃不按 0。
    - 数据源：Arena 官方 HF 数据集（hf-mirror → huggingface → datasets-server 降级链，周更）；AA 官方免费 API（需环境变量 `AA_API_KEY`，匿名 401）→ terryds/bestvaluemodel 6h CI 快照镜像链（jsDelivr/raw 本机连接重置，gh 代理兜底）。图注常驻榜单全名、发布日/快照时间与点数统计。
    - 榜单缓存 24h（`plugin-data/desktop-usage/leaderboards-cache.json`），进页按有效期验证；「刷新榜单」强制重抓（预算 30s）；全链失败回陈旧缓存并显式标注「⚠ 陈旧缓存」与数据时点，不冒充新鲜数据。state.db 依旧零写入。
+   - **v0.5.1 导航与配置高亮**：右侧模型列表按当前分数源降序，搜索框过滤列表并淡化不匹配点；悬停/聚焦列表行放大对应点并把 tooltip 定位到点上。点半径 3.5（激活时 6）。config.yaml providers 里配置过的模型带 accent 外圈（实心=用过、外圈=已配置、空心=仅榜单），tooltip 附配置线路；「仅显示本机」开关把点集与列表收窄到本机用过 ∪ 已配置。配置读取失败降级为无高亮，不阻塞图。
+   - **v0.5.2 选中与斩杀区**：点击右列表行或「模型用量排行」行选中模型（再点取消）；选中点右下淡蓝矩形=被它斩杀区、左上淡灰矩形=斩杀它区（各带计数），虚线引导线到两轴；帕累托前沿虚线常驻。不在图中的模型点击出 info 通知。
 
 ## 数据口径
 
@@ -67,7 +69,7 @@ unified 包，源在 `Data/plugins/custom-plugins/desktop-usage/`。
 
 - 在 Hermes 实际运行的 Python 环境运行 `python -B -m unittest discover -s tests -v`：用隔离库验证线路匹配、请求 profile、旧库降级和无效日期剔除。
 - 运行 `node --test tests/desktop.test.cjs`：将 `HERMES_DESKTOP_SOURCE` 指向依赖已齐的 Hermes `apps/desktop`，或将 `HERMES_TEST_DEPS` 指向隔离放置了 `esbuild`、React、React DOM 和 `playwright`（或 `@playwright/test`）的目录。可用 `HERMES_TEST_BROWSER` 指定已安装的 Chromium/Edge。缺依赖会说明跳过原因；跳过不算通过。测试用真实 React 和浏览器、模拟宿主 SDK 与页面结构。
-- 点云套件 `node --test tests/desktop.leaderboards.test.cjs`（同样环境变量）：12 条覆盖双轴切换/泳道/本机与弱化属性/tooltip/图注与陈旧标注/刷新单飞行/失败重试/卸载零残留/24h 重验/scope 切换。后端 `tests/test_leaderboards.py` 24 条覆盖归一化/合并分级/缓存四路径/契约形状。
+- 点云套件 `node --test tests/desktop.leaderboards.test.cjs`（同样环境变量）：22 条覆盖双轴切换/泳道/本机与弱化属性/tooltip/图注与陈旧标注/刷新单飞行/失败重试/卸载零残留/24h 重验/scope 切换/选中态稳定（pN 重排跟随 + connection/profile 切换清选中）。后端 `tests/test_leaderboards.py` + `test_configured.py` 36 条（Python 侧须在有 `hermes_cli` 的环境跑以验证宿主规范化路径）覆盖归一化/合并分级/缓存四路径/契约形状/host 列表形态与禁用线路。
 - 本机只读接口实测返回 200，拆分线路前后六项用量/调用汇总与独立 SQL 一致。
 
 ## 已知边界

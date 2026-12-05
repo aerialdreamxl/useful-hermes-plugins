@@ -333,11 +333,14 @@ ck("F5: valid token request written", gui._CTX.store.get("tray_enabled") is Fals
 ck("F5: ack marks token ok", a.get("token") == "ok")
 a = send("ok1", "verbose_log", True, token=TOKEN)
 ck("F5: second valid request ok", a.get("ok") is True and gui._CTX.store.get("verbose_log") is True)
-# 兼容层：宿主 token 不可用（写失败/旧 worker）→ 放行但 ack 标 missing
+# 修订：宿主持久化失败（token 不可用）→ 拒写 fail closed（设置写路径绝不降级为
+# 无鉴权；旧"接受但留证"兼容层已根除）。
 gui._BUS_TOKEN["v"] = ""
 a = send("compat1", "bus_enabled", False, with_token=False)
-ck("F5: degraded (no token file) accepts", a.get("ok") is True)
-ck("F5: degraded ack marked missing", a.get("token") == "missing")
+ck("F5: token-unavailable host refuses writes", a.get("ok") is False)
+ck("F5: refusal explains unavailable token",
+   "token" in str(a.get("error") or ""))
+ck("F5: refused-under-no-token not written", "bus_enabled" not in gui._CTX.store)
 gui._BUS_TOKEN["v"] = TOKEN
 a = send("compat2", "bus_enabled", True, token=TOKEN)
 ck("F5: token restored -> auth back on", a.get("ok") is True and a.get("token") == "ok")

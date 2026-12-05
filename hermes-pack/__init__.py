@@ -15,13 +15,14 @@ def _setup(parser):
     parser.add_argument("--no-default-excludes", action="store_true",
                         help="只用你的 --exclude-file，不带内置黑名单")
     parser.add_argument("--include-secrets", action="store_true",
-                        help="默认排除的密钥/配置/记忆库（.env、config.yaml、credential*.json、*.db）也打进包")
+                        help="默认排除的密钥/配置/记忆库（.env、config.yaml、credential*.json、*.db）也打进包；"
+                             "会话库 state.db 以 SQLite 一致性快照收录（WAL 不单独进包），仅解除 SECRET 组，目录排除不受影响")
     parser.add_argument("--dry-run", action="store_true",
-                        help="只统计与报告，不写 zip")
+                        help="只统计与报告，不写 zip；默认排除面是部分导出（state.db/profiles/媒体等不在包内），报告会把敏感命中逐条列出")
     parser.add_argument("--store", action="store_true",
                         help="不压缩直接存（更快、更大）")
     parser.add_argument("--force", action="store_true",
-                        help="gateway 在跑也照打（WAL 一致性风险自负）")
+                        help="gateway 在跑也照打（普通文件可能跨时刻不一致；数据库始终以一致性快照收录）")
 
 
 def _handler(args):

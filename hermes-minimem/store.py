@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sqlite3
 import threading
 import time
@@ -141,7 +140,9 @@ class Store:
                 self._conn.commit()
                 self.set_meta("schema_version", SCHEMA_VERSION)
             elif stored == "1":
-                self._backup_v1(path)
+                # Back up through THIS connection: its transaction view already
+                # contains every committed WAL row (see _backup_v1).
+                self._backup_v1(path, self._conn)
                 self._migrate_v1(cur)
             elif stored != SCHEMA_VERSION:
                 # PROMPT.md §4.3: a version we do not know must fail loudly. Silently reading
@@ -165,23 +166,52 @@ class Store:
         return row[0] if row else None
 
     @staticmethod
-    def _backup_v1(path: str) -> None:
+    def _backup_v1(path: str, conn: Optional["sqlite3.Connection"] = None) -> None:
+        """Consistent snapshot of the v1 database before the additive migration.
+
+        Uses SQLite's online backup API (``Connection.backup``), NOT a file copy:
+        the old wal_checkpoint + ``shutil.copy2`` pair lost every commit that a
+        sibling WAL reader pinned (checkpoint blocks → copy silently missed rows),
+        and copying a db mid-write can bake a torn image into the backup. The
+        backup API reads through the connection's own transaction view, so the
+        snapshot contains every committed row, WAL included, byte-consistently.
+        """
         stamp = time.strftime("%Y%m%dT%H%M%S")
         backup = os.path.join(os.path.dirname(os.path.abspath(path)) or ".",
                               f"{os.path.basename(path)}.v1-backup-{stamp}.sqlite")
         if os.path.exists(backup):  # a crash/retry in the same second must not overwrite a copy
             backup = f"{backup}.1"
-        # Best effort: fold the live WAL into the file before copying, so the backup is not
-        # missing the most recent writes of a sibling process.
+        source = conn
+        opened = None
         try:
-            conn = sqlite3.connect(path, timeout=5)
+            if source is None:  # standalone call (no live handle): open read-only-ish
+                opened = sqlite3.connect(path, timeout=10)
+                source = opened
+            with open(backup, "wb") as sink:
+                sink.flush()
+            dst = sqlite3.connect(backup)
             try:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                source.backup(dst)
             finally:
-                conn.close()
-        except sqlite3.Error:
-            pass
-        shutil.copy2(path, backup)
+                dst.close()
+        except sqlite3.Error as exc:
+            # PROMPT.md 迁移安全: a v1 db we cannot snapshot consistently must not be
+            # migrated over — refuse loudly instead of mutating the only copy.
+            raise RuntimeError(
+                f"minimem: v1 backup failed ({exc}); migration aborted, {path} untouched. "
+                "Close other minimem processes (gateway/CLI) and retry."
+            ) from exc
+        finally:
+            if opened is not None:
+                try:
+                    opened.close()
+                except sqlite3.Error:
+                    pass
+            if not os.path.isfile(backup) or os.path.getsize(backup) == 0:
+                try:
+                    os.remove(backup)
+                except OSError:
+                    pass
 
     def _migrate_v1(self, cur: sqlite3.Cursor) -> None:
         try:

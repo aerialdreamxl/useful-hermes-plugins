@@ -7,8 +7,9 @@
  *
  * Data flows through this plugin's own backend namespace:
  *   ctx.rest('/sessions')                 -> list
- *   ctx.rest('/sessions/:id/messages')    -> raw trace rows
- *   ctx.rest('/sessions/:id/export')      -> OpenAI messages[] payload
+ *   ctx.rest('/sessions/:id/messages')    -> host-projected display rows
+ *   ctx.rest('/sessions/:id/export')      -> OpenAI messages[] replay
+ *   ctx.rest('/sessions/:id/export?format=archive') -> raw row archive
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  * Imports limited to @hermes/plugin-sdk, react, react/jsx-runtime.
@@ -54,7 +55,9 @@ function prettyArgs(raw) {
 
 function truncate(text, max) {
   if (text == null) return ''
-  const s = String(text)
+  // Structured (content-part array) rows arrive from the display endpoint as
+  // JSON values; String() would paint [object Object].
+  const s = typeof text === 'string' ? text : JSON.stringify(text, null, 2)
   return s.length > max ? `${s.slice(0, max)}…` : s
 }
 
@@ -185,16 +188,17 @@ function MessageCard({ m }) {
 
   // content — long bodies get folded, short ones inline
   if (m.content != null && m.content !== '') {
-    const long = String(m.content).length > 1500
+    const shown = typeof m.content === 'string' ? m.content : JSON.stringify(m.content, null, 2)
+    const long = shown.length > 1500
     children.push(
       long
         ? jsx(Foldable, {
-            label: `content · ${String(m.content).length} chars`,
-            children: m.content
+            label: `content · ${shown.length} chars`,
+            children: shown
           })
         : jsx('div', {
             className: 'mt-1 text-[0.8125rem] whitespace-pre-wrap break-words',
-            children: m.content
+            children: shown
           })
     )
   }
@@ -293,15 +297,16 @@ function TracePane({ sessionId, rest }) {
 // export
 // ---------------------------------------------------------------------------
 
-async function exportSession(sessionId, rest) {
-  const data = await rest(`/sessions/${encodeURIComponent(sessionId)}/export`)
+async function exportSession(sessionId, rest, format) {
+  const suffix = format === 'archive' ? '?format=archive' : ''
+  const data = await rest(`/sessions/${encodeURIComponent(sessionId)}/export${suffix}`)
   const blob = new Blob([JSON.stringify(data, null, 2)], {
     type: 'application/json'
   })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `trace_${sessionId}.json`
+  a.download = `${format === 'archive' ? 'archive_' : 'trace_'}${sessionId}.json`
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -415,7 +420,7 @@ function TracePage({ ctx }) {
                     disabled: exporting,
                     onClick: () => {
                       setExporting(true)
-                      exportSession(sel, ctx.rest)
+                      exportSession(sel, ctx.rest, 'openai')
                         .then(n =>
                           host.notify({
                             kind: 'success',
@@ -431,6 +436,29 @@ function TracePage({ ctx }) {
                         .finally(() => setExporting(false))
                     },
                     children: exporting ? 'Exporting…' : '⬇ Export messages[] JSON'
+                  }),
+                  jsx(Button, {
+                    size: 'sm',
+                    disabled: exporting,
+                    title: 'Raw state.db rows with active/compacted/display flags (not a Chat Completions body)',
+                    onClick: () => {
+                      setExporting(true)
+                      exportSession(sel, ctx.rest, 'archive')
+                        .then(() =>
+                          host.notify({
+                            kind: 'success',
+                            message: `Exported raw archive → archive_${sel}.json`
+                          })
+                        )
+                        .catch(e =>
+                          host.notify({
+                            kind: 'error',
+                            message: `Archive export failed: ${(e && e.message) || e}`
+                          })
+                        )
+                        .finally(() => setExporting(false))
+                    },
+                    children: exporting ? 'Exporting…' : '⬇ Raw archive'
                   })
                 ]
               })

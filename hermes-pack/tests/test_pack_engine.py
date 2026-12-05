@@ -10,11 +10,11 @@ import json
 import os
 import shutil
 import sys
-import tempfile
+import sqlite3
 import unittest
 import uuid
 import zipfile
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,6 +68,8 @@ class FakeHome(unittest.TestCase):
         _mk(self.home, "state.db", "fake db")
         _mk(self.home, "state.db-wal", "fake wal")
         _mk(self.home, "cache/scratch_token.json", "cached")
+        _mk(self.home, "cache/documents/native-inputs/test.jpg", "fake media")
+        _mk(self.home, "profiles/demo/sessions/demo.jsonl", "fake profile")
         self.out = self.root / "out.zip"
         self.addCleanup(shutil.rmtree, self.root, True)
 
@@ -100,18 +102,22 @@ class TestDefaults(FakeHome):
         self.assertNotIn("+ state.db", out)
 
     def test_db_hint_via_negation_rules(self):
-        """! 规则救回 *.db 后，dry-run 要提示宿主 hermes backup 一致性快照。"""
+        """SQLite 旁车即使被 ! 规则放行，也不能出现在预演收录清单里。"""
         ex = self.root / "mine.txt"
         ex.write_text("!*.db\n!*.db-wal\n", encoding="utf-8")
         rc, out = self._run(dry_run=True, exclude_file=str(ex))
         self.assertEqual(rc, 0)
         self.assertIn("+ state.db", out)
-        self.assertIn("hermes backup", out)
+        self.assertNotIn("+ state.db-wal", out)
+        self.assertIn("一致性快照", out)
 
     def test_package_zip_and_manifest(self):
         """实际 ZIP 内容与清单：清单来自已成功写入条目，memories 进包、凭据不进。"""
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
+        self.assertIn("部分导出", out)
+        for omitted in ("state.db", "profiles/", "媒体"):
+            self.assertIn(omitted, out)
         self.assertTrue(self.out.exists())
         with zipfile.ZipFile(self.out) as zf:
             names = set(zf.namelist())
@@ -120,7 +126,8 @@ class TestDefaults(FakeHome):
             self.assertIn("environments/gateway-ui-qt/env.json", names)
             self.assertIn("skills/demo/SKILL.md", names)
             for secret in (".env", "auth.json", "config.yaml",
-                           "state.db", "state.db-wal", "cache/scratch_token.json"):
+                           "state.db", "state.db-wal", "cache/scratch_token.json",
+                           "cache/documents/native-inputs/test.jpg", "profiles/demo/sessions/demo.jsonl"):
                 self.assertNotIn(secret, names, f"{secret} 不应进包")
             m = json.loads(zf.read("_hermes-pack-manifest.json").decode("utf-8"))
             # 清单=实写集合（含 manifest 自身以外的全部）
@@ -165,6 +172,60 @@ class TestMissingExitCode(FakeHome):
     def test_clean_run_still_zero(self):
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
+
+
+class TestSQLiteSnapshots(FakeHome):
+    def test_wal_commit_is_in_standalone_snapshot(self):
+        for rel in ("state.db", "plugins/demo/content.sqlite3", "plugins/demo/content.data"):
+            with self.subTest(rel=rel):
+                source = self.home / rel
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.unlink(missing_ok=True)
+                Path(str(source) + "-wal").unlink(missing_ok=True)
+                self.out = self.root / (source.name + ".zip")
+                ex = _mk(self.root, "allowlist.txt", "!/state.db\n!*.db-wal\n!*.sqlite*\n" if rel == "state.db" else "!*.sqlite*\n")
+                with closing(sqlite3.connect(source)) as writer:
+                    self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+                    writer.execute("PRAGMA wal_autocheckpoint=0")
+                    writer.execute("CREATE TABLE demo (value)")
+                    writer.commit()
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    writer.execute("INSERT INTO demo VALUES ('committed'), ('kept')")
+                    writer.commit()
+                    writer.execute("INSERT INTO demo VALUES ('uncommitted')")
+                    self.assertGreater(Path(str(source) + "-wal").stat().st_size, 0)
+                    rc, out = self._run(exclude_file=str(ex))
+                    self.assertEqual(rc, 0, out)
+                    with zipfile.ZipFile(self.out) as zf:
+                        self.assertIn(rel, zf.namelist())
+                        for sidecar in ("-wal", "-shm", "-journal"):
+                            self.assertNotIn(rel + sidecar, zf.namelist())
+                        standalone = self.root / "restored" / source.name
+                        standalone.parent.mkdir(exist_ok=True)
+                        standalone.write_bytes(zf.read(rel))
+                    with closing(sqlite3.connect(standalone)) as restored:
+                        self.assertEqual(restored.execute("SELECT value FROM demo").fetchall(),
+                                         [("committed",), ("kept",)])
+                        self.assertEqual(restored.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+
+    def test_bad_database_is_reported_not_raw_copied(self):
+        rc, out = self._run(include_secrets=True)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("SQLite 快照失败", out)
+        self.assertNotIn("[OK]", out)
+        with zipfile.ZipFile(self.out) as zf:
+            names = zf.namelist()
+            self.assertNotIn("state.db", names)
+            self.assertNotIn("state.db-wal", names)
+            m = json.loads(zf.read("_hermes-pack-manifest.json"))
+            self.assertEqual(m["missing_count"], 1)
+            self.assertEqual(m["missing_sample"], ["state.db"])
+
+    def test_existing_output_is_never_overwritten(self):
+        self.out.write_bytes(b"user file")
+        rc, out = self._run(include_secrets=True)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.out.read_bytes(), b"user file")
 
 
 class TestSensitiveUnit(unittest.TestCase):

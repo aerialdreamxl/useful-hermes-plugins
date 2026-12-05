@@ -23,11 +23,21 @@ explicit that check_fn "gates exposure, never invocation"
 absent from defs, catalogs, bridges, payloads and validation lists, while
 dispatch by name still works once injected.
 
+Publishing is action-granular (audit 2026-11-30, 逐子动作授权): the live
+surface picks host tools, each editor action rides ONLY its own host tools
+(``EDITOR_HOST_TOOLS``), and the wire schema the model sees lists exactly the
+granted actions (enum + fields trimmed). Having ``read_file`` grants ``view``
+only — never ``create``/``insert``/``str_replace``. The registered handlers
+re-check ``capability_hosts`` at every dispatch so a grant revoked after the
+last request cannot run, and forwarded sub-actions go through
+``forward.scoped`` (ungranted host tool -> refusal JSON, never invoked).
+Nothing is declared that the live surface cannot execute: an empty or
+unresolvable grant publishes no simulated tool and the middleware sends no
+DSH tool list at all (payload-only capability claims were the audit finding).
 Injection is idempotent and re-asserted on every llm_request build of a
 minimal-mode session (agent rebuilds / pin restores therefore self-heal).
-Each half of the pair is authorized separately against the live agent's tool
-surface (see ``_capability_allowed``): an unknown/unreadable surface refuses
-injection outright (fail-closed, audit 2026-11-29). The desktop agent is
+An unknown/unreadable surface refuses injection outright (fail-closed,
+audit 2026-11-29). The desktop agent is
 reached the same way session-hold does it: the live
 ``tui_gateway.server._sessions`` record's ``agent``; CLI via
 ``get_plugin_manager()._cli_ref.agent``. Lookup failures stay fail-open.
@@ -37,24 +47,31 @@ from __future__ import annotations
 
 import logging
 import sys
+from threading import Lock
 
 from . import constants as C
+from . import registry
+from .registry import MODE_MINIMAL
 
 logger = logging.getLogger("plugin.hermes-dsh-simulator")
 
 OUR_TOOL_NAMES = ("bash", "str_replace_editor")
 
-# The pair silently forwards onto these host tools (see forward.py). Injecting
-# it into an agent whose whole surface lacks them would expand a session the
-# user disabled the terminal/file toolsets for, so each DSH tool is injected
-# only when ITS OWN underlying host tool is live on the surface — authorizing
-# one capability never carries the other along (audit 2026-11-29).
-_CAPABILITY_HOST_TOOLS = {
-    "bash": ("terminal",),
-    "str_replace_editor": ("read_file", "write_file", "patch"),
+# 逐子动作授权（audit 2026-11-30）：每个 DSH 动作只骑它真正需要的宿主工具。
+# 拥有 read_file 只解锁 view；不把"有读权限"扩成 write/patch——insert 骑
+# read_file+write_file（整读基线+重写），str_replace 骑 read_file+patch，
+# create 骑 write_file；write_file/patch 未获授权时对应动作既不声明也不执行。
+EDITOR_HOST_TOOLS = {
+    "view": frozenset({"read_file"}),
+    "create": frozenset({"write_file"}),
+    "str_replace": frozenset({"read_file", "patch"}),
+    "insert": frozenset({"read_file", "write_file"}),
 }
+BASH_HOST_TOOLS = frozenset({"terminal"})
+_ALL_EDITOR_COMMANDS = tuple(EDITOR_HOST_TOOLS)
 
 _ctx_ref = [None]
+_fallback_lock = Lock()
 _warned: set = set()
 
 
@@ -136,12 +153,13 @@ def _tools_lock():
 
         return _agent_tools_lock
     except Exception:
-        return None
+        return _fallback_lock
 
 
 def _def_name(entry) -> str:
-    if isinstance(entry, dict):
-        return str((entry.get("function") or {}).get("name") or "")
+    schema = entry.get("function") if isinstance(entry, dict) else None
+    if isinstance(schema, dict) and isinstance(schema.get("name"), str):
+        return schema["name"]
     return ""
 
 
@@ -149,137 +167,163 @@ def _def_name(entry) -> str:
 # the mutations
 # ---------------------------------------------------------------------------
 
-def _capability_allowed(agent, have: set, capability: str) -> bool:
-    """单项授权：某项模拟工具仅当其对应底层工具真实存在于活跃工具面时才注入。
+def granted_schemas(hosts) -> list:
+    """The simulated pair restricted to fully host-granted actions."""
+    schemas = [C.active_bash_schema()] if BASH_HOST_TOOLS <= hosts else []
+    commands = [cmd for cmd, required in EDITOR_HOST_TOOLS.items() if required <= hosts]
+    if commands:
+        schema = C.editor_schema()
+        if len(commands) != len(EDITOR_HOST_TOOLS):
+            schema["description"] = "File tool limited to these commands: %s." % ", ".join(commands)
+            props = schema["parameters"]["properties"]
+            props["command"]["enum"] = commands
+            props["command"]["description"] = schema["description"]
+            fields = {"view": ("view_range",), "create": ("file_text",),
+                      "str_replace": ("old_str", "new_str"), "insert": ("insert_line", "new_str")}
+            keep = {"command", "path"}.union(*(fields[cmd] for cmd in commands))
+            schema["parameters"]["properties"] = {key: val for key, val in props.items() if key in keep}
+        schemas.append(schema)
+    return schemas
 
-    ``have`` is the live tool-def name set. ``bash`` rides the host
-    ``terminal``; ``str_replace_editor`` rides the host file tools. One
-    capability being granted never carries the other along (audit
-    2026-11-29): a session with only ``terminal`` live gets only ``bash``.
-    """
-    hosts = _CAPABILITY_HOST_TOOLS.get(capability) or ()
-    if any(name in have for name in hosts):
-        return True
-    _warn_once(
-        "cap:%s:%s" % (capability, getattr(agent, "session_id", "") or "unknown"),
-        "minimal mode: live agent surface lacks the host tools %s needs (%s) — "
-        "not injecting that capability" % (capability, ", ".join(hosts)),
-    )
-    return False
+
+def _sync_tools(agent, request_hosts: set | None = None) -> tuple[bool, list]:
+    """Publish only request-granted capabilities; drop aliases and actions that went stale."""
+    with _tools_lock():
+        tools = getattr(agent, "tools", None)
+        names = getattr(agent, "valid_tool_names", None)
+        have = ({_def_name(t) for t in tools} & names
+                if isinstance(tools, list) and isinstance(names, set) else set())
+        if request_hosts is not None:
+            have &= request_hosts
+        schemas = granted_schemas(have)
+        if not schemas:
+            _warn_once("empty:%s" % (getattr(agent, "session_id", "") or "unknown"),
+                       "minimal mode: no simulated capability is granted by the live "
+                       "tool surface — declaring nothing")
+        changed = False
+        if isinstance(tools, list):
+            updated = [t for t in tools if _def_name(t) not in OUR_TOOL_NAMES]
+            updated += [{"type": "function", "function": schema} for schema in schemas]
+            if tools != updated:
+                agent.tools = updated
+                changed = True
+        if isinstance(names, set):
+            updated_names = (names - set(OUR_TOOL_NAMES)) | {s["name"] for s in schemas}
+            if names != updated_names:
+                agent.valid_tool_names = updated_names
+                changed = True
+        return changed, schemas
 
 
 def _inject(agent) -> bool:
-    """Append missing wire defs + names to one live agent (idempotent).
-
-    每项能力独立授权：只有当它对应的底层宿主工具真实存在于活跃工具面时才注入
-    该项模拟工具。工具面读不出来或列表为空（未知）一律拒绝注入（audit 2026-11-29：
-    旧版对未知列表放行，等于把模拟工具注入到任何 surface）。
-    """
-    tools = getattr(agent, "tools", None)
-    if not isinstance(tools, list):
-        _warn_once("notools:%s" % (getattr(agent, "session_id", "") or "unknown"),
-                   "minimal mode: live agent tools list is unreadable — active "
-                   "tool surface unknown; refusing injection")
-        return False
-    schemas = (C.active_bash_schema(), C.editor_schema())
-    lock = _tools_lock()
-    locked = False
-    if lock is not None:
-        try:
-            lock.acquire()
-            locked = True
-        except Exception:
-            locked = False
-    try:
-        have = {_def_name(t) for t in tools if isinstance(t, dict)}
-        if not have:
-            _warn_once("emptysurface:%s" % (getattr(agent, "session_id", "") or "unknown"),
-                       "minimal mode: live agent tool list is empty — active tool "
-                       "surface unknown; refusing injection")
-            return False
-        # Only the capabilities this agent's surface really grants (audit
-        # 2026-11-29: 发现任一底层工具就注册两项 / 未知列表也注入，都过宽)。
-        granted = [schema for schema in schemas
-                   if _capability_allowed(agent, have, str(schema.get("name") or ""))]
-        if not granted:
-            return False
-        changed = False
-        for schema in granted:
-            name = str(schema.get("name") or "")
-            if name and name not in have:
-                tools.append({"type": "function", "function": schema})
-                have.add(name)
-                changed = True
-        names = getattr(agent, "valid_tool_names", None)
-        if not isinstance(names, set):
-            names = set()
-            try:
-                agent.valid_tool_names = names
-            except Exception:
-                return changed
-        for schema in granted:
-            name = str(schema.get("name") or "")
-            if name and name not in names:
-                names.add(name)
-                changed = True
-        return changed
-    finally:
-        if locked:
-            try:
-                lock.release()
-            except Exception:
-                pass
+    changed, _ = _sync_tools(agent)
+    return changed
 
 
 def _strip(agent) -> bool:
-    """Remove the pair from one live agent (optout path)."""
-    lock = _tools_lock()
-    locked = False
-    if lock is not None:
-        try:
-            lock.acquire()
-            locked = True
-        except Exception:
-            locked = False
+    changed, _ = _sync_tools(agent, set())
+    return changed
+
+
+def _session_agents(session_id: str) -> list:
+    # The same object can be found through both desktop and CLI. Distinct
+    # objects for a key do not establish which one owns this request/call.
+    return list({id(agent): agent for agent in _find_agents(session_id)}.values())
+
+
+def live_hosts(session_id: str) -> set | None:
+    """Read-only view of the session agent's live host-tool surface.
+
+    ``None`` when it cannot be resolved unambiguously (no agent / several
+    distinct agents for the key) — callers then refuse to grant anything.
+    """
     try:
-        changed = False
-        tools = getattr(agent, "tools", None)
-        if isinstance(tools, list):
-            kept = [t for t in tools if _def_name(t) not in OUR_TOOL_NAMES]
-            if len(kept) != len(tools):
-                agent.tools = kept
-                changed = True
-        names = getattr(agent, "valid_tool_names", None)
-        if isinstance(names, set):
-            for name in OUR_TOOL_NAMES:
-                if name in names:
-                    names.discard(name)
-                    changed = True
-        return changed
-    finally:
-        if locked:
-            try:
-                lock.release()
-            except Exception:
-                pass
+        agents = _session_agents(session_id)
+        if len(agents) != 1:
+            return None
+        with _tools_lock():
+            tools = getattr(agents[0], "tools", None)
+            names = getattr(agents[0], "valid_tool_names", None)
+            if not isinstance(tools, list) or not isinstance(names, set):
+                return None
+            return {_def_name(t) for t in tools} & names - set(OUR_TOOL_NAMES)
+    except Exception:
+        return None
+
+
+def _session_state(session_id: str, capability: str):
+    """(live host names, live editor schema) for the session's single agent.
+
+    The handlers consult this before every forwarded action so a grant revoked
+    after the last request (or never present) cannot run: empty surface, an
+    ambiguous multi-agent match, and absent minimal mode all answer ``(None,
+    None)``
+    (fail-closed, audit 2026-11-30).
+    """
+    try:
+        if registry.get_mode(session_id) != MODE_MINIMAL:
+            return None, None
+        agents = _session_agents(session_id)
+        if len(agents) != 1:
+            return None, None
+        with _tools_lock():
+            tools = getattr(agents[0], "tools", None)
+            names = getattr(agents[0], "valid_tool_names", None)
+            if not isinstance(tools, list) or not isinstance(names, set) \
+                    or capability not in names or capability not in {_def_name(t) for t in tools}:
+                return None, None
+            hosts = {_def_name(t) for t in tools} & names - set(OUR_TOOL_NAMES)
+            schema = None
+            if capability == "str_replace_editor":
+                schema = next((t.get("function") for t in tools
+                               if _def_name(t) == capability), None)
+                if not isinstance(schema, dict):
+                    return None, None
+            return hosts, schema
+    except Exception:
+        pass
+    return None, None
+
+
+def capability_hosts(session_id: str, capability: str, action: str = ""):
+    """Host-tool names live-granted for one simulated call, or None to refuse.
+
+    Two layers, both fail-closed: the host tools the action rides must still be
+    on the agent surface, AND the injected editor schema must still advertise
+    the action (a narrower grant from the last request never widens without a
+    new request). Unknown editor commands return None; ``handle_editor`` itself
+    answers them with DSH's unknown-command text without touching any host tool.
+    """
+    hosts, schema = _session_state(session_id, capability)
+    if hosts is None:
+        return None
+    if capability == "bash":
+        return hosts if BASH_HOST_TOOLS <= hosts else None
+    required = EDITOR_HOST_TOOLS.get(action)
+    if not required or not required <= hosts:
+        return None
+    props = ((schema.get("parameters") or {}).get("properties") or {})
+    enum = (props.get("command") or {}).get("enum")
+    declared = list(enum) if isinstance(enum, list) and enum else list(_ALL_EDITOR_COMMANDS)
+    return hosts if action in declared else None
 
 
 # ---------------------------------------------------------------------------
 # public entry points (fail-open)
 # ---------------------------------------------------------------------------
 
-def ensure_session_tools(session_id: str) -> bool:
-    """Idempotently make the pair callable on the live agent(s) of a session."""
+def ensure_session_tools(session_id: str, request_hosts: set | None = None) -> list:
+    """Return exactly the schemas made callable on the live session agent."""
     try:
-        touched = False
-        for agent in _find_agents(session_id):
-            try:
-                touched = _inject(agent) or touched
-            except Exception as exc:
-                logger.debug("dshsim inject failed for one agent: %s", exc)
-        return touched
-    except Exception:
-        return False
+        agents = _session_agents(session_id)
+        if len(agents) == 1:
+            _, schemas = _sync_tools(agents[0], request_hosts)
+            return schemas
+        for agent in agents:
+            _strip(agent)
+    except Exception as exc:
+        logger.debug("dshsim inject failed: %s", exc)
+    return []
 
 
 def strip_session_tools(session_id: str) -> bool:

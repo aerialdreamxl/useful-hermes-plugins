@@ -1,6 +1,6 @@
 name: paperhermes
-version: 0.5.5
-description: "外发载荷瘦身：折叠 eager 工具/参数 description 与 Skills 索引描述（名字全在场），可选工具结果清理/外置。v0.5：首调后 session_id 级绝对冻结 + /paperhermes meltdown 用户急停 + 逐键补齐；v0.5.1：模型切换视为新会话；v0.5.2：M8 摘要库（现场构建清单、缺失即退回首句折叠）；v0.5.3：折叠保留规则句、参数折叠保留枚举字面量、技能告知行按净益取舍、结果处理跟随折叠门控；v0.5.4：技能主动发现提示（独立开关，默认关，介入时注入）；v0.5.5：spill 24h 惰性清理、observe.log 10MB 轮转、stats CLI 子命令、依赖键 WARN 一次、error_streak 成功重置。"
+version: 0.5.8
+description: "按会话冻结外发工具说明与技能索引的可选折叠；只缩写有会话内回读路径的工具。提供永久会话急停、无损 JSON 去格式化和受限的本地结果外置。"
 kind: standalone
 author: Feather
 license: MIT
@@ -15,17 +15,17 @@ config_schema:
   observe:
     type: bool
     label: "观测（只记日志，不改载荷）"
-    description: "true=每请求记 pre/post 字节与折叠量到 $HERMES_HOME/paperhermes/observe.log。只读项，默认 true（D11）。"
+    description: "true=每请求记 pre/post 序列化字符数与折叠量到 $HERMES_HOME/paperhermes/observe.log。只读项，默认 true（D11）。"
     default: true
   observe_composition:
     type: bool
     label: "请求构成账 (M0.5)"
-    description: "true=每请求追加 system/tools/参数描述/历史/工具结果的分区字节数，并按 api_request_id 关联真实 usage 回执。只读，量更大，默认 false。"
+    description: "true=每请求追加 system/tools/参数描述/历史/工具结果的分区字符数，并按 api_request_id 关联真实 usage 回执。只读，量更大，默认 false。"
     default: false
   fold_tool_desc:
     type: bool
     label: "折叠工具描述 (M1)"
-    description: "true=外发 tools 数组里各工具 description 折为首句摘要（≤fold_first_sentence_max_chars）。可调用性不动。"
+    description: "true=只对可用 tool_describe 回读的工具折叠描述；完整规则句放不下则保留原文。可调用性不动。"
     default: false
   fold_tool_param_desc:
     type: bool
@@ -47,10 +47,15 @@ config_schema:
     label: "技能保留触发句 (M7)"
     description: "true=技能行保留名字+首句触发语而非仅名字（依赖 fold_skills_index=true）。召回 A/B 未过门前建议保持 false。"
     default: false
+  harvest_tool_originals:
+    type: bool
+    label: "持久化会话工具原文"
+    description: "默认关。true=另存当前会话出现过的工具定义，供显式运行 compact-tools 时补充现场目录；不收集工具执行结果。可能包含私有工具描述。"
+    default: false
   inject_skill_search_hint:
     type: bool
     label: "技能主动发现提示 (v0.5.4)"
-    description: "true=本会话折叠实际介入时，额外向 system 注入一句主动搜索技能的指令（中/英按模型名选）；不额外折任何内容，技能索引没被折时同样提醒。默认 false；净益门按实际注入的这条文本计字节。"
+    description: "true=本会话折叠实际介入时，额外向 system 注入一句主动搜索技能的指令（中/英按模型名选）；不额外折任何内容，技能索引没被折时同样提醒。默认 false；净益门按实际注入的这条文本计字符。"
     default: false
   keep_eager:
     type: list
@@ -69,13 +74,13 @@ config_schema:
     default: 120
   min_savings_chars:
     type: int
-    label: "净益门 (chars)"
-    description: "本轮预估回收减去告知行字节后低于此值→整轮不介入。首请求定型后冻结。"
+    label: "净收益门槛（字符）"
+    description: "预估缩短字符数减去告知行字符数后低于此值，不折叠。首请求定型后冻结。"
     default: 2048
   use_compact_store:
     type: bool
     label: "忠实摘要库 (M8)"
-    description: "true=工具描述改用 hermes paperhermes compact-tools 生成的摘要（逐字段 sha256 校验）；缺失/过期/被安全闸门拒绝的工具退回首句折叠并保留规则句。库文件 tool_compact.json 不存在时本条自动失效。"
+    description: "true=工具描述改用 hermes paperhermes compact-tools 生成的摘要（逐字段 sha256 校验）；缺失/过期/被安全闸门拒绝的工具退回首句折叠并保留规则句。只有 M1 开启且有回读时才退回首句；库缺失或过期时不使用库摘要。"
     default: false
   audit_defer:
     type: bool
@@ -85,22 +90,27 @@ config_schema:
   minify_json_tool_results:
     type: bool
     label: "JSON 结果去格式化 (M5a)"
-    description: "true=可完整解析的 JSON 工具结果去缩进空白。terminal 工具永不处理。"
+    description: "true=移除有效 JSON 的字符串外空白，保留键顺序、重复键、数值及转义字面量。terminal 永不处理。"
     default: false
   strip_terminal_progress_noise:
     type: bool
     label: "终端噪音清理 (M5b)"
-    description: "true=工具结果去 ANSI、进度条中间帧与连续重复行。terminal 工具永不处理。"
+    description: "true=仅清理 process_manage 查询输出中明确的回车重绘进度帧；保留普通行、重复行、错误及状态字段。terminal 永不处理。"
     default: false
   spill_large_tool_results:
     type: bool
     label: "大结果外置 (M6)"
-    description: "true=超过 spill_min_chars 的非 terminal 结果写入本地 spill/ 目录，载荷里只留头尾+读取路径。省略段可从文件逐字节取回。"
+    description: "true=只在可确认 read_file 能读宿主路径时外置合格的纯文本结果。结构化、失败和内置排除项不外置；权限无法保证时保留原结果。"
+    default: false
+  spill_search_hint:
+    type: bool
+    label: "外置结果：单文件搜索提示"
+    description: "仅在 M6 成功且本轮直接提供 search_files 和 read_file 时，提示按关键词定位单个原文文件。完整原文和预览不变；新会话生效。"
     default: false
   spill_min_chars:
     type: int
     label: "外置触发阈值 (chars)"
-    description: "结果超过该字符数才外置。默认 20000 低于宿主 terminal 输出上限 50000（tool_output.max_bytes），否则永不触发。冻结后不可改。"
+    description: "合格的非 terminal 纯文本结果超过该字符数才尝试外置；与 terminal 字节上限无关。冻结后不可改。"
     default: 20000
   spill_head_chars:
     type: int
@@ -115,5 +125,5 @@ config_schema:
   spill_exclude_tools:
     type: list
     label: "外置排除工具"
-    description: "点名的工具结果永不外置；terminal 永远内建排除。"
+    description: "点名的工具结果永不外置；terminal、read_file 等关键工具始终内建排除。"
     default: []

@@ -5,30 +5,15 @@
   shardx   本机 ShardX 指纹浏览器，经其本地 HTTP API 启动 profile 拿 CDP ws URL
   cdp      任意 Chromium CDP 端点（ws://…/devtools/browser/… 或 http://host:port）
 
-机制（对 v0.22.2 源码取证）：
-- tools/browser_use_cli.py 的 _resolve_backend_cdp 优先序：BU_CDP_* env（本进程内注入）
-  > BROWSER_CDP_URL env / browser.cdp_url > cloud provider > 本地引擎。
-  本插件把解析出的 CDP URL 写进 os.environ["BROWSER_CDP_URL"]，即劫持该优先序第 2 级，
-  browser_exec 与 built-in browser_* 两条工具面都逐次读它，无需改核心。
-- harness daemon 与 agent-browser daemon 都只在冷启动时快照 env（browser_use_cli.py:669
-  注释实锤）。因此每次切换/漂移后必须：
-    a) 对 harness：等价 stop_harness_daemons() 的 per-BU_NAME --reload；
-    b) 对 agent-browser：_run_browser_command(cache_key,"close") 撕掉旧 daemon。
-- 会话作用域：上游没有会话级 provider 槽位（_get_cloud_provider/_get_cdp_override 全是
-  进程级），故插件自带作用域层：register_middleware("tool_request") 在每次 browser_* 派发前
-  对比「本会话 desired」与「进程 attached」，不一致 → 换端点 + 重启 daemon 再继续。
-  状态纯内存、进程生命周期 = 天然「仅本会话生效」。
+机制：使用宿主 profile 级 live-CDP 接口。切换与 browser_* 执行共用一把锁，
+核对后端后持锁直到工具返回；状态按宿主 profile 分开。旧宿主缺接缝时拒绝切换，完全不写进程 env。
+独立宿主命令 /browser connect 不受插件锁控制，不应在浏览器调用中途混用。
 
 ShardX 配置全部来自环境（$HERMES_HOME/.env 或进程环境）：
   SHARDX_BASE_URL（默认 http://127.0.0.1:40325）/ SHARDX_API_KEY（Bearer JWT）
   / SHARDX_BROWSER_NAME（默认 profile 名）。密钥经 agent.secret_scope.get_secret 解析，
   绝不打印值；日志只出现 profile 名与 URL（脱敏后）。
 
-已知局限（如实陈述）：
-- gateway 多路复用并发多会话时 env 是进程级的 → 两个会话切不同后端会 last-writer-wins
-  并互相触发 reload（乒乓）。单会话部署（本机现状）无此问题。
-- built-in browser_* 面在 /browser connect 等进程外通道也写同一 env 键时归属本插件管辖，
-  切换 default 会清掉它。
 """
 
 from __future__ import annotations
@@ -53,15 +38,22 @@ _PROVIDERS = ("default", "shardx", "cdp")
 
 # ── 会话作用域状态（纯内存）─────────────────────────────────────────────
 _lock = threading.RLock()
-# key(会话别名) -> {provider, extra, headless}
-_desired: Dict[str, Dict[str, Any]] = {}
-# 当前进程实际挂载的后端（全进程唯一，因为 env 是进程级）：
-# None = default；否则 {provider, cdp, shardx_profile_id, resolved_for_keys:{别名:切换时戳}}
-_attached: Optional[Dict[str, Any]] = None
-# attached 是为哪些会话键解析的（漂移检测只在「本会话的 desired != attached」时触发）
-_attached_owner: Dict[str, float] = {}
-# 同一 desired 的解析失败冷却，防每次 browser_* 调用都打 ShardX API
-_last_fail: Dict[str, Any] = {}
+_profile_states = {}
+
+
+def _has_execution_middleware():
+    try:
+        from hermes_cli.middleware import TOOL_EXECUTION_MIDDLEWARE, run_tool_execution_middleware
+        return TOOL_EXECUTION_MIDDLEWARE == "tool_execution" and callable(run_tool_execution_middleware)
+    except ImportError:
+        return False
+
+
+def _profile_state():
+    from hermes_constants import hermes_home_key
+    return _profile_states.setdefault(hermes_home_key(), {
+        "desired": {}, "attached": None, "owned_cdp": "", "last_fail": {},
+    })
 
 
 def _now() -> float:
@@ -317,30 +309,51 @@ def _discover_cdp_ws(url: str) -> str:
 
 
 # ── env 装载 / daemon 撕除 ──────────────────────────────────────────────
-def _set_process_cdp(cdp: Optional[str]) -> None:
-    """写/清进程级 BROWSER_CDP_URL —— 两条工具面逐次读取的唯一生效通道。"""
-    if cdp:
-        os.environ["BROWSER_CDP_URL"] = cdp
-    else:
-        os.environ.pop("BROWSER_CDP_URL", None)
-
-
-def _stop_harness_daemons_best_effort() -> None:
-    """上游同款：对已驱动过的 BU_NAME 逐个 --reload（daemon 只在 spawn 读一次 env）。"""
+def _seam_fns() -> Optional[tuple]:
+    """要求 profile 接口；老宿主没有时拒绝切换。"""
     try:
-        from tools.browser_use_cli import stop_harness_daemons
-        stop_harness_daemons()
-    except Exception as e:
-        logger.debug("browser-switcher: harness daemon stop failed (non-fatal): %s", e)
+        from tools.browser_session_cdp import live_cdp_override, set_live_cdp_override
+        from agent.secret_scope import is_multiplex_active
+        from hermes_constants import get_hermes_home_override
+        if is_multiplex_active() and get_hermes_home_override() is None:
+            return None
+        from tools.browser_session_lifecycle import cleanup_profile_browsers
+    except Exception:
+        return None
+
+    def _reap() -> None:
+        from hermes_constants import hermes_home_key
+        cleanup_profile_browsers(hermes_home_key())
+
+    return (set_live_cdp_override, _reap, live_cdp_override)
 
 
-def _close_agent_browser_daemons_best_effort() -> None:
-    """撕掉 agent-browser Node daemon（冷启动快照 env，不撕则新后端被静默忽略——2026-10-21 实测）。"""
-    try:
-        from tools.browser_tool_lifecycle import cleanup_all_browsers
-        cleanup_all_browsers()
-    except Exception as e:
-        logger.debug("browser-switcher: agent-browser cleanup failed (non-fatal): %s", e)
+def _mount(new_cdp: Optional[str], owned_cdp: str, detaching: bool) -> str:
+    """只写宿主 profile 接口，摘除时保留外部 /browser connect 发布值。"""
+    seam = _seam_fns()
+    if seam is not None:
+        publish, reap, live = seam
+        if detaching:
+            current = ""
+            try:
+                current = (live() or "").strip()
+            except Exception:
+                pass
+            if not owned_cdp and current:
+                return "skipped"  # 本插件从未挂载，lane 上是外部值 —— 零动作
+            if owned_cdp and current and current != owned_cdp:
+                return "skipped"  # 外部值已接管（用户 connect），不践踏
+        reap()
+        current = live() or None
+        publish(new_cdp or None)
+        try:
+            reap()
+        except Exception:
+            if (live() or None) == (new_cdp or None):
+                publish(current)
+            raise
+        return "mounted"
+    raise RuntimeError("宿主没有 profile live-CDP 接口，拒绝切换浏览器。")
 
 
 # ── 核心：把 desired 落到进程实际状态 ──────────────────────────────────
@@ -351,7 +364,6 @@ def _apply(desired: Dict[str, Any]) -> str:
     外做 —— _middleware 每次 browser_* 派发前抢同一把锁，持锁等网络会把其它线程全排住。
     """
     provider = desired["provider"]
-    global _attached
     # 1) 先解析新端点（解析失败 = 进程状态原样，调用方回滚 desired）
     if provider == "default":
         new_cdp, shard_pid = "", ""
@@ -366,7 +378,7 @@ def _apply(desired: Dict[str, Any]) -> str:
         raise RuntimeError(f"未知后端 '{provider}'")
     to_stop = ""
     with _lock:
-        old = _attached
+        old = _profile_state()["attached"]
         # 并发：解析期间别的线程已把同一 ShardX profile 挂上 → 复用它解析出的 cdp
         if provider == "shardx" and old and old.get("provider") == "shardx" \
                 and old.get("shardx_profile_id") == shard_pid and old.get("cdp"):
@@ -375,22 +387,18 @@ def _apply(desired: Dict[str, Any]) -> str:
         if old and old.get("provider") == "shardx" and old.get("shardx_profile_id") and old["shardx_profile_id"] != shard_pid:
             to_stop = old["shardx_profile_id"]
         # 3) 装载新 env + 撕两类 daemon + 清 CDP supervisor 缓存判定（下条工具调用自然重建）
-        _set_process_cdp(new_cdp or None)
-        _stop_harness_daemons_best_effort()
-        _close_agent_browser_daemons_best_effort()
+        mounted = _mount(new_cdp or None, _profile_state()["owned_cdp"], detaching=(provider == "default"))
+        _profile_state()["owned_cdp"] = new_cdp if mounted == "mounted" else ""
         if provider == "default":
-            _attached = None
+            _profile_state()["attached"] = None  # skipped 也算摘除：lane 上的外部值不归属本插件
         else:
-            _attached = {"provider": provider, "cdp": new_cdp, "shardx_profile_id": shard_pid,
-                         "extra": desired.get("extra", "")}
-        # owner 表刷新：当前所有已知别名 + 之前登记过的别名
-        for k in list(_attached_owner) :
-            _attached_owner[k] = _now()
+            _profile_state()["attached"] = {"provider": provider, "cdp": new_cdp, "shardx_profile_id": shard_pid,
+                         "extra": desired.get("extra", ""), "headless": desired.get("headless")}
         logger.info("browser-switcher: attached provider=%s", provider)
     if to_stop:
         # 锁外停工；期间别的线程若又挂回同一 profile 就跳过（别掐活着的浏览器）
         with _lock:
-            reused = ((_attached or {}).get("shardx_profile_id") or "") == to_stop
+            reused = ((_profile_state()["attached"] or {}).get("shardx_profile_id") or "") == to_stop
         if not reused:
             _shardx_stop(to_stop)
     if provider == "default":
@@ -402,26 +410,48 @@ def _apply(desired: Dict[str, Any]) -> str:
 
 def _status_line() -> str:
     with _lock:
-        provider = (_attached or {}).get("provider", "default")
+        provider = (_profile_state()["attached"] or {}).get("provider", "default")
         extra = ""
         if provider == "shardx":
             extra = f" profile={_shardx_default_name() or '?'}"
         elif provider == "cdp":
-            cdp = (_attached or {}).get("cdp", "")
+            cdp = (_profile_state()["attached"] or {}).get("cdp", "")
             extra = f" url={_redact_cdp_url(cdp)}"
     # 健康探测是 4s 的网络调用，放锁外（否则 /browserswitch 与 middleware 互堵）
     health = ""
     if provider == "shardx":
         health = "（launcher 在线）" if _shardx_health() else "（⚠ launcher 不在线）"
-    return f"当前会话后端: {provider or 'default'}{extra}{health}；作用域=仅本会话，重启进程后自动回到 default。"
+    lane = "profile live-CDP 接缝" if _seam_fns() is not None else "此宿主不支持切换"
+    return (f"当前会话后端: {provider or 'default'}{extra}{health}；"
+            f"装载通道={lane}，本会话意图在每次 browser 调用前自动核对，重启进程后回到 default。")
+
+
+def _register_keys(keys: list[str], desired: Optional[Dict[str, Any]] = None) -> None:
+    """登记会话别名；desired 非空 = 本批键拥有当前 attached。"""
+    with _lock:
+        for k in keys:
+            if desired is not None:
+                _profile_state()["desired"][k] = desired
+        if desired is not None and _profile_state()["attached"] is not None:
+            holders: set = set(_profile_state()["attached"].get("for_keys") or ())
+            holders.update(keys)
+            _profile_state()["attached"]["for_keys"] = holders
 
 
 # ── 切换入口共享引擎（slash 与 tool 共用一条路，报告式返回）────────────
-def _switch(provider: str, extra: str = "", headless: bool = True) -> str:
+def _switch(provider: str, extra: str = "", headless: bool = True,
+            keys_extra: Optional[list] = None) -> str:
+    with _lock:
+        return _switch_locked(provider, extra, headless, keys_extra)
+
+
+def _switch_locked(provider, extra, headless, keys_extra):
     provider = (provider or "").strip().lower()
     extra = (extra or "").strip()
     if provider not in _PROVIDERS:
         return f"未知后端 '{provider}'。可选: default / shardx <profile名> / cdp <ws或http URL>。"
+    if _seam_fns() is None or not _has_execution_middleware():
+        return "宿主没有 profile live-CDP 接口，拒绝切换浏览器。"
     if provider == "shardx" and not extra:
         extra = _shardx_default_name()
         if not extra:
@@ -434,19 +464,34 @@ def _switch(provider: str, extra: str = "", headless: bool = True) -> str:
         if not _shardx_health():
             return f"ShardX launcher 不在线（{_shardx_base()}/health 无响应）。请先启动 ShardX Launcher。"
     keys = _session_keys()
+    for k in (keys_extra or []):
+        # 斜杠/工具调用的显式会话 kwargs（CLI 轮外 contextvar 未绑定时的认会话通道）。
+        if k and str(k) not in keys:
+            keys.append(str(k))
+    if not keys:
+        return "无法确认当前会话，拒绝切换浏览器。"
     desired = {"provider": provider, "extra": extra, "headless": headless}
     try:
         line = _apply(desired)
     except Exception as e:
-        _last_fail["err"] = (str(e), _now())
+        _profile_state()["last_fail"]["err"] = (str(e), _now())
         logger.warning("browser-switcher: switch to %s failed: %s", provider, e)
         return f"切换失败，保持原后端：{e}\n{_status_line()}"
+    if provider == "default":
+        _prune_desired(keys)
+        _register_keys(keys)  # 只刷时间戳，不认领 attached（已 None）
+    else:
+        _register_keys(keys, desired)
+    _profile_state()["last_fail"].clear()
+    return f"{line}\n{_status_line()}"
+
+
+def _prune_desired(keys: list[str]) -> None:
+    """本会话切回 default：撤掉其 desired（attached 属别的会话时防误删——desired
+    按别名表整体重写，同 provider 覆盖即可，这里只在 default 摘除时清别名表项）。"""
     with _lock:
         for k in keys:
-            _desired[k] = desired
-            _attached_owner[k] = _now()
-    _last_fail.clear()
-    return f"{line}\n{_status_line()}"
+            _profile_state()["desired"].pop(k, None)
 
 
 def _parse_raw_args(raw: str) -> tuple[str, str]:
@@ -456,47 +501,106 @@ def _parse_raw_args(raw: str) -> tuple[str, str]:
     return provider, extra
 
 
-# ── tool_request middleware：漂移检测（用户的 1 号裁定机制）──────────────
+# ── 归属与摘除（防借用两条支路）────────────────────────────────────────
+def _owned_by(keys: list[str]) -> bool:
+    with _lock:
+        if _profile_state()["attached"] is None:
+            return False
+        holders = _profile_state()["attached"].get("for_keys")
+        if holders is None:
+            return True  # 老状态无认领表：视为本插件所装（保守，走漂移路径重装）
+        return any(k in holders for k in keys)
+
+
+def _detach_to_default(keys: list[str]) -> bool:
+    """lane 被别的会话占着而本会话没切过（或冷却期内装不上自己的）→ 摘回 default。
+    default 是所有会话的安全地板；未切换的会话绝不借用另一会话的浏览器。"""
+    try:
+        _apply({"provider": "default", "extra": "", "headless": True})
+        _register_keys(keys)
+        logger.info("browser-switcher: detached foreign backend to default (keys %s)", keys[:2])
+        return True
+    except Exception as e:  # default 路径无网络，理论到不了
+        logger.warning("browser-switcher: detach to default failed: %s", e)
+        return False
+
+
+# ── tool_request middleware：漂移检测 + 防借用（用户的 1 号裁定机制）────
 def _middleware(payload: Any = None, **ctx: Any) -> None:
-    """每次 browser_* 派发前：本会话 desired ≠ 进程 attached → 重装再放行。
+    """每次 browser_* 派发前核对本会话 desired 与本插件 attached。
+
+    - 一致 → 零动作放行；本会话没切过且 lane 不归别的会话（含用户 /browser connect
+      的发布值）→ 同样零动作，绝不践踏。
+    - 本会话没切过而 attached 属别的会话 → 摘到 default（防借用）。
+    - 不一致 → 换端点 + profile reap 再放行；冷却期内别人的挂载在位就先摘到
+      default，而不是借用。
 
     回调内联执行、无 30s 超时（区别于 pre_tool_call hook），ShardX start 最长等 30s 合法。
-    只做 side effect，永不改写 args —— 返回 None 即透传。
+    返回是否能用已确认的后端；调用方持锁直到工具执行完。
     """
-    global _attached
     tool_name = str(ctx.get("tool_name") or "")
-    if not tool_name.startswith("browser_"):
+    if not tool_name.startswith("browser_") or tool_name == "browser_switch":
         return None
-    keys = _session_keys(task_id=str(ctx.get("task_id") or ""), session_id=str(ctx.get("session_id") or ""))
+    keys = [str(ctx[k]) for k in ("session_id", "session_key", "task_id") if ctx.get(k)]
+    ambient = _session_keys()
     if not keys:
-        return None
+        keys = ambient
+    elif set(keys).intersection(ambient):
+        keys.extend(k for k in ambient if k not in keys)
+    if not keys:
+        return not bool(_profile_state()["attached"])
     with _lock:
-        desired = _lookup(_desired, keys)
-        if desired is None:
-            return None  # 本会话从未切换过 —— default 语义
-        attached = _attached or {}
-        provider = attached.get("provider", "default")
-        same_provider = desired["provider"] == provider
-        # default 无 extra；shardx/cdp 还要比名称/URL —— 同 provider 换 profile 也算漂移
-        matches = same_provider and (provider == "default" or attached.get("extra") == desired["extra"])
+        desired = _lookup(_profile_state()["desired"], keys)
+        attached = _profile_state()["attached"] or {}
+        if _profile_state()["attached"] is None:
+            matches = desired is None or desired["provider"] == "default"
+        else:
+            provider = attached.get("provider", "default")
+            # default 无 extra；shardx/cdp 还要比名称/URL —— 同 provider 换 profile 也算漂移
+            matches = (desired is not None and desired["provider"] == provider
+                       and (provider == "default" or (attached.get("extra") == desired["extra"]
+                            and attached.get("headless") == desired.get("headless"))))
+            seam = _seam_fns()
+            matches = matches and seam is not None and seam[2]() == attached.get("cdp")
+        foreign = _profile_state()["attached"] is not None and not _owned_by(keys)
         if matches:
-            return None
-        # attached 不是本会话装的 → 本会话的 desired 生效（last-writer-wins，见 docstring 局限）
-    err = _last_fail.get("err")
+            return True
+    if desired is None:
+        if foreign or (_profile_state()["attached"] is not None):
+            return _detach_to_default(keys)
+        return True
+    err = _profile_state()["last_fail"].get("err")
     if err and _now() - err[1] < 30.0:
         logger.debug("browser-switcher: drift re-apply cooling down (last error: %s)", err[0])
-        return None
+        if foreign:
+            _detach_to_default(keys)   # 装不上自己的就摘除，不借用别的会话的后端
+        return False
     try:
         _apply(desired)
-        with _lock:
-            for k in keys:
-                _attached_owner[k] = _now()
-        _last_fail.clear()
+        _register_keys(keys, desired)
+        _profile_state()["last_fail"].clear()
         logger.info("browser-switcher: drift re-applied %s for session keys %s", desired["provider"], keys[:2])
     except Exception as e:
-        _last_fail["err"] = (str(e), _now())
+        _profile_state()["last_fail"]["err"] = (str(e), _now())
         logger.warning("browser-switcher: drift re-apply failed: %s", e)
-    return None
+        if foreign:
+            _detach_to_default(keys)
+        return False
+    return True
+
+
+def _execute_browser(next_call, args, tool_name="", **ctx):
+    if not str(tool_name).startswith("browser_") or tool_name == "browser_switch":
+        return next_call(args)
+    with _lock:
+        try:
+            ready = _middleware(tool_name=tool_name, **ctx)
+        except Exception:
+            ready = False
+        if not ready:
+            return json.dumps({"error": "未能确认当前会话的浏览器后端，本次调用已停止。"},
+                              ensure_ascii=False)
+        return next_call(args)
 
 
 # ── 工具注册 ────────────────────────────────────────────────────────────
@@ -508,8 +612,11 @@ _TOOL_SCHEMA = {
         "loopback API (arg = profile name; omit to use the SHARDX_BROWSER_NAME default); "
         "'cdp' = any Chromium remote-debugging endpoint (arg = ws://…/devtools/browser/<id> or "
         "http://host:port). The switch takes effect on the NEXT browser tool call in this session; "
-        "browser harness daemons are restarted automatically. Session-scoped: restart clears it "
-        "back to default. Returns the new backend status line."
+        "browser harness daemons are restarted automatically. Intent is per-session (enforced by "
+        "re-checking before every browser call; the host's live-CDP lane is profile-scoped, so "
+        "plugin switches and browser execution are serialized). Restart clears it back to default. "
+        "Returns the new backend "
+        "status line."
     ),
     "parameters": {
         "type": "object",
@@ -529,10 +636,13 @@ def _tool_handler(args: dict, **kwargs) -> str:
     headless = bool(args.get("headless", True))
     if provider == "" and not arg:
         return json.dumps({"status": _status_line()}, ensure_ascii=False)
-    return json.dumps({"result": _switch(provider, arg, headless=headless)}, ensure_ascii=False)
+    keys_extra = [str(kwargs.get(k) or "") for k in ("task_id", "session_id") if kwargs.get(k)]
+    return json.dumps({"result": _switch(provider, arg, headless=headless,
+                                         keys_extra=keys_extra)}, ensure_ascii=False)
 
 
 def register(ctx) -> None:
+    ctx.register_middleware("tool_execution", _execute_browser)
     ctx.register_command(
         "browserswitch",
         _command_handler,
@@ -544,14 +654,15 @@ def register(ctx) -> None:
         description="Switch this session's browser backend (default / shardx / cdp)",
         emoji="🔌",
     )
-    ctx.register_middleware("tool_request", _middleware)
     logger.info("browser-switcher: registered (session-scoped converter plug: default|shardx|cdp)")
 
 
-def _command_handler(raw: str) -> str:
+def _command_handler(raw: str, session_id: str = "", session_key: str = "", **_: Any) -> str:
+    # 各 surface 的 invoke_plugin_command 按签名注入 session_id/session_key；CLI 主线程
+    # 轮外 contextvar 未绑定，靠这些 kwargs 认会话（与 middleware 侧别名表同源）。
     provider, extra = _parse_raw_args(raw)
     if not provider:
         return _status_line() + "\n用法: /browserswitch default | shardx [profile名] | cdp <ws/http URL>"
     if provider == "status":
         return _status_line()
-    return _switch(provider, extra)
+    return _switch(provider, extra, keys_extra=[session_id, session_key])

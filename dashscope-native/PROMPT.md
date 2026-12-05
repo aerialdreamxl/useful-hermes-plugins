@@ -314,6 +314,14 @@ plugins:
 ## 坑账（追加区，一事一条）
 
 - 2026-11-17：v0.2 注释引用 PROMPT.md 条款号但文件从未入库；本版成文，条款增删先改本书再写代码。
+- 2026-11-30（v0.6 修复批次·进程间作用域）：Web/图像/语音/profile 的凭证读取从裸
+  `os.environ` 迁到宿主 `agent.secret_scope.get_secret`（`ds_settings.scoped_secret`）。
+  教训：`os.environ[...]` 是进程全局——多 profile 网关里 A 的 key 会被 B 的读取命中；
+  作用域语义（单 profile env 回落保留、路由态 fail closed）以宿主为准，插件不自己
+  发明兜底链。MCP 会话缓存键同步加 `(profile home, key 哈希)` 桶（`credential_bucket`），
+  并把"任何 error 都重握手重试一次"收窄为"明确过期（HTTP 404 / expired-session 语义）
+  才单次重握手"。回归见 `tests/test_profile_scope_and_mcp.py`（假作用域+假 MCP server，
+  零真实网络）。
 - 2026-11-17：t2i 旧 README 的独立 Key 是为分额度；主人 v0.5 裁定收敛，分 Key 需求回归时
   改 `key_env`/`tp_key_env` 指向别的变量名即可，不恢复专用变量。
 - 2026-11-17：chat 占名 `dashscope` 覆盖 bundled alibaba alias，改变 `model.provider: dashscope`

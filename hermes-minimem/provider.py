@@ -187,6 +187,35 @@ def _mirror_pending_path(hermes_home: str) -> str:
     base = os.path.join(hermes_home, "hermes-minimem")
     os.makedirs(base, exist_ok=True)
     return os.path.join(base, "mirror_pending.jsonl")
+
+
+def _pending_line_uid(line: str) -> str:
+    """Stable id for one JSONL row, independent of whether the row was written before
+    or after the _uid field existed: sha1(row) means an ack can prune legacy rows too
+    (a rewrite that failed mid-crash must not resurrect them with fresh ids)."""
+    return hashlib.sha1(line.encode("utf-8")).hexdigest()[:12]
+
+
+def _rewrite_pending_file(path: str, lines: Sequence[str]) -> None:
+    """Replace the whole pending file atomically (temp + fsync + rename).
+
+    Durability model: an item is dropped from disk only after it has been applied or
+    quarantined. A crash between the two leaves the row in the file, so replay is
+    at-least-once and _apply_mirror stays idempotent.
+    """
+    tmp = path + ".tmp"
+    payload = "".join(line + "\n" for line in lines)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 # Raw-score relevance gate (applied before min-max, which always yields a top score of 1.0).
 DENSE_MIN_COS = 0.25
 SPARSE_MIN_RAW = 1.5
@@ -449,6 +478,9 @@ class MinimemProvider(MemoryProvider):
         self._mirror_retries = _mirror_max_retries()
         self._mirror_failures: List[Dict[str, Any]] = []
         self._sidecar_lock = threading.Lock()
+        # 落盘队列的文件级锁：_persist_pending 全量重写与 _ack_pending 剪枝互斥，
+        # writer 线程与 shutdown/atexit 并发时文件始终是某一时刻队列的完整快照。
+        self._disk_lock = threading.Lock()
         self._failure_path: Optional[str] = None
         self._pending_path: Optional[str] = None
 
@@ -1162,6 +1194,8 @@ class MinimemProvider(MemoryProvider):
         with self._pending_lock:
             self._pending.append({
                 "action": "remove" if remove else ("replace" if previous else "add"),
+                # 稳定身份：重放幂等与落盘确认（ack）都以它为键（审计 2026-11：镜像耐久）。
+                "id": new_id(),
                 # text 与 previous 走同一确定性脱敏，replace/remove 的按文本匹配
                 # 才能对上此前以脱敏形态入库的行（审计 2026-11：镜像隐私）。
                 "text": scrub_mirror_text(text),
@@ -1323,8 +1357,17 @@ class MinimemProvider(MemoryProvider):
                         self._pending.insert(0, item)
                     break  # never re-pop the same failing item in one pass (would spin forever)
                 self._quarantine_mirror(item, f"{type(exc).__name__}: {exc}")
+                # 隔离 = 处理完成（可观察、不再重放）：同样从落盘快照 ack 掉，
+                # 否则旧行会永远留在文件里被无限重放。
+                puid = item.get("_puid")
+                if puid:
+                    self._ack_pending([puid])
                 continue
             applied += 1
+            # 处理后确认：项已成功应用，才允许从磁盘快照剪除（审计 2026-11：耐久）。
+            puid = item.get("_puid")
+            if puid:
+                self._ack_pending([puid])
             if not force and applied >= _WRITE_BATCH:
                 break
         if applied:
@@ -1363,44 +1406,74 @@ class MinimemProvider(MemoryProvider):
             logger.debug("minimem: cannot persist mirror failure record", exc_info=True)
 
     def _persist_pending(self) -> None:
-        """尽力落盘未处理队列（审计 2026-11：关进程丢失风险的最小缓解）。
+        """把未处理队列全量快照到磁盘（审计 2026-11：镜像数据耐久）。
 
-        写入即出队：shutdown 与 atexit 都会调用，取走语义保证同一项不会被落两遍，
-        下次启动 restore 回来也不会重复插入。
+        重写而非追加：文件永远精确等于当前未处理集合，shutdown 与 atexit 双调用
+        不会产生重复行。内存队列保持不变——只有真正处理完成（应用或隔离）的项
+        才通过 _ack_pending 从文件里剪掉。进程在应用后、ack 前被杀时重放是
+        at-least-once，由 _apply_mirror 的幂等检查兜底。
         """
         if not self._pending_path:
             return
         with self._pending_lock:
             items = list(self._pending)
-            self._pending.clear()
         if not items:
             return
+        # 行内容 = item 去掉 _puid 后的确定性 JSON：_puid = sha1(该行)。重复 persist
+        # 产生逐字节相同的行，ack 剪枝才能按同一 uid 对上磁盘上的旧行。
+        def _line_for(item: Dict[str, Any]) -> str:
+            body = {k: v for k, v in item.items() if k != "_puid"}
+            return json.dumps(body, ensure_ascii=False, sort_keys=True)
+        lines = [_line_for(item) for item in items]
         try:
-            with open(self._pending_path, "a", encoding="utf-8") as fh:
-                for item in items:
-                    fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            with self._disk_lock:
+                _rewrite_pending_file(self._pending_path, lines)
+            puids = [_pending_line_uid(line) for line in lines]
+            with self._pending_lock:
+                for item, puid in zip(items, puids):
+                    item["_puid"] = puid
             logger.info("minimem: persisted %d pending mirror writes", len(items))
         except OSError:
+            # 落盘失败：队列原样留在内存里（下次 persist/atexit 再试），绝不静默清队。
             logger.debug("minimem: cannot persist pending mirror writes", exc_info=True)
 
+    def _ack_pending(self, puids: List[str]) -> None:
+        """处理完成的项从落盘快照里剪除（temp+fsync+rename 原子重写）。"""
+        if not self._pending_path or not puids:
+            return
+        wanted = set(puids)
+        try:
+            with self._disk_lock:
+                try:
+                    with open(self._pending_path, "r", encoding="utf-8") as fh:
+                        lines = [line.rstrip("\n") for line in fh if line.strip()]
+                except FileNotFoundError:
+                    return
+                kept = [line for line in lines if _pending_line_uid(line) not in wanted]
+                if len(kept) == len(lines):
+                    return
+                if kept:
+                    _rewrite_pending_file(self._pending_path, kept)
+                else:
+                    os.remove(self._pending_path)
+        except OSError:
+            logger.debug("minimem: cannot prune acked pending mirror writes", exc_info=True)
+
     def _restore_pending(self) -> None:
-        """启动时把上次进程退出前落盘的队列接回来（读取后即删除落盘文件）。"""
+        """启动时把上次进程退出前落盘的队列接回来（保留文件，逐项 ack 后才剪除）。"""
         if not self._pending_path or not os.path.exists(self._pending_path):
             return
         restored = 0
         try:
             with open(self._pending_path, "r", encoding="utf-8") as fh:
-                lines = fh.readlines()
-            os.remove(self._pending_path)
+                lines = [line.rstrip("\n") for line in fh if line.strip()]
             for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
                     item = json.loads(line)
                 except ValueError:
                     continue
                 if isinstance(item, dict) and item.get("action"):
+                    item.setdefault("_puid", _pending_line_uid(line))
                     self._pending.append(item)
                     restored += 1
         except OSError:
@@ -1425,7 +1498,9 @@ class MinimemProvider(MemoryProvider):
             if old:
                 result = self._embed_document(item["text"])
                 if result is None:
-                    return
+                    # 嵌入失败绝不能当成成功吞掉（审计 2026-11：镜像耐久）——抛错让
+                    # 有界重试/隔离路径接手；静默 return 会让内置库有、minimem 无。
+                    raise RuntimeError("mirror replace: embedding unavailable")
                 vec = pack_vector(result.dense) if result.dense else b""
                 with self._lock:
                     self._store.update(
@@ -1442,6 +1517,10 @@ class MinimemProvider(MemoryProvider):
                     )
                 return
             # fall through: a replace whose old text is gone becomes an add
+        if self._store.find_by_text(item["text"]) is not None:
+            # 重放幂等：崩溃可能落在「已提交 SQLite、尚未 ack」之间，重放时文本已在
+            # 库中即视为已应用（与启动镜像同步同一口径：同文不重入，免得复制召回噪音）。
+            return
         result = self.remember(
             item["text"], kind=item["kind"], imp=0.6,
             source={"origin": item["origin"], "session_id": item["session_id"],

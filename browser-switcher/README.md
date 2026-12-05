@@ -34,7 +34,9 @@ plugins:
 
 Agent 侧对应 `browser_switch` 工具（`provider` + `arg` + `headless` 参数），描述里写明了三档语义，模型会在你要求"换个浏览器/用我开着的窗口"时自行调用。
 
-切换状态是进程内的目标状态，但底层 CDP 环境变量/daemon 仍为进程级；并发多会话时可能 last-writer-wins，不能宣称已解决进程级隔离。
+切换意图按宿主 profile 和会话记录，挂载走官方 profile 级 live-CDP 接口。插件切换和
+`browser_*` 执行串行：选好正确后端后持锁到调用结束，避免派发和执行之间被另一会话换走。
+缺接口的旧宿主拒绝切换；不写进程环境变量。
 
 ## ShardX 档的配置
 
@@ -52,12 +54,21 @@ Agent 侧对应 `browser_switch` 工具（`provider` + `arg` + `headless` 参数
 
 ## 机制要点（为什么不用改核心）
 
-Hermes 的浏览器后端解析优先序里，`BROWSER_CDP_URL` 环境变量是仅次于显式 CDP 配置的通道，且 harness daemon 与 agent-browser daemon 两条工具面都逐次读它。插件做的事就是：解析目标端点 → 写入/清掉该 env → 按档位等价重启对应 daemon。上游源码注释实锤两个 daemon 都只在冷启动时快照环境，所以"漂移检测 + 换端点 + 重启 daemon"三步缺一不可，这是插件的主体逻辑。
+宿主现盘（v0.23.x）给浏览器后端留了一条 **profile 级 live-CDP 接缝**：
+`tools/browser_session_cdp.set_live_cdp_override(url)` —— 官方 `/browser connect` 就写这里，
+按 profile home 隔离、带 generation 计数，`browser_exec` 与内置 `browser_*` 两条工具面每次
+解析都先读它（优先序仅次于显式 `BU_CDP_*` 操作员覆盖）。撕 daemon 的官方姿势是
+`tools/browser_session_lifecycle.cleanup_profile_browsers(hermes_home_key())`：本 profile 的
+harness daemon `--reload`、agent-browser daemon、CDP supervisor 全在其中，别的 profile 不受影响。
+插件的挂载 = reap → publish → reap（宿主 connect 同款三步），**切换全程零进程 env 写入**。
 
-## 已知局限（如实陈述）
+插件在 `tool_execution` 中包住核对、必要的重新挂载和实际执行；装载失败时停止该次调用。
+未切换的会话不借用插件为另一会话挂的端点；宿主外部连接只有在值与插件发布值一致时才视为插件所持。
 
-- **gateway 多路复用并发多会话时**，env 通道是进程级的：两个会话同时切不同后端会 last-writer-wins 并互相触发 reload（乒乓）。单会话部署（桌面端典型形态）无此问题。
-- built-in `browser_*` 面在 `/browser connect` 等进程外通道也写同一 env 键时，归属本插件管辖——切回 `default` 会把那个连接清掉。
+## 使用限制
+
+- 宿主的 CDP 槽位仍是每 profile 一个。浏览器工具调用和插件切换在同一进程内排队，耗时调用会延迟切换。
+- 运行中的浏览器调用不要同时混用宿主 `/browser connect`、`BU_CDP_*` 环境覆盖或其他扩展的直接换线；这些入口不受插件这把锁控制。`default` 回到宿主默认路径，仍尊重你已有的宿主浏览器配置。
 - ShardX 档假设 launcher 2.x（start 响应的 `cdp` 是对象形态；老式字符串形态也兼容）。ShardX 是第三方商业软件，本插件只对接其公开本地 API，不随仓库分发任何东西。
 
 ## 测试
@@ -66,7 +77,8 @@ Hermes 的浏览器后端解析优先序里，`BROWSER_CDP_URL` 环境变量是�
 python tests/test_standalone.py
 ```
 
-离线自测（假端点 + 假响应），不需要 ShardX、不需要真浏览器。
+离线自测（假端点 + 假响应 + 假 profile 接缝），不需要 ShardX、不需要真浏览器、不触网。
+43 项离线断言覆盖正常切换、重挂、未知/不匹配上下文、外部连接保留、完整执行区间的并发切换及旧宿主拒绝。
 
 ## 卸载
 

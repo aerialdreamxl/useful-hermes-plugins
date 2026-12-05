@@ -24,12 +24,13 @@ import tempfile
 import time
 from typing import Any, Optional
 
-from . import engine
+from . import engine, result_spill
+from .freeze_store import FreezeStore
 
 logger = logging.getLogger("paperhermes")
 
 PLUGIN_ID = "paperhermes"
-VERSION = "0.5.5"
+VERSION = "0.5.8"
 DEFAULTS: dict[str, Any] = {
     "observe": True,                    # 只读观测项默认 true（D11/裁定#6）
     "observe_composition": False,       # M0.5 请求构成账（只读但量大，默认关）
@@ -46,13 +47,14 @@ DEFAULTS: dict[str, Any] = {
     "minify_json_tool_results": False,          # M5a
     "strip_terminal_progress_noise": False,     # M5b
     "spill_large_tool_results": False,          # M6
-    # M6 阈值：宿主 terminal 输出上限是 50,000（tool_output.max_bytes 默认值），
-    # 结果到 50K 已被宿主截断，阈值设 50,000 等于永不触发。20,000 才落在可达区间。
+    "spill_search_hint": False,                  # 只附在成功外置的回执上
+    # M6 阈值按非 terminal 工具结果的字符数计算。
     "spill_min_chars": 20000,
     "spill_head_chars": 4000,
     "spill_tail_chars": 4000,
     "spill_exclude_tools": [],
     "use_compact_store": False,         # M8：用辅助模型生成的忠实摘要替换工具描述
+    "harvest_tool_originals": False,    # 显式开启才把会话工具定义写到磁盘
     "inject_skill_search_hint": False,  # v0.5.4：介入时注入技能主动发现指令（不改任何折叠）
 }
 # 修改类开关：任一为 true 才需要真实定型快照；audit/observe 是只读项不算。
@@ -68,24 +70,26 @@ SIGNAL_TTL_DAYS = 30
 SPILL_TTL_HOURS = 24
 _spill_cleanup_at = 0.0
 ERROR_BREAKER_THRESHOLD = 5
-# 2026-11 审计修复：冻结表跨进程写锁的等待上限（秒），超时→无锁继续并 WARN。
+# 小型 JSON 状态文件的写锁等待上限；超时放弃写入。
 FREEZE_LOCK_TIMEOUT = 2.0
 _TRUTHY = {"true", "1", "yes", "on"}
 _FALSY = {"false", "0", "no", "off", ""}
 
 _observer: Optional[engine.Observer] = None
-_snapshots: dict[str, dict] = {}     # session_id -> pending/frozen 快照
-_snapshot_bad: set = set()           # 盘上快照损坏的会话（旁路，不重建新形态）
-_freezes_bypass = False              # 坏全表急停旁路：置位后本进程不再读写冻结表
+_freezes = None                      # 只缓存存储对象，磁盘才是会话状态的来源
+_attempts: dict[str, tuple] = {}      # sid -> (api_request_id, snapshot, read_file 可用, 搜索提示可用)
+_errored: dict[str, int] = {}
+_seen_shapes: dict[str, tuple] = {}
+_SAFE_POLICY = 1
+_SPILL_DIR = "spill-private"
 _session_signals: dict[str, set] = {}
 _seen_tool_names: set = set()        # M4：本进程观测到的载荷工具名
 _last_payload_tools: list = []       # M4：最近一次载荷 tools 引用（审计重工具用）
-_freezes_loaded = False
 _tool_originals: dict = {}           # 田间收割：name -> 原文（description + schema）
 _compact_store: Optional[dict] = None  # M8 精简库（懒加载，盘上 tool_compact.json）
 _compact_loaded = False
+_compact_signature = None
 _rearm_pending: dict = {}            # sid -> 首次 rearm 的时间戳（连续两次才执行）
-_switch_counts: dict = {}            # sid -> 本会话累计模型切换次数（面板可见）
 
 
 def _home() -> str:
@@ -109,17 +113,19 @@ def _dir() -> str:
 
 
 # ---------------------------------------------------------------- 设置（D8 v0.5 逐键补齐）
-def _settings_keys_present():
+def _settings_keys_present(plugin_key=None):
     """读 settings 现有键集合；探测失败→None（保守不写）。"""
     try:
         from hermes_cli.config import load_config_readonly
         conf = load_config_readonly() or {}
         entries = (conf.get("plugins") or {}).get("entries") or {}
-        for key, val in entries.items():
-            if key == PLUGIN_ID or str(key).endswith("/" + PLUGIN_ID):
-                st = (val or {}).get("settings") if isinstance(val, dict) else None
-                return set(st) if isinstance(st, dict) else set()
-        return set()
+        if plugin_key:
+            val = entries.get(plugin_key)
+        else:
+            matches = [v for k, v in entries.items() if k == PLUGIN_ID or str(k).endswith("/" + PLUGIN_ID)]
+            val = matches[0] if len(matches) == 1 else None
+        st = val.get("settings") if isinstance(val, dict) else None
+        return set(st) if isinstance(st, dict) else set()
     except Exception as exc:
         logger.debug("paperhermes: settings probe failed (%s)", exc)
         return None
@@ -128,7 +134,8 @@ def _settings_keys_present():
 def _backfill_defaults(ctx) -> None:
     """逐键补齐：只写不存在的键；显式 false/0/空字符串/空列表永不覆盖。"""
     try:
-        present = _settings_keys_present()
+        key = getattr(ctx, "plugin_id", None)
+        present = _settings_keys_present(key) if isinstance(key, str) and key else _settings_keys_present()
         if present is None:
             return
         missing = [k for k in DEFAULTS if k not in present]
@@ -158,7 +165,8 @@ def _get(ctx, key: str):
         return ref
     if isinstance(ref, int):
         try:
-            return max(16, int(val))
+            minimum = 0 if key in ("spill_head_chars", "spill_tail_chars") else 16
+            return max(minimum, int(val))
         except (TypeError, ValueError):
             return ref
     if isinstance(ref, list):
@@ -188,8 +196,16 @@ def _read_settings(ctx) -> dict:
 
 
 # ---------------------------------------------------------------- 冻结快照持久化（13.2）
-def _freezes_path() -> str:
-    return os.path.join(_dir(), "session_freezes.json")
+def _freeze_store():
+    global _freezes
+    base = _home()
+    if not base or not os.path.isabs(base):
+        raise OSError("cannot resolve profile store")
+    root = os.path.normpath(os.path.join(base, "paperhermes"))
+    if _freezes is None or _freezes[0] != root:
+        # 不能改用临时目录：那样会绕过原 profile 的永久急停状态。
+        _freezes = (root, FreezeStore(root))
+    return _freezes[1]
 
 
 def _atomic_json(path: str, data: dict) -> bool:
@@ -227,20 +243,26 @@ def _harvest_originals(request: dict, api_mode: str) -> None:
         fresh = engine.extract_tool_originals(request, api_mode)
     except Exception:
         return
-    changed = False
-    for name, val in fresh.items():
-        if _tool_originals.get(name) != val:
-            _tool_originals[name] = val
-            changed = True
-    if changed:
+    if not any(_tool_originals.get(name) != val for name, val in fresh.items()):
+        return
+    lock = _freezes_lock(name="tool_originals.lock")
+    if lock is None:
+        return
+    try:
         try:
             with open(_originals_path(), encoding="utf-8") as f:
                 disk = json.load(f)
-        except Exception:
+        except FileNotFoundError:
             disk = {}
+        except (OSError, ValueError):
+            logger.warning("paperhermes: tool originals unreadable; not replacing existing data")
+            return
         tools = _originals_map(disk)
         tools.update(fresh)
-        _atomic_json(_originals_path(), {"version": 1, "tools": tools})
+        if _atomic_json(_originals_path(), {"version": 1, "tools": tools}):
+            _tool_originals.update(fresh)
+    finally:
+        _freezes_unlock(lock)
 
 
 def _originals_map(data: Any) -> dict:
@@ -276,17 +298,24 @@ def _load_originals() -> dict:
 
 
 def _load_compact_store(reload: bool = False) -> Optional[dict]:
-    global _compact_store, _compact_loaded
-    if _compact_loaded and not reload:
-        return _compact_store
-    _compact_loaded = True
+    global _compact_store, _compact_loaded, _compact_signature
+    path = _compact_path()
     try:
-        with open(_compact_path(), encoding="utf-8") as f:
+        st = os.stat(path)
+        sig = (path, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = (path,)
+    if _compact_loaded and not reload and sig == _compact_signature:
+        return _compact_store
+    try:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        _compact_store = data if isinstance(data, dict) and isinstance(data.get("tools"), dict) \
-            else None
-    except Exception:
+        _compact_store = (data if isinstance(data, dict)
+                          and data.get("version") == engine.COMPACT_VERSION
+                          and isinstance(data.get("tools"), dict) else None)
+    except (OSError, ValueError):
         _compact_store = None
+    _compact_loaded, _compact_signature = True, sig
     return _compact_store
 
 
@@ -310,86 +339,48 @@ def _registry_originals() -> dict:
     return out
 
 
-def _load_freezes() -> None:
-    """热重载/重启后按 session_id 恢复冻结快照；损坏条目不重建，只旁路+WARN。
-    2026-11 审计修复：坏全表（JSON 不可读/结构不对）置位 _freezes_bypass——真旁路，
-    本进程此后不再读也不再写该快照文件（旧版只记日志，随后的整表写回会把坏表
-    "顺手重建"，把旁路说成了空话）。恢复办法：删 session_freezes.json 后重启；
-    /paperhermes rearm 只在表可解析但结构畸形时能真正重建（坏 JSON 连 rearm
-    也会拒写），见 README 已知局限。"""
-    global _freezes_loaded, _freezes_bypass
-    if _freezes_loaded:
-        return
-    _freezes_loaded = True
-    try:
-        with open(_freezes_path(), encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError:
-        return
-    except Exception as exc:
-        _freezes_bypass = True
-        logger.warning("paperhermes: session_freezes.json unreadable (%s) — 坏全表已置位"
-                       "急停旁路：本进程不再读写冻结表；删该文件并重启解锁"
-                       "（rearm 对坏 JSON 无效，见 README）", exc)
-        return
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        _freezes_bypass = True
-        logger.warning("paperhermes: session_freezes.json malformed (no sessions map) — "
-                       "坏全表已置位急停旁路：本进程不再读写冻结表（恢复同上）")
-        return
-    for sid, snap in data["sessions"].items():
-        s = engine.sanitize_snapshot(snap)
-        if s is None:
-            _snapshot_bad.add(str(sid))
-            logger.warning("paperhermes: corrupt freeze snapshot for session %s — bypass", sid)
-        else:
-            _snapshots[str(sid)] = s
-
-
-def _freezes_lock(timeout: float = FREEZE_LOCK_TIMEOUT):
-    """跨进程文件锁（尽力而为）：Windows 用 msvcrt.locking，POSIX 用 fcntl.flock。
-    拿不到（超时/平台不支持）→ WARN 后无锁继续：读-改-写事务已把多进程互相覆盖的
-    窗口收窄到毫秒级，锁只是进一步压小；平台局限写进 README。"""
+def _freezes_lock(timeout: float = FREEZE_LOCK_TIMEOUT, name="session_freezes.lock"):
+    """小型 JSON 文件跨进程写锁；拿不到锁的调用者放弃写入。"""
     fh = None
     try:
-        fh = open(os.path.join(_dir(), "session_freezes.lock"), "a+b")
+        fh = open(os.path.join(_dir(), name), "a+b")
         if fh.seek(0, os.SEEK_END) == 0:
             fh.write(b"\0")
             fh.flush()
-    except Exception:
+    except OSError as exc:
+        if fh is not None:
+            fh.close()
+        logger.warning("paperhermes: cannot open state lock %s (%s)", name, exc)
         return None
     backend = None
     try:
         import msvcrt
-        backend = "msvcrt"
+        backend = msvcrt
     except ImportError:
         try:
             import fcntl
-            backend = "fcntl"
+            backend = fcntl
         except ImportError:
-            backend = None
+            pass
     if backend is None:
         try:
             fh.close()
         except Exception:
             pass
-        logger.warning("paperhermes: 本平台无文件锁原语（msvcrt/fcntl 均不可用）——"
-                       "多进程并发写冻结表可能互相覆盖（见 README 已知局限）")
+        logger.warning("paperhermes: 平台没有可用文件锁，跳过 %s 写入", name)
         return None
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while True:
         try:
             fh.seek(0)
-            if backend == "msvcrt":
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLK, 1)
+            if hasattr(backend, "locking"):
+                backend.locking(fh.fileno(), backend.LK_NBLCK, 1)
             else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                backend.flock(fh.fileno(), backend.LOCK_EX | backend.LOCK_NB)
             return fh
         except OSError:
-            if time.time() >= deadline:
-                logger.warning("paperhermes: freeze lock busy >%.1fs — 无锁继续"
-                               "（多进程覆盖窗口仍在）", timeout)
+            if time.monotonic() >= deadline:
+                logger.warning("paperhermes: state lock %s busy >%.1fs; write skipped", name, timeout)
                 try:
                     fh.close()
                 except Exception:
@@ -423,58 +414,6 @@ def _freezes_unlock(fh) -> None:
         pass
 
 
-def _persist_freezes(session_id: str = "") -> bool:
-    """原子写快照（整表原子替换保留——防半文件）。
-    2026-11 审计修复：不再把内存全量直接甩回盘上。多进程各自持旧全量再整表写回
-    会互相覆盖别的会话条目；改为按会话事务化更新——读盘上当前表 → 只替换/删除
-    session_id 这一条 → 原子写回；能加文件锁就加（见 _freezes_lock）。
-    急停纪律：坏全表旁路置位后拒写（首请求修改载荷前落盘失败 → fail-open 语义不变）。"""
-    global _freezes_bypass
-    if _freezes_bypass:
-        logger.debug("paperhermes: freeze persist refused — snapshot store in bypass")
-        return False
-    lock = _freezes_lock()
-    tmp = None
-    try:
-        try:
-            with open(_freezes_path(), encoding="utf-8") as f:
-                disk = json.load(f)
-        except FileNotFoundError:
-            disk = {}
-        except Exception as exc:
-            _freezes_bypass = True
-            logger.warning("paperhermes: freeze table unreadable at write time (%s) — "
-                           "坏全表置位急停旁路，本次及后续均拒写不重建", exc)
-            return False
-        if not isinstance(disk, dict):
-            disk = {}
-        sessions = disk.get("sessions")
-        sessions = dict(sessions) if isinstance(sessions, dict) else {}
-        if session_id:
-            if session_id in _snapshots:
-                sessions[session_id] = _snapshots[session_id]
-            else:
-                sessions.pop(session_id, None)   # rearm/丢弃场景：只删本会话这一条
-        payload = {"version": engine.SNAPSHOT_VERSION, "sessions": sessions}
-        fd, tmp = tempfile.mkstemp(dir=_dir(), suffix=".freezes")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, _freezes_path())
-        tmp = None
-        return True
-    except Exception as exc:
-        if tmp is not None:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-        logger.warning("paperhermes: freeze persist failed (%s)", exc)
-        return False
-    finally:
-        _freezes_unlock(lock)
-
-
-# ---------------------------------------------------------------- hint 文件（动态升档，30 天 TTL）
 def _hints_path() -> str:
     return os.path.join(_dir(), "session_hints.json")
 
@@ -503,6 +442,24 @@ def _save_hints(hints: dict) -> None:
             except OSError:
                 pass
         logger.debug("paperhermes: hints save failed: %s", exc)
+
+
+def _update_hints(names, now):
+    if not names and not os.path.isfile(_hints_path()):
+        return
+    lock = _freezes_lock(name="session_hints.lock")
+    if lock is None:
+        return
+    try:
+        hints = _load_hints()
+        cutoff = now - SIGNAL_TTL_DAYS * 86400
+        fresh = {n: ts for n, ts in hints.items() if isinstance(ts, (int, float)) and ts >= cutoff}
+        for n in names:
+            fresh[n] = max(now, fresh.get(n, now))
+        if fresh != hints:
+            _save_hints(fresh)
+    finally:
+        _freezes_unlock(lock)
 
 
 def _hint_names() -> set:
@@ -558,188 +515,265 @@ def _compact_for_plan(ctx, st: dict):
     store = _load_compact_store()
     if store is None:
         logger.warning("paperhermes: use_compact_store=true but %s is missing/broken — "
-                       "tool descriptions stay original this session; run "
+                       "only eligible rule-preserving fallback can fold; run "
                        "'hermes paperhermes compact-tools'", _compact_path())
         return {}
     return store
 
 
 def _record_error(session_id: str, exc: Exception) -> None:
-    """熔断纪律：单次异常 fail-open；连续超阈只记"下一会话建议停用"，
-    本会话形态永不变（13.2 第 10 点）。"""
-    snap = _snapshots.get(session_id)
-    if snap is None:
+    if not session_id:
         return
+    count = _errored.get(session_id, 0) + 1
+    _errored[session_id] = count
+    if count == ERROR_BREAKER_THRESHOLD:
+        logger.warning("paperhermes: session %s 连续 %d 次异常，建议后续会话关闭修改类开关：%s",
+                       session_id, count, type(exc).__name__)
+
+
+def _readback_candidates(request):
+    """用宿主当前 bridge 的准入判据，失败就不折；不把共享文件路径放进提示词。"""
+    tools = [td for td in (request.get("tools") or []) if isinstance(td, dict)]
+    if not any(engine._fn_of(td).get("name") == "tool_describe" for td in tools):
+        return frozenset()
     try:
-        snap["error_streak"] = int(snap.get("error_streak") or 0) + 1
-        if snap["error_streak"] >= ERROR_BREAKER_THRESHOLD \
-                and not snap.get("suggest_disable_next"):
-            snap["suggest_disable_next"] = True
-            logger.warning("paperhermes: session %s hit %d consecutive errors — 建议下一会话"
-                           "关闭修改类开关（本会话形态不变）", session_id, snap["error_streak"])
-            _persist_freezes(session_id)
+        from tools.tool_search import scoped_deferrable_names
+        # 宿主 catalog 按 function.name 取名，Anthropic 线上是扁平 name。
+        normalized = [{"function": engine._fn_of(td)} for td in tools]
+        return scoped_deferrable_names(normalized)
     except Exception:
-        pass
+        return frozenset()
 
 
-def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: str):
-    """返回 (new_request|None, counts, action)。异常由中间件外层兜底成 fail-open。"""
+def _tool_source_hashes(request, mode, names):
+    hashes = {}
+    duplicates = set()
+    for td in request.get("tools") or []:
+        fn = engine._fn_of(td)
+        name = fn.get("name")
+        if not isinstance(name, str) or name not in names:
+            continue
+        if name in hashes:
+            duplicates.add(name)
+            continue
+        original = [fn.get("description"), engine._schema_of(td, mode)]
+        hashes[name] = engine.field_sha256(engine.canonical_schema(original))
+    return {name: digest for name, digest in hashes.items() if name not in duplicates}
+
+
+def _same_generation(store, sid, snap):
+    status, current = store.lookup(sid)
+    return status == "ok" and current.get("generation") == snap.get("generation")
+
+
+def _route_key(meta):
+    provider = str(meta.get("provider") or "")
+    base = str(meta.get("base_url") or "")
+    return engine.field_sha256(json.dumps([provider, base])) if provider or base else ""
+
+
+def _handle_request(request: dict, ctx, api_mode: str, session_id: str, model: str, request_meta=None):
+    """先读/保存本会话持久状态，再应用本轮有实际读取路径的安全折叠。"""
+    if not session_id:
+        return None, {}, "bypass-no-session"
+    # 宿主重试可能复用 request ID；旁路不能继承上一次的结果准入。
+    _attempts.pop(session_id, None)
     if api_mode not in FOLDABLE_MODES:
         return None, {}, "bypass-mode"
-    if not session_id:
-        # 退化场景（宿主没给 session_id）：不落盘不冻结，按当前配置即折即发。
+    meta = request_meta or {}
+    arid = str(meta.get("api_request_id") or "")
+    route = _route_key(meta)
+    store = _freeze_store()
+    status, snap = store.lookup(session_id)
+    created = status == "missing"
+    if created:
         st = _read_settings(ctx)
-        if not any(bool(st[k]) for k in MOD_SWITCHES):
-            return None, {}, "switches-off"
-        _harvest_originals(request, api_mode)
-        cstore = _compact_for_plan(ctx, st)
-        keep_full = _keep_full_skill_names(
-            engine._system_text_of(request, api_mode),
-            bool(st.get("fold_skills_dynamic"))) if st.get("fold_skills_index") else frozenset()
-        plan = engine.plan_session(request, api_mode, st, model, keep_full,
-                                   cstore, _compact_path())
-        snap = engine.snapshot_from_plan("", api_mode, st, plan, model)
-        new_req, counts, _ = engine.apply_snapshot(request, snap, api_mode)
-        return (new_req, counts, "fold" if new_req else "pass")
-    _harvest_originals(request, api_mode)
-    _load_freezes()
-    if _freezes_bypass:
-        # 坏全表急停旁路：不读、不重建、不修改载荷（真旁路，见 _load_freezes 注释）
-        return None, {}, "freezes-bypass"
-    if session_id in _snapshot_bad:
+        if not any(st[k] for k in MOD_SWITCHES):
+            candidate = engine.inert_snapshot(session_id, api_mode, st, model)
+        else:
+            cstore = _compact_for_plan(ctx, st)
+            keep_full = _keep_full_skill_names(
+                engine._system_text_of(request, api_mode),
+                bool(st.get("fold_skills_dynamic"))) if st.get("fold_skills_index") else frozenset()
+            verified_sources = _tool_source_hashes(request, api_mode, _readback_candidates(request))
+            plan = engine.plan_session(request, api_mode, {**st, "_readback_names": list(verified_sources)},
+                                       model, keep_full, cstore)
+            candidate = engine.snapshot_from_plan(session_id, api_mode, st, plan, model)
+            folded = set(candidate["folded_tools"]) | set(candidate["folded_params"])
+            candidate["tool_sources"] = {name: verified_sources[name] for name in folded}
+            if plan.get("compact_stale"):
+                logger.warning("paperhermes: compact store stale/missing for %d eligible tools",
+                               len(plan["compact_stale"]))
+        from uuid import uuid4
+        candidate.update(safe_policy=_SAFE_POLICY, route=route, generation=uuid4().hex)
+        status, snap = store.save_if_missing(session_id, candidate)
+    if status != "ok":
+        return None, {}, {"melted": "melted", "bad": "snapshot-corrupt"}.get(
+            status, "persist-failed-failopen" if created else "freezes-bypass")
+    if not engine.sanitize_snapshot(snap):
         return None, {}, "snapshot-corrupt"
-    snap = _snapshots.get(session_id)
-    if snap is not None and not snap.get("melted"):
-        stored_model = str(snap.get("model") or "")
-        if not stored_model:
-            # 旧版快照/命令创建的占位快照没有 model 字段：补记一次，不重冻、不换形态
-            snap["model"] = model
-            _persist_freezes(session_id)
-        elif stored_model != model:
-            # 模型切换 = 前缀缓存失效 = 视为新会话（主人 2026-11-10 裁定）。
-            # 重冻零成本，且让改过的配置/精简库在这里自然生效。
-            logger.info("[PAPERHERMES] session=%s model switched (%s -> %s) — "
-                        "re-freezing as a new session", session_id, stored_model, model)
-            _switch_counts[session_id] = int(snap.get("model_switches") or 0) + 1
-            _snapshots.pop(session_id, None)
-            snap = None
-    if snap is not None and snap.get("melted"):
-        return None, {}, "melted"
-    if snap is None:
-        st = _read_settings(ctx)
-        if not any(bool(st[k]) for k in MOD_SWITCHES):
-            # 惰性快照冻结 OFF 状态本身（双向切换纪律：会话中途开开关不得生效）。
-            snap = engine.inert_snapshot(session_id, api_mode, st, model)
-            snap["model_switches"] = _switch_counts.get(session_id, 0)
-            _snapshots[session_id] = snap
-            _persist_freezes(session_id)
-            # 实机踩坑（2026-11-10 另一个会话）：手改磁盘 config.yaml 不热生效——插件宿主
-            # 进程持启动时注入的 config snapshot；首个请求又把 OFF 态锁进快照，导致
-            # "明明改了开关却一刀没砍"。把解法写进日志与面板，别让用户再去猜。
-            try:
-                _ctx_log(ctx, "WARN", "[PAPERHERMES] session=%s frozen OFF: 若刚改过 config.yaml，"
-                        "请重启 Hermes 桌面端（插件宿主需重新载入配置）并开【新会话】；"
-                        "已冻结的 OFF 快照不会自行解冻。" % session_id)
-            except Exception:
-                pass
-            return None, {}, "switches-off"
-        cstore = _compact_for_plan(ctx, st)
-        keep_full = _keep_full_skill_names(
-            engine._system_text_of(request, api_mode),
-            bool(st.get("fold_skills_dynamic"))) if st.get("fold_skills_index") else frozenset()
-        plan = engine.plan_session(request, api_mode, st, model, keep_full,
-                                   cstore, _compact_path())
-        snap = engine.snapshot_from_plan(session_id, api_mode, st, plan, model)
-        snap["model_switches"] = _switch_counts.get(session_id, 0)
-        if plan.get("compact_stale"):
-            logger.warning("paperhermes: compact store stale/missing for %d tools (%s) — "
-                           "fell back to first-sentence folding; run "
-                           "'hermes paperhermes compact-tools' to refresh",
-                           len(plan["compact_stale"]), ", ".join(plan["compact_stale"][:8]))
-        _snapshots[session_id] = snap
-        if plan["act"] and not _persist_freezes(session_id):
-            # 先持久化才允许修改载荷：落盘失败 → fail-open，本轮原样发送
-            del _snapshots[session_id]
-            logger.warning("paperhermes: freeze snapshot persist failed — request untouched")
-            return None, {}, "persist-failed-failopen"
-        if not plan["act"]:
-            _persist_freezes(session_id)
-            return None, {}, "gate-closed"
-    new_req, counts, _saved = engine.apply_snapshot(request, snap, api_mode)
-    if counts.get("protocol_mismatch"):
-        if not snap.get("protocol_warned"):
-            snap["protocol_warned"] = True
-            logger.warning("paperhermes: session %s api_mode switched (%s -> %s) — bypassing, "
-                           "frozen shape kept", session_id, snap.get("api_mode"), api_mode)
-        return None, counts, "protocol-mismatch"
-    if new_req is None:
-        return None, counts, "pass"
-    if not snap.get("selfcheck_done"):
-        snap["selfcheck_done"] = True
+    if snap.get("safe_policy") != _SAFE_POLICY:
+        return None, {}, "legacy-snapshot-bypass"
+    if snap.get("api_mode") != api_mode:
+        return None, {"protocol_mismatch": True}, "protocol-mismatch"
+    if snap.get("model") != model or snap.get("route") != route:
+        # 仅靠有效线路无法判断是主动切换还是备用重试；不覆盖原快照。
+        return None, {}, "model-route-mismatch"
+    if _get(ctx, "harvest_tool_originals"):
+        _harvest_originals(request, api_mode)
+    active = any(snap["settings"].get(k) for k in MOD_SWITCHES)
+    direct_tools = {name for td in (request.get("tools") or [])
+                    if isinstance((name := engine._fn_of(td).get("name")), str)}
+    read_file = "read_file" in direct_tools
+    spill_search = (read_file and snap["settings"].get("spill_large_tool_results") is True
+                    and snap["settings"].get("spill_search_hint") is True and "search_files" in direct_tools)
+    sources = snap.get("tool_sources") or {}
+    readback = frozenset()
+    if sources and snap.get("decision", {}).get("act"):
+        current = _tool_source_hashes(request, api_mode, sources.keys() & _readback_candidates(request))
+        readback = frozenset(name for name, digest in current.items() if sources.get(name) == digest)
+    new_req, counts, _saved = engine.apply_snapshot(request, {**snap, "_readback_names": readback}, api_mode)
+    if new_req is not None and _same_generation(store, session_id, snap):
+        action = "fold"
+    elif new_req is not None:
+        return None, {}, "freeze-changed-bypass"
+    else:
+        action = "pass" if snap.get("decision", {}).get("act") else ("gate-closed" if active else "switches-off")
+    # CAS 使用本次真实请求的快照，不会提交并发 rearm 后的另一个定型。
+    if arid:
+        _attempts[session_id] = (arid, snap, read_file, spill_search)
+    if created and not active:
+        _ctx_log(ctx, "WARN", "[PAPERHERMES] session=%s frozen OFF；修改设置后需新会话或确认 rearm。" % session_id)
+    shape = (model, route, api_mode)
+    if new_req is not None and _seen_shapes.get(session_id) != shape:
+        _seen_shapes[session_id] = shape
         _ctx_log(ctx, "INFO", "[PAPERHERMES] session=%s committed=%s tools↓%d params↓%d skills↓%d"
-                % (session_id, snap.get("committed"), counts.get("tools", 0),
-                   counts.get("params", 0), counts.get("skills", 0)))
-    return new_req, counts, "fold"
+                 % (session_id, snap.get("committed"), counts.get("tools", 0),
+                    counts.get("params", 0), counts.get("skills", 0)))
+    return new_req, counts, action
+
+
+# ---------------------------------------------------------------- M5/M6 结果安全检查
+_SPILL_NEVER = frozenset({"terminal", "read_file", "tool_describe", "tool_search", "tool_call",
+                          "skill_view", "process_manage", "write_file", "patch", "execute_code",
+                          "browser_vault", "browser_exec", "manage_connections"})
+
+
+def _result_has_shape(result):
+    # 看不懂也不把疑似机器信封变成纯文本，例如截断 JSON 可能还包含错误状态或回执。
+    text = result.lstrip()
+    if not text or text.startswith(("{", "[", '"', "<persisted-output>")):
+        return True
+    if text[0] in "-0123456789" or text in {"true", "false", "null"}:
+        try:
+            json.loads(text)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _progress_only(result, name, args):
+    """仅识别 process_manage 观测动作里 output 的明确回车重绘，不删普通行。"""
+    if name != "process_manage" or not isinstance(args, dict) or args.get("action") not in {"poll", "wait", "log"}:
+        return result
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return result
+    if not isinstance(data, dict) or not isinstance(data.get("output"), str):
+        return result
+    # process_manage 用这一固定编码生成信封；形态不同就不重新序列化。
+    if json.dumps(data, ensure_ascii=False) != result:
+        return result
+    old = data["output"]
+    if "\r" not in old:
+        return result
+    out = []
+    for line in old.split("\n"):
+        # CRLF 是换行，内容中的 CR 只有前面的每一帧均为明确进度时才消掉。
+        suffix = "\r" if line.endswith("\r") else ""
+        body = line[:-1] if suffix else line
+        frames = body.split("\r")
+        previous = [f.strip() for f in frames[:-1] if f.strip()]
+        if previous and frames[-1].strip() and all(engine._is_bare_progress_frame(f) for f in previous):
+            body = frames[-1]
+        out.append(body + suffix)
+    new = "\n".join(out)
+    if new == old:
+        return result
+    data["output"] = new
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _other_transform_callbacks(ours):
+    try:
+        from hermes_cli.plugins import iter_hook_callbacks
+        callbacks = iter_hook_callbacks("transform_tool_result")
+        return tuple(getattr(cb, "__module__", type(cb).__module__) for cb in callbacks if cb is not ours)
+    except Exception:
+        return ("无法核验宿主转换钩子",)
+
+
+def _local_spill_allowed(task_id, text):
+    """只用能读宿主路径的本地执行域；无法证明时交给宿主原生结果存储。"""
+    try:
+        from hermes_scope import current_scope
+        from agent.file_safety import get_read_block_error
+        from tools.terminal_tool import _get_env_config, resolve_task_overrides
+        from tools.terminal_tool_lifecycle import get_active_env
+        from tools.tool_output_limits import get_max_line_length
+        scope = current_scope()
+        if scope is not None and not scope.is_local:
+            return False
+        active = get_active_env(task_id or "default")
+        if active is not None and getattr(active, "uses_host_filesystem", False) is not True:
+            return False
+        if _get_env_config()["env_type"] != "local" or resolve_task_overrides(task_id).get("env_type", "local") != "local":
+            return False
+        root = os.path.join(_freeze_store().root, _SPILL_DIR)
+        cap = get_max_line_length()
+        # read_file 的超长单行会截断，不能把这类原文指向不可分页取回的路径。
+        return (not get_read_block_error(os.path.join(root, "probe.txt"))
+                and "\0" not in text and all(len(line) <= cap for line in text.split("\n")))
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------- M6 外置（spill）
-def _harden_spill_file(path: str) -> None:
-    """v0.5.6 审计修复：spill 载荷的平台权限。POSIX 侧权限在创建时由
-    O_CREAT|O_EXCL + 0o600 落定（见 _spill），这里只处理 Windows：icacls 断继承、
-    只授当前用户。失败必须如实 WARN——旧版 chmod 失败静默当没发生，而 Windows
-    上 chmod 本来就不管 ACL，等于从未收紧。"""
-    if os.name != "nt":
-        return
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    if not user:
-        logger.warning("paperhermes: spill ACL 收紧失败（环境里拿不到用户名），"
-                       "文件保留继承权限: %s", path)
-        return
-    try:
-        import subprocess
-        # 不用 text=True：中文 Windows 上 icacls 输出是 GBK，按 bytes 收回再宽容解码
-        r = subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:F" % user],
-                           capture_output=True, timeout=10)
-        if r.returncode != 0:
-            detail = ((r.stderr or b"") + (r.stdout or b"")).decode(
-                "utf-8", errors="replace").strip()[:200]
-            logger.warning("paperhermes: spill ACL 收紧失败 (icacls rc=%s): %s %s",
-                           r.returncode, path, detail)
-    except Exception as exc:
-        logger.warning("paperhermes: spill ACL 收紧不可用 (%s) — 文件保留继承权限: %s",
-                       exc, path)
+def _spill_receipt(prefix, suffix, omitted, path, hint):
+    receipt = engine.spill_render(prefix, suffix, omitted, path)
+    if not hint:
+        return (receipt)
+    # 尾部逐字保留；提示是额外一行，不从原预览扣字符。
+    return (receipt[:len(receipt) - len(suffix)] + hint + "\n" + suffix)
 
 
-def _spill(snap: dict, sid: str, tool_name: str, text: str) -> str:
+def _spill(snap: dict, sid: str, tool_name: str, text: str, *, search_hint=False) -> str:
     st = snap.get("settings") or {}
-    # v0.5.6 审计修复：敏感度筛选在落盘函数内部再过一遍（配置排除的工具输出
-    # 绝不落盘），不依赖钩子层调用顺序——钩子改了/漏了也不会把敏感载荷写出去。
-    excl = {str(x) for x in (st.get("spill_exclude_tools") or [])}
-    if tool_name in excl:
+    if tool_name in _SPILL_NEVER or tool_name in (st.get("spill_exclude_tools") or ()) or _result_has_shape(text):
         return text
-    head = max(0, int(st.get("spill_head_chars") or 4000))
-    tail = max(0, int(st.get("spill_tail_chars") or 4000))
-    if head + tail >= len(text):
-        return text
-    seq = int(snap.get("spill_seq") or 0) + 1
-    snap["spill_seq"] = seq
-    d = os.path.join(_dir(), "spill", engine.safe_filename_piece(sid, 48))
-    os.makedirs(d, exist_ok=True)
-    fname = "%d-%04d-%s-%d.txt" % (int(time.time()), seq,
-                                   engine.safe_filename_piece(tool_name),
-                                   time.perf_counter_ns() % 1000000)
-    path = os.path.abspath(os.path.join(d, fname))
-    # 防路径穿越：最终路径必须仍在 spill 目录内
-    if not path.startswith(os.path.abspath(os.path.join(_dir(), "spill")) + os.sep):
-        return text
-    # v0.5.6：创建时即落实权限（POSIX 0600 由 open 模式位落定，不存在先全量
-    # 落盘再收紧的窗口），Windows 紧接着 icacls 最小 ACL，失败如实日志。
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-    _harden_spill_file(path)
+    head = max(0, int(st.get("spill_head_chars", DEFAULTS["spill_head_chars"])))
+    tail = max(0, int(st.get("spill_tail_chars", DEFAULTS["spill_tail_chars"])))
     omitted = len(text) - head - tail
-    return engine.spill_render(text[:head], text[-tail:] if tail else "", omitted, path)
+    if omitted <= 0:
+        return text
+    root = os.path.join(_freeze_store().root, _SPILL_DIR)
+    prefix, suffix = text[:head], text[-tail:] if tail else ""
+    # 告知与固定长度的文件名也占字符；没有净收益就不写磁盘。
+    sample = os.path.join(root, result_spill.sample_filename())
+    if len(engine.spill_render(prefix, suffix, omitted, sample)) >= len(text):
+        return text
+    hint = ""
+    if search_hint:
+        hint = ("用 search_files 搜上面这个单文件（path），按命中行号用 read_file；无命中、结果不全或要全文时分页。"
+                if snap.get("lang") == "zh" else
+                "Use search_files on the single file above (path), then read_file by line; page for no hits, incomplete hits, or full text.")
+        probe = _spill_receipt(prefix, suffix, omitted, sample, hint)
+        if len(probe) >= len(text) or len(probe.encode("utf-8")) >= len(text.encode("utf-8")):
+            hint = ""
+    path = result_spill.write_spill(root, text)
+    return (_spill_receipt(prefix, suffix, omitted, path, hint) if path else text)
 
 
 # ---------------------------------------------------------------- M4 defer 只读审计
@@ -759,66 +793,61 @@ def _norm(v):
 
 
 def _meltdown(ctx, sid: str) -> str:
-    """用户急停（13.2 第 13 点）：只能由命令触发；熔断态写入快照持久化；
-    不写 settings、不影响其他会话、本会话不可撤销。"""
     if not sid:
         return "paperhermes: meltdown 需要在会话内使用（拿不到 session_id）。"
-    _load_freezes()
-    snap = _snapshots.get(sid)
-    if snap is None:
-        snap = engine.inert_snapshot(sid, "", _read_settings(ctx), "")
-        _snapshots[sid] = snap
-    if snap.get("melted"):
-        return "paperhermes: 本会话已处于 meltdown 熔断态（急停不可撤销，新会话自动恢复）。"
-    snap["melted"] = True
-    ok = _persist_freezes(sid)
-    msg = "[PAPERHERMES] meltdown engaged (session=%s)" % sid
-    _ctx_log(ctx, "INFO", msg)
-    logger.info(msg)
-    out = ("paperhermes: 本会话已急停——此后所有修改类行为（折叠/清理/外置/告知行）原样透传。"
-           "新会话按配置正常生效。")
-    if not ok:
-        out += "（警告：熔断状态落盘失败，进程重启后需重新急停）"
-    return out
+    store = _freeze_store()
+    if store.lookup(sid)[0] == "melted":
+        return "paperhermes: 本会话已处于 meltdown 熔断态（急停不可撤销）。"
+    if not store.melt(sid):
+        return "paperhermes: 急停未能持久化；未确认生效。请先停止该会话并检查存储日志。"
+    _attempts.pop(sid, None)
+    _seen_shapes.pop(sid, None)
+    _rearm_pending.pop(sid, None)
+    _ctx_log(ctx, "INFO", "[PAPERHERMES] meltdown engaged (session=%s)" % sid)
+    return "paperhermes: 本会话已急停。后续请求和工具结果原样通过；其他会话按配置运行。"
 
 
 def _stats() -> str:
     path = os.path.join(_dir(), "observe.log")
-    if not os.path.exists(path):
+    paths = [x for x in (path + ".1", path) if os.path.exists(x)]
+    if not paths:
         return "paperhermes: observe.log 还不存在（observe=%s 时才记账）。" % (
             _observer is not None)
     n = folds = saved_total = usage_lines = 0
     saved_list = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if rec.get("kind") == "usage":
-                    usage_lines += 1
-                    continue
-                n += 1
-                if rec.get("action") == "fold":
-                    folds += 1
-                sc = rec.get("saved_chars")
-                if isinstance(sc, int):
-                    saved_total += sc
-                    saved_list.append(sc)
+        for current in paths:
+            with open(current, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("kind") == "usage":
+                        usage_lines += 1
+                        continue
+                    n += 1
+                    if rec.get("action") == "fold":
+                        folds += 1
+                    sc = rec.get("saved_chars")
+                    if isinstance(sc, int):
+                        saved_total += sc
+                        saved_list.append(sc)
     except Exception as exc:
         return "paperhermes: stats read failed: %s" % exc
-    saved_list.sort()
-    med = saved_list[len(saved_list) // 2] if saved_list else 0
-    return ("paperhermes 账本（observe.log）\n"
+    from statistics import median
+    med = median(saved_list) if saved_list else 0
+    return ("paperhermes 账本（observe.log 及保留的一份 .1）\n"
             "  请求行=%d（fold=%d） usage 回执行=%d\n"
-            "  累计回收=%d chars（≈%d tok，按 4 chars/tok 粗估） 中位单次=%d chars"
-            % (n, folds, usage_lines, saved_total, saved_total // 4, med))
+            "  累计回收=%d chars 中位单次=%s chars（仅统计有 pre/post 的记录）"
+            % (n, folds, usage_lines, saved_total, med))
 
 
 def _panel(ctx, sid: str) -> str:
     st = _read_settings(ctx)
-    _load_freezes()
+    store = _freeze_store()
     lines = ["paperhermes v%s —— 状态面板（stats 看账本；compact-tools 刷新摘要库；"
              "meltdown 急停；rearm 连续两次恢复）" % VERSION]
     lines.append("  observe=%s composition=%s audit_defer=%s use_compact_store=%s"
@@ -833,31 +862,28 @@ def _panel(ctx, sid: str) -> str:
                  % (st["minify_json_tool_results"], st["strip_terminal_progress_noise"],
                     st["spill_large_tool_results"], st["spill_min_chars"],
                     st["fold_first_sentence_max_chars"], st["min_savings_chars"]))
+    lines.append("  spill_search_hint=%s（需 M6 与本轮两个读取工具）" % st["spill_search_hint"])
     lines.append("  keep_eager=%s keep_param_desc=%s spill_exclude=%s"
                  % (list(st["keep_eager"]), list(st["keep_param_desc"]),
                     list(st["spill_exclude_tools"])))
-    lines.append("  冻结快照=%d（committed=%d melted=%d 损坏旁路=%d） 信号会话=%d%s"
-                 % (len(_snapshots),
-                    sum(1 for s in _snapshots.values() if s.get("committed")),
-                    sum(1 for s in _snapshots.values() if s.get("melted")),
-                    len(_snapshot_bad), len(_session_signals),
-                    "  ⛔ 坏全表急停旁路已置位（不再读写冻结表；删 session_freezes.json"
-                    "后重启解锁，见 README）" if _freezes_bypass else ""))
-    if sid and sid in _snapshots:
-        snap = _snapshots[sid]
-        lines.append("  本会话：act=%s committed=%s melted=%s suggest_disable_next=%s "
-                     "compact_used=%s model=%s 模型切换=%s 次"
-                     % (snap.get("decision", {}).get("act"), snap.get("committed"),
-                        snap.get("melted"), snap.get("suggest_disable_next"),
-                        snap.get("compact_used", 0), snap.get("model") or "?",
-                        snap.get("model_switches", 0)))
-        if not snap.get("decision", {}).get("act") and not snap.get("melted"):
-            lines.append("  ⚠ 本会话为冻结 OFF 态：改过 config.yaml 也不会在本会话生效——"
-                         "重启 Hermes 并开【新会话】、切换一次模型（缓存已失效，自动重冻），"
-                         "或连续两次 /paperhermes rearm 重定型。")
+    totals = store.summary()
+    lines.append("  冻结快照=%d（committed=%d melted=%d 损坏旁路=%d） 信号会话=%d；存储=%s"
+                 % (totals["frozen"], totals["committed"], totals["melted"], totals["bad"],
+                    len(_session_signals), totals["status"]))
+    status, snap = store.lookup(sid) if sid else ("missing", None)
+    if status == "melted":
+        lines.append("  本会话：已永久急停；rearm 无法恢复。")
+    elif status in ("bad", "bypass"):
+        lines.append("  本会话：状态存储不可用，载荷旁路；不要删除状态库。")
+    elif snap is not None:
+        lines.append("  本会话：act=%s committed=%s compact_used=%s model=%s"
+                     % (snap["decision"].get("act"), snap.get("committed"),
+                        snap.get("compact_used", 0), snap.get("model") or "?"))
+        if snap.get("safe_policy") != _SAFE_POLICY or not snap["decision"].get("act"):
+            lines.append("  本会话未启用折叠；可开新会话，或确认 /paperhermes rearm 重新定型。")
         frozen_st = snap.get("settings") or {}
         diff = sorted(k for k in DEFAULTS
-                      if k in frozen_st and _norm(st[k]) != _norm(frozen_st[k]))
+                      if _norm(st[k]) != _norm(frozen_st.get(k, DEFAULTS[k])))
         if diff:
             lines.append("  pending_next_session（本会话已冻结，以下改动只在新会话生效）: %s"
                          % ", ".join(diff))
@@ -874,7 +900,9 @@ def _panel(ctx, sid: str) -> str:
         lines.append("  ⏳ rearm 待确认：%d 秒内再输入一次 /paperhermes rearm" %
                      REARM_WINDOW_SECONDS)
     if st["audit_defer"]:
-        rep = engine.audit_defer(_read_defer_config(), _last_payload_tools)
+        candidates = [td for td in _last_payload_tools if not engine.keep_name(
+            str(engine._fn_of(td).get("name") or ""), st["keep_eager"])]
+        rep = engine.audit_defer(_read_defer_config(), candidates)
         lines.append("  defer 审计：疑似失效/延迟项=%s"
                      % (", ".join(rep["stale_or_deferred"]) or "无"))
         lines.append("  defer 候选（描述最重未 defer）=%s"
@@ -897,7 +925,7 @@ def _compact_prompt(items: list) -> list:
         "同时把 parameters schema 压成一行参数摘要。\n"
         "硬性规则：\n"
         "1. 所有含 never/always/must/do not/禁止/必须/不得/不要/切勿/一律 的句子必须保留语义，"
-        "可以改写但绝不能删除；安全铁律、调用纪律、格式约定、数量限制一律不许丢。\n"
+        "逐句原样保留，不改写，不补充新的规则；安全铁律、调用纪律、格式约定、数量限制一律不许丢。\n"
         "2. description 摘要必须明显短于原文，但须说明工具做什么、何时用、关键约束。\n"
         "3. schema 摘要保留参数名、类型、必填/默认值/枚举上限等关键信息，一行内。\n"
         "4. 只输出严格 JSON 对象，键=工具名，值={\"description\": \"...\", \"schema\": \"...\"}。"
@@ -936,14 +964,10 @@ def _compact_one_batch(ctx, items: list) -> dict:
         res = llm.complete(messages=messages, task=AUX_TASK_KEY,
                            max_tokens=1600, timeout=180,
                            purpose="paperhermes compact-tools")
-    except Exception:
-        # 辅助槽没注册/被信任策略拒绝 → 退回宿主默认辅助模型，不让命令卡死
-        try:
-            res = llm.complete(messages=messages, max_tokens=1600, timeout=180,
-                               purpose="paperhermes compact-tools")
-        except Exception as exc:
-            logger.warning("paperhermes: auxiliary LLM call failed (%s)", exc)
-            return {}
+    except Exception as exc:
+        # 不另选模型重发工具定义；调用失败保留旧库。
+        logger.warning("paperhermes: auxiliary LLM call failed (%s)", type(exc).__name__)
+        return {}
     return _parse_compact_json(getattr(res, "text", ""))
 
 
@@ -1034,8 +1058,12 @@ def _run_compact_tools(ctx, dry_run: bool = False, only: str = "") -> str:
         got = _compact_one_batch(ctx, batch)
         for name, desc, schema_o in batch:
             cand = got.get(name) if isinstance(got, dict) else None
-            cd = str((cand or {}).get("description") or "").strip()
-            cs = str((cand or {}).get("schema") or "").strip()
+            if not isinstance(cand, dict) or not isinstance(cand.get("description"), str):
+                rejected.append("%s(invalid entry)" % name)
+                continue
+            cd = cand["description"].strip()
+            raw_schema = cand.get("schema")
+            cs = raw_schema.strip() if isinstance(raw_schema, str) else ""
             ok, why = engine.validate_compact(cd, desc)
             if not ok:
                 rejected.append("%s(%s)" % (name, why))
@@ -1057,12 +1085,10 @@ def _run_compact_tools(ctx, dry_run: bool = False, only: str = "") -> str:
                "拒绝: %s" % (len(entries), len(items), ", ".join(rejected[:12]) or "无"))
         print(msg, flush=True)
         return msg
-    if not _atomic_json(_compact_path(), store):
+    if not _publish_compact_store(store):
         msg = "paperhermes compact-tools: 写盘失败（见日志），精简库未更新。"
         print(msg, flush=True)
         return msg
-    global _compact_store, _compact_loaded
-    _compact_store, _compact_loaded = store, True
     msg = ("paperhermes compact-tools: 已写入 %s\n"
            "  来源=%s 合格 %d/%d 条；被安全闸门拒绝 %d 条（原文保留）"
            % (_compact_path(), source, len(entries), len(items), len(rejected)))
@@ -1070,11 +1096,34 @@ def _run_compact_tools(ctx, dry_run: bool = False, only: str = "") -> str:
     return msg
 
 
+def _publish_compact_store(store: dict) -> bool:
+    lock = _freezes_lock(name="tool_compact.lock")
+    if lock is None:
+        return False
+    try:
+        path = _compact_path()
+        old = _load_compact_store(reload=True)
+        if old is None and os.path.exists(path):
+            logger.warning("paperhermes: compact store unreadable or incompatible; refusing to overwrite")
+            return False
+        # 全量与 --only 都只替换合格条目；未选中/失败的条目保留，各自仍须匹配最新原文哈希。
+        tool_map = dict((old or {}).get("tools") or {})
+        tool_map.update(store["tools"])
+        return _atomic_json(path, {**store, "tools": tool_map})
+    finally:
+        _freezes_unlock(lock)
+
+
 # ---------------------------------------------------------------- 恢复命令（连续两次）
 def _rearm(ctx, sid: str) -> str:
     if not sid:
         return "paperhermes: rearm 需要在会话内使用（拿不到 session_id）。"
-    now = time.time()
+    store = _freeze_store()
+    status, _ = store.lookup(sid)
+    if status in ("melted", "bypass", "bad"):
+        _rearm_pending.pop(sid, None)
+        return "paperhermes: 已急停或存储不可用，拒绝 rearm。"
+    now = time.monotonic()
     prev = _rearm_pending.get(sid)
     if prev is None or now - float(prev) > REARM_WINDOW_SECONDS:
         _rearm_pending[sid] = now
@@ -1083,20 +1132,13 @@ def _rearm(ctx, sid: str) -> str:
                 "且中途 ON→OFF / OFF→ON 都允许。再输入一次 /paperhermes rearm 确认。"
                 % REARM_WINDOW_SECONDS)
     _rearm_pending.pop(sid, None)
-    _load_freezes()
-    # 急停旁路只限制"自动读写"；用户连续两次 rearm 是显式动作，允许解锁重建。
-    global _freezes_bypass
-    _freezes_bypass = False
-    _snapshots.pop(sid, None)
-    _snapshot_bad.discard(sid)
-    _switch_counts.pop(sid, None)
-    ok = _persist_freezes(sid)
-    msg = "[PAPERHERMES] rearm engaged (session=%s)" % sid
-    _ctx_log(ctx, "INFO", msg)
-    logger.info(msg)
-    return ("paperhermes: 本会话冻结快照已删除，下一次请求按当前配置重新定型。"
-            "（重启后同样生效；其他会话不受影响）"
-            if ok else "paperhermes: 内存已重置但快照文件写入失败（见日志）。")
+    if not store.rearm(sid):
+        return "paperhermes: 重新定型未生效（存储不可用或会话已急停）。"
+    _attempts.pop(sid, None)
+    _seen_shapes.pop(sid, None)
+    _errored.pop(sid, None)
+    _ctx_log(ctx, "INFO", "[PAPERHERMES] rearm engaged (session=%s)" % sid)
+    return "paperhermes: 本会话冻结快照已删除，下一次请求按当前配置重新定型。"
 
 
 # ---------------------------------------------------------------- register
@@ -1108,45 +1150,14 @@ def _lazy_cleanup() -> None:
     if now - _spill_cleanup_at < 3600:
         return
     _spill_cleanup_at = now
-    root = os.path.join(_dir(), "spill")
-    if not os.path.isdir(root):
-        return
-    cutoff = now - SPILL_TTL_HOURS * 3600
-    removed = 0
-    for dirpath, _dirs, files in os.walk(root):
-        for fn in files:
-            fp = os.path.join(dirpath, fn)
-            try:
-                if os.path.getmtime(fp) < cutoff:
-                    os.remove(fp)
-                    removed += 1
-            except OSError as exc:
-                logger.debug("paperhermes: spill cleanup skipped %s (%s)", fp, exc)
-    # 空的会话子目录顺手清掉
-    try:
-        for d in os.listdir(root):
-            sub_d = os.path.join(root, d)
-            if os.path.isdir(sub_d) and not os.listdir(sub_d):
-                os.rmdir(sub_d)
-    except OSError:
-        pass
-    if removed:
-        logger.info("paperhermes: spill TTL cleanup removed %d file(s) older than %dh",
-                    removed, SPILL_TTL_HOURS)
-    # hints 超龄清除（TTL 本来就有，之前只在读取时惰性过滤，盘上文件无限长）
-    try:
-        hints = _load_hints()
-        fresh = {n: ts for n, ts in hints.items() if now - float(ts) < SIGNAL_TTL_DAYS * 86400}
-        if len(fresh) != len(hints):
-            _save_hints(fresh)
-    except Exception:
-        pass
+    _update_hints((), now)
+    root = os.path.join(_freeze_store().root, _SPILL_DIR)
+    result_spill.cleanup_spills(root, now - SPILL_TTL_HOURS * 3600)
 
 
 def register(ctx) -> None:
     try:
         _backfill_defaults(ctx)
-        _load_freezes()
         # v0.5.5 #6：依赖键缺前置开关时 WARN 一次（4.0）。读的是补齐后的 settings，
         # 只在真开了依赖键而前置没开时提醒，一次性、不阻塞注册。
         try:
@@ -1159,8 +1170,7 @@ def register(ctx) -> None:
         except Exception:
             pass
         global _observer
-        if bool(_get(ctx, "observe")):
-            _observer = engine.Observer(os.path.join(_dir(), "observe.log"))
+        _observer = engine.Observer(os.path.join(_dir(), "observe.log")) if _get(ctx, "observe") else None
 
         # M8：注册自己的辅助模型槽（继承 compression = 主人说的 "compact 辅助模型"）
         try:
@@ -1184,13 +1194,14 @@ def register(ctx) -> None:
                 return 0
             dry = bool(getattr(a, "dry_run", False))
             only = str(getattr(a, "only", "") or "")
-            return _run_compact_tools(ctx, dry_run=dry, only=only)
+            summary = _run_compact_tools(ctx, dry_run=dry, only=only)
+            return 0 if ("已写入 " in summary or "[dry-run]" in summary) else 1
 
         def _cli_setup(p):
             sub = p.add_subparsers(dest="ph_cmd")
             c = sub.add_parser("compact-tools",
                                help="用 compact 辅助模型生成/刷新忠实摘要库")
-            c.add_argument("--dry-run", action="store_true", help="只算不写盘")
+            c.add_argument("--dry-run", action="store_true", help="仍调用辅助模型；不写摘要库")
             c.add_argument("--only", default="",
                            help="逗号分隔的工具名，只处理这些（默认全部）")
             c.set_defaults(func=_cli_handler)
@@ -1229,16 +1240,9 @@ def register(ctx) -> None:
                         if n:
                             _seen_tool_names.add(n)
                 new_req, counts, action = _handle_request(request, ctx, api_mode,
-                                                          session_id, model)
-                # v0.5.5 #7：一次成功请求清零 error_streak——「连续异常」的连续
-                # 语义回来了；5 次散布在各天的偶发异常不再误报 suggest_disable。
-                if action not in ("bypass-mode", "snapshot-corrupt", "freezes-bypass"):
-                    try:
-                        snap = _snapshots.get(session_id)
-                        if snap is not None and snap.get("error_streak"):
-                            snap["error_streak"] = 0
-                    except Exception:
-                        pass
+                                                          session_id, model, request_meta=kw)
+                if action in ("fold", "pass", "gate-closed", "switches-off"):
+                    _errored.pop(session_id, None)
                 if _observer is not None:
                     _observer.record_request(
                         request, provider=provider, model=model, api_mode=api_mode,
@@ -1265,13 +1269,16 @@ def register(ctx) -> None:
             只翻 committed 标志，不重算任何折叠内容。M0.5 顺带记 usage 回执。"""
             try:
                 sid = str(kw.get("session_id") or "")
-                _load_freezes()
-                if _freezes_bypass:
-                    return          # 坏全表急停旁路：不读不写不提交
-                snap = _snapshots.get(sid)
-                if snap is not None and not snap.get("committed"):
-                    snap["committed"] = True
-                    _persist_freezes(sid)
+                arid = str(kw.get("api_request_id") or "")
+                attempt = _attempts.get(sid)
+                if arid and attempt and attempt[0] == arid:
+                    snap = attempt[1]
+                    same_route = all(k not in kw or str(kw[k] or "") == snap.get(sk)
+                                     for k, sk in (("model", "model"), ("api_mode", "api_mode")))
+                    if any(k in kw for k in ("provider", "base_url")):
+                        same_route = same_route and _route_key(kw) == snap.get("route")
+                    if same_route and not snap.get("committed"):
+                        _freeze_store().compare_and_set(sid, snap, {**snap, "committed": True})
                 if _observer is not None and bool(_get(ctx, "observe_composition")):
                     _observer.record_usage(str(kw.get("api_request_id") or ""), sid,
                                            str(kw.get("model") or ""), kw.get("usage"))
@@ -1283,15 +1290,22 @@ def register(ctx) -> None:
             terminal 内建排除（不二次处理终端输出）；melted/无快照→原样。"""
             try:
                 result = kw.get("result")
-                if not isinstance(result, str) or not result:
+                if not isinstance(result, str) or not result or kw.get("status") not in (None, "ok"):
                     return None
                 sid = str(kw.get("session_id") or "")
                 name = str(kw.get("tool_name") or "")
-                _load_freezes()
-                if _freezes_bypass:
-                    return None     # 坏全表急停旁路：结果原样，不外置不清理
-                snap = _snapshots.get(sid)
-                if snap is None or snap.get("melted"):
+                if not sid or not name:
+                    return None
+                store = _freeze_store()
+                status, snap = store.lookup(sid)
+                if status != "ok" or snap.get("safe_policy") != _SAFE_POLICY:
+                    return None
+                arid = str(kw.get("api_request_id") or "")
+                attempt = _attempts.get(sid)
+                if not arid or not attempt or attempt[0] != arid:
+                    return None
+                # 同一次请求提交会改 committed；除此之外冻结身份必须仍一致。
+                if snap.get("generation") != attempt[1].get("generation"):
                     return None
                 # 注意：这里**不**看 decision.act。act 只反映折叠面的净益门，
                 # M5/M6 有自己的开关（minify/strip/spill_*）；把结果处理挂到 act 上
@@ -1299,17 +1313,27 @@ def register(ctx) -> None:
                 st = snap.get("settings") or {}
                 if name == "terminal":
                     return None
-                txt = result
-                if bool(st.get("strip_terminal_progress_noise")):
-                    txt = engine.clean_terminal_noise(txt) or txt
-                if bool(st.get("minify_json_tool_results")):
+                if not any(st.get(key) for key in ("strip_terminal_progress_noise", "minify_json_tool_results",
+                                                  "spill_large_tool_results")):
+                    return None
+                conflicts = _other_transform_callbacks(_on_transform_result)
+                if conflicts:
+                    logger.warning("paperhermes: competing transform_tool_result (%s); result untouched",
+                                   ", ".join(conflicts))
+                    return None
+                spill_min = st.get("spill_min_chars", DEFAULTS["spill_min_chars"])
+                if (st.get("spill_large_tool_results") and name not in _SPILL_NEVER
+                    and name not in (st.get("spill_exclude_tools") or ()) and not _result_has_shape(result)
+                    and engine.should_spill(result, spill_min) and attempt[2]
+                    and _local_spill_allowed(kw.get("task_id"), result)
+                    and _same_generation(store, sid, snap)):
+                    spilled = _spill(snap, sid, name, result, search_hint=attempt[3])
+                    if spilled != result:
+                        return spilled if _same_generation(store, sid, snap) else None
+                txt = _progress_only(result, name, kw.get("args")) if st.get("strip_terminal_progress_noise") else result
+                if st.get("minify_json_tool_results"):
                     txt = engine.minify_json_result(txt) or txt
-                if bool(st.get("spill_large_tool_results")):
-                    excl = {str(x) for x in (st.get("spill_exclude_tools") or [])}
-                    if name not in excl \
-                            and engine.should_spill(txt, st.get("spill_min_chars")):
-                        txt = _spill(snap, sid, name, txt)
-                return txt if txt != result else None
+                return txt if txt != result and _same_generation(store, sid, snap) else None
             except Exception as exc:
                 logger.warning("paperhermes: transform_tool_result error (%s) — result "
                                "untouched", exc)
@@ -1317,12 +1341,19 @@ def register(ctx) -> None:
 
         def _on_tool(_hook=None, **kw):
             try:
-                if str(kw.get("tool_name")) != "skill_view":
+                if str(kw.get("tool_name")) != "skill_view" or kw.get("status") not in (None, "ok"):
+                    return
+                sid = str(kw.get("session_id") or "")
+                if not sid:
+                    return
+                status, snap = _freeze_store().lookup(sid)
+                if status != "ok" or snap.get("safe_policy") != _SAFE_POLICY or not all(
+                    snap.get("settings", {}).get(key) for key in ("fold_skills_index", "fold_skills_dynamic")
+                ):
                     return
                 args = kw.get("args") or {}
                 name = str(args.get("name") or "").strip()
                 if name:
-                    sid = str(kw.get("session_id") or "")
                     _session_signals.setdefault(sid, set()).add(name)
             except Exception:
                 pass  # 信号观测 fail-open
@@ -1337,14 +1368,14 @@ def register(ctx) -> None:
                 pass
             try:
                 sid = str(kw.get("session_id") or "")
+                _attempts.pop(sid, None)
+                _seen_shapes.pop(sid, None)
+                _errored.pop(sid, None)
+                _rearm_pending.pop(sid, None)
                 sig = _session_signals.pop(sid, set())
                 if not sig:
                     return
-                hints = _load_hints()
-                now = time.time()
-                for n in sig:
-                    hints[n] = now
-                _save_hints(hints)
+                _update_hints(sig, time.time())
             except Exception:
                 pass
 
@@ -1375,7 +1406,7 @@ def register(ctx) -> None:
                                  args_hint="[stats|meltdown|rearm]")
         except Exception as exc:
             logger.debug("paperhermes: register_command skipped (%s)", exc)
-        _ctx_log(ctx, "INFO", "paperhermes v%s registered (observe=%s, frozen_sessions=%d)"
-                % (VERSION, _observer is not None, len(_snapshots)))
+        _ctx_log(ctx, "INFO", "paperhermes v%s registered (observe=%s)"
+                 % (VERSION, _observer is not None))
     except Exception as exc:
         logger.warning("paperhermes: registration degraded: %s", exc)

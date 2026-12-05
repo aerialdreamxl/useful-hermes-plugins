@@ -17,6 +17,37 @@ from typing import Any, Callable, Dict
 
 SettingGetter = Callable[[str, Any], Any]
 
+
+def scoped_secret(env_name: str) -> str:
+    """Read a credential by env-var name through the host profile scope.
+
+    2026-11-30 修复：插件不再直接读进程环境（os.environ）。宿主语义：
+    单 profile 部署无作用域时回落进程 env（systemd / ``op run`` 注入的合法
+    路径保留）；路由态/绑定作用域时只读本 profile 的值，miss 绝不回落到
+    其它 profile 的环境变量；多 profile 未绑定作用域时宿主直接 raise——
+    这里不吞异常，由调用方的 error 分支如实上报。"""
+    name = str(env_name or "").strip()
+    if not name:
+        return ""
+    from agent.secret_scope import get_secret
+
+    return str(get_secret(name, "") or "")
+
+
+def credential_bucket(env_name: str) -> str:
+    """Stable non-secret identity for one credential: (profile home, key hash).
+
+    用于按凭证/profile 隔离的会话缓存。绝不返回 key 本身，也不把 key
+    写进任何返回值/日志。"""
+    import hashlib
+
+    from agent import secret_scope
+
+    value = scoped_secret(env_name)
+    home = secret_scope.current_secret_scope_home() or ""
+    digest = hashlib.sha256(("%s|%s" % (home, value)).encode("utf-8")).hexdigest()
+    return digest[:32]
+
 DEFAULTS: Dict[str, Any] = {
     # top-level shared pairs (PROMPT.md §2/§5)
     "base_url": "dashscope://cn-beijing",

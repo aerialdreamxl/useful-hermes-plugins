@@ -1,5 +1,5 @@
 name: desktop-usage
-version: 0.5.0
+version: 0.5.2
 description: "DSH Claude-Code-style home usage board for Hermes desktop: six stat cards + 26-week token heatmap + model tab, over the local state.db (read-only). Composer-underside dock + sidebar Usage page."
 author: Feather
 kind: backend

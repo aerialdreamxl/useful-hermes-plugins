@@ -52,9 +52,9 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 ## 模型视角 = DSH 极简（1:1）
 
 - **system prompt**：`You are a helpful software engineer assistant.`（web flavor；整段覆写，系统位置不剩别的）
-- **工具面**：恰好两枚，schema 逐字节等于 DSH：
-  - `bash` — `{command}`，描述与 DSH 极简一致
-  - `str_replace_editor` — DSH 全参数（view/create/str_replace/insert + 7 参数，含 null 占位约定）
+- **工具面**：至多两枚，schema 逐字节等于 DSH（会话工具面授权不全时按**已授予的子集**收缩，见"机制本体"第 2 条）：
+  - `bash` — `{command}`，描述与 DSH 极简一致（宿主 `terminal` 在面才声明）
+  - `str_replace_editor` — DSH 全参数（view/create/str_replace/insert + 7 参数，含 null 占位约定）；宿主文件工具不全时，`command` 枚举与参数集收缩到实际可用的动作
 
 ### 协议适配（四种 api_mode 全支持）
 
@@ -85,8 +85,8 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 
 **机制本体**有三块，缺一不可：
 
-1. **请求侧替换**：minimal 模式激活时，出站载荷的工具列表被**整体替换**为两枚（上表），模型从第一帧起就看不见两枚之外的工具——不是"看着一堆、拦掉多数"。
-2. **会话侧注入**：宿主在**回程**会拿 `agent.valid_tool_names`（来自 agent 自身的工具快照，与出站载荷无关）校验每次调用名，光换载荷赢不了这道闸——把 `bash` / `str_replace_editor` 的 wire 定义**注入活体 agent**（`agent.tools` + `valid_tool_names`，幂等，每轮请求自愈），直呼两枚工具才真的可执行。注入按**单项授权**（audit 2026-11-29 收紧）：`bash` 仅在宿主 `terminal` 活在该会话工具面时注入，`str_replace_editor` 仅在宿主文件工具在面时注入，一项获授权不连带另一项；工具面读不出来或为空（未知）一律拒绝注入。注册侧的不可见性与可执行性由此解耦：`check_fn` 只关"暴露"、从不拦"调用"。
+1. **请求侧替换**：minimal 模式激活时，出站载荷的工具列表被**整体替换**为当前**真正可执行的那几枚**（上表），模型从第一帧起就看不见两枚之外的工具——不是"看着一堆、拦掉多数"；反过来也**不声明任何当前执行不了的动作**（audit 2026-11-30：旧版无论活体工具面如何都整发全枚举两枚，等于向模型虚假声明执行不了的能力）。
+2. **会话侧注入**：宿主在**回程**会拿 `agent.valid_tool_names`（来自 agent 自身的工具快照，与出站载荷无关）校验每次调用名，光换载荷赢不了这道闸——把 `bash` / `str_replace_editor` 的 wire 定义**注入活体 agent**（`agent.tools` + `valid_tool_names`，幂等，每轮请求自愈），直呼两枚工具才真的可执行。注入按**逐项、逐子动作授权**（audit 2026-11-29 收紧单项、2026-11-30 收紧到动作级）：`bash` 仅在宿主 `terminal` 在面时注入；编辑器的每个动作只骑它自己需要的宿主工具（view→read_file，create→write_file，insert→read_file+write_file，str_replace→read_file+patch），**拥有读权限不会扩成写/patch**；未授予的动作既不进 schema 枚举、派发时再拒一次（`inject.capability_hosts` 每调用现检，转发面用 `forward.scoped` 把未授权宿主工具替换为拒绝桩）。工具面读不出来或为空（未知）一律拒绝注入。注册侧的不可见性与可执行性由此解耦：`check_fn` 只关"暴露"、从不拦"调用"。
 3. **执行侧兜底**：万一出现两枚之外的调用（模型幻觉等异常情况），`pre_tool_call` 会拒绝执行——正常流程永远触发不到它，非 minimal 会话完全不碰。
 
 ## 会话解析与门控

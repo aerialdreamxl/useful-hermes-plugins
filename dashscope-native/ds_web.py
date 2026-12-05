@@ -35,7 +35,21 @@ _MCP_PATHS={
     "WebFetch": "/api/v1/mcps/WebFetch/mcp",
 }
 
-_mcpSessionCache={}  # (服务名, host) → mcp-session-id（进程级复用；换 host 不复用旧会话）
+# (服务名, url, 凭证桶) → (mcp-session-id)。2026-11-30 修复：缓存按
+# (profile home, key 哈希) 隔离（credential_bucket 只出摘要、绝不含 key），
+# 多 profile 网关里 A profile 的会话 id 不再被 B profile 复用。
+_mcpSessionCache={}
+
+_SESSION_EXPIRED_MARKERS=(
+    "session expired", "expired session", "session not found",
+    "unknown session", "invalid or expired session", "session terminated",
+)
+
+
+def _jsonRpcSessionExpired(err: Any) -> bool:
+    """JSONRPC error 明确是会话过期/不存在才算数；泛泛的 -32001 业务错误不放行。"""
+    msg = str((err or {}).get("message") or "").lower()
+    return any(marker in msg for marker in _SESSION_EXPIRED_MARKERS)
 
 # 外部内容围栏（F19）：搜索摘要/网页正文/标题都是第三方文本，直接进模型上下文
 # 等于把"网页里的指令"当成本机指令。所有文本字段统一加固定不可信头；
@@ -89,8 +103,15 @@ class DashScopeWebSearchProvider(WebSearchProvider):
         return(str(self._get("key_env", ds_settings.DEFAULTS["key_env"]) or ""))
 
     def getApiKey(self):
-        """从环境里拿百炼通用 Key（Hermes 启动时会加载 Data/.env）。"""
-        return(os.environ.get(self._keyEnv(), "").strip())
+        """百炼通用 Key 走宿主 profile 作用域（ds_settings.scoped_secret）。
+
+        单 profile 部署无作用域时宿主语义保留进程 env 回落；路由态只读本
+        profile 的值，绝不偷读其它 profile 的环境变量。"""
+        try:
+            return(ds_settings.scoped_secret(self._keyEnv()).strip())
+        except Exception:
+            # 未绑定作用域 / 作用域层异常：如实按“无 key”处理，绝不跨 profile 兜底。
+            return("")
 
     def _serverUrl(self, server):
         return(ds_settings.rest_host(self._get)+_MCP_PATHS[server])
@@ -112,11 +133,15 @@ class DashScopeWebSearchProvider(WebSearchProvider):
         """
         import json
         import urllib.request
+        apiKey=self.getApiKey()
+        if(not apiKey):
+            # 作用域里没有 key：宁可不发包，也不带空 Bearer 去撞网关。
+            raise RuntimeError("MCP 缺少百炼 Key（当前 profile 作用域内未配置）")
         headers={
             "Content-Type": "application/json",
             # 必须同时声明能吃两种格式，只发一种服务端可能按另一种回，解出来全是乱码
             "Accept": "application/json, text/event-stream",
-            "Authorization": "Bearer "+self.getApiKey(),
+            "Authorization": "Bearer "+apiKey,
         }
         if(sessionId):
             headers["Mcp-Session-Id"]=sessionId
@@ -142,10 +167,10 @@ class DashScopeWebSearchProvider(WebSearchProvider):
                 pass
         return(sid, result)
 
-    def ensureMcpSession(self, server: str):
-        """握手建立（或复用）某个 MCP 服务的会话，返回 session id。"""
-        url=self._serverUrl(server)
-        cacheKey=(server, url)
+    def ensureMcpSession(self, cacheKey, url: str):
+        """握手建立（或复用）某个 MCP 服务的会话，返回 session id。
+
+        cacheKey 必须含凭证桶：换 key / 换 profile 不复用旧会话。"""
         if(cacheKey in _mcpSessionCache):
             return(_mcpSessionCache[cacheKey])
         sid, init=self.mcpPost(url, {
@@ -157,7 +182,7 @@ class DashScopeWebSearchProvider(WebSearchProvider):
             },
         }, None, 20)
         if(init is None or "result" not in init):
-            raise RuntimeError("MCP initialize 失败: "+server)
+            raise RuntimeError("MCP initialize 失败: "+str(cacheKey[0]))
         # 协议规定 initialize 之后必须补一发 initialized 通知，不然 tools/call 会被晾着
         self.mcpPost(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, 20)
         _mcpSessionCache[cacheKey]=sid
@@ -166,24 +191,42 @@ class DashScopeWebSearchProvider(WebSearchProvider):
     def callMcpTool(self, server: str, tool: str, args: dict, timeout: int = 60):
         """
         调一次 MCP 工具，返回 content[0].text 的原始文本。
-        会话失效（服务端隔一段时间会扔旧 session）时自动重握手重试一次；
+        仅在明确的会话过期（HTTP 404 / JSONRPC expired-session 语义）时
+        清缓存重握手并重试一次；其它错误直接上抛，不放大写/查流量。
         isError=true 时抛 RuntimeError，让上层按原样记 error。
         """
+        import urllib.error
+
         url=self._serverUrl(server)
-        cacheKey=(server, url)
+        cacheKey=(server, url, ds_settings.credential_bucket(self._keyEnv()))
         body={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
               "params": {"name": tool, "arguments": args}}
-        sid=self.ensureMcpSession(server)
-        _, resp=self.mcpPost(url, body, sid, timeout)
-        if(resp is None):
-            raise RuntimeError("MCP 无响应: "+server+"/"+tool)
-        if("error" in resp):
-            # 会话被判死刑（常见 -32001/404 语义）→ 清缓存重握手，只重试一次
+        sid=self.ensureMcpSession(cacheKey, url)
+        expired=False
+        try:
+            _, resp=self.mcpPost(url, body, sid, timeout)
+        except urllib.error.HTTPError as e:
+            # 404 + 带会话头的 tools/call = 服务端已 GC 该 session（MCP 常见形态）；
+            # 其它 HTTP 状态（401/403/5xx…）不是会话过期，不重握手。
+            if not (sid and e.code == 404):
+                raise
+            resp=None
+            expired=True
+        if(resp is not None and "error" in resp):
+            expired=_jsonRpcSessionExpired(resp["error"])
+            if(not expired):
+                raise RuntimeError("MCP 调用失败: "+str(resp["error"]))
+        if(expired):
+            # 会话被判死刑（明确的 expired/not-found 语义）→ 清缓存重握手，只重试一次
             _mcpSessionCache.pop(cacheKey, None)
-            sid=self.ensureMcpSession(server)
+            sid=self.ensureMcpSession(cacheKey, url)
             _, resp=self.mcpPost(url, body, sid, timeout)
             if(resp is None or "error" in resp):
+                if(resp is None):
+                    raise RuntimeError("MCP 无响应: "+server+"/"+tool)
                 raise RuntimeError("MCP 调用失败: "+str((resp or {}).get("error", "no response")))
+        if(resp is None):
+            raise RuntimeError("MCP 无响应: "+server+"/"+tool)
         result=resp.get("result", {})
         content=result.get("content") or []
         text="".join(c.get("text", "") for c in content if c.get("type") == "text")

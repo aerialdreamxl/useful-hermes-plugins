@@ -3,7 +3,7 @@
   "label": "Desktop Usage",
   "description": "DSH Claude-Code-style usage board data API: read-only grouped rows over state.db for the desktop dock + Usage page.",
   "icon": "BarChart3",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "tab": {
     "hidden": true
   },

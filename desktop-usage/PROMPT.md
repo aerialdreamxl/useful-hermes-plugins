@@ -313,6 +313,32 @@ SELECT (SELECT count(*) FROM cohort) sessions,
 - 已知边界：本机↔点匹配中「无档无日期同名」记 effort、「单侧日期标签」记 base-only（契约未写死的边角，代码注释已说明）；Arena 分数四舍五入 1 位小数与 CSV 同源。
 - **生效条件**：`plugin_api.py` 变更需重启桌面应用后 `/leaderboards` 才挂载；`plugin.js` 走桌面半副本刷新（Rescan/重启）。
 
+### 10.9 v0.5.1 增量（2026-11-30，维护者反馈三项已落地）
+
+- **右侧模型列表**（修「图里极难导航」）：两栏布局，列表按当前分数源降序 + 搜索框（过滤行并淡化不匹配点）；悬停/聚焦行放大对应点并把 tooltip 定位到点上。
+- **点缩小一圈**：r 5.5→3.5（激活 6）。
+- **本机配置高亮 + 「仅显示本机」开关**：config.yaml providers 模型清单（只读，`cn:`/`org/` 前缀变体参与匹配）→ 配置点 accent 外圈 + tooltip 配置线路；开关收窄点集到本机用过 ∪ 已配置。配置读取失败降级无高亮不阻塞。
+- 契约增量见 `docs/LEADERBOARDS-CONTRACT.md` v0.5.1 节（point.config、stats.configured*、`data-ring-for` 等新断言属性）。
+- 验收：Python 33 条全绿（新增 collect_configured_models/配置 join 6 条）；浏览器 25 条全绿（点云 16 = 回归 12 + 新增 4，旧 9 无恙）；真实端点 62 个配置 id 命中 43、28 点带环，多线路 providers 合并正确。
+- 版本号统一 0.5.1。坑：外圈若与主圆共用 `data-model-key` 会使旧 strict-mode 选择器命中 2 元素——外圈键改 `data-ring-for`（9 条回归曾因此全红，改后全绿）。
+
+### 10.10 v0.5.2 增量（2026-11-30，维护者再提三项；§10.6 两项排除就此由维护者亲手撤销）
+
+- **点击选中**：右列表行与「模型用量排行」行都可点击选中图中模型（模块级 selection store）；local 载荷新增 `models` 原始名数组支撑排行反查；反查无命中发 info 通知。
+- **斩杀区**：选中点右下画「斩杀区」（分数更低成本更高的点，accent 淡填充）、左上画「被斩杀区」（分数更高成本更低的点），带计数与标签；无成本点不参与比较；两条虚线引导线读数。
+- **帕累托前沿虚线**：当前纵轴源×成本口径下的非支配点集连线（killline 语义，图内轻量版）。
+- 严格支配语义（分数严格大于且成本严格小于），与 killline 项目判定一致；§10.6 原排除的「点选击杀关系/帕累托前沿」两项由维护者 2026-11-30 反馈亲启。
+- 验收：Python 34 条（新增 local.models echo）+ 浏览器 28 条（点云 19 = 回归 16 + 新增 3，旧看板 9）全绿；真实端点 19 个本机点均带原始名，含同点多名合并（Qwen3.8-Max ← qwen3.8-max + qwen3.8-max-0902）。
+- 坑：SVG `<g>` 元素上 Playwright `innerText` 抛「Node is not an HTMLElement」，断言文本一律 `textContent`；测试点击排行行勿用 `getByText().first()`（页面可能存在同名文本节点），用 `data-usage-model` 钩子。
+- 契约增量见 `docs/LEADERBOARDS-CONTRACT.md` v0.5.2 节。版本号统一 0.5.2。
+
+### 10.11 v0.5.2 修复增量（2026-11-30 同日整改，维护者点名的两处语义修正；版本号仍 0.5.2）
+
+- **选中态稳定化**：`pN` 不是跨响应稳定模型——刷新重排/换源后旧选中会错移到别的点。selection store 改存 `{scope, identity}`（identity=源+原始模型名+org 的稳定序列化，按当前点集重解析 `pN`；同 identity 多命中视为歧义不选中）。切连接/profile 一律清选中（允许"切 scope 清选中"语义）；刷新后选中点消失也清。榜单响应契约（后端 key 形状）不动。
+- **配置高亮接宿主规范化列表型模型**：`collect_configured_models` 复用宿主 `hermes_cli.config_providers._normalize_provider_models` + `is_provider_enabled`，与 `/model` 选择器同一口径：list 形态 `models:`、`[{id|name}]` 行、哨兵键剥离都支持；`enabled: false` 禁用线路不计不亮。宿主模块缺席时回落旧宽松解析（只 dict/list）。
+- 验收：Python 36 条全绿（新增 host 列表形态/禁用线路 + 宿主模块缺席回落 2 条）；浏览器点云 22 条全绿（新增 pN 重排跟随 + connection/profile 双清选中 3 条），旧看板 9 条无恙。
+- 坑：假 HOME 跑 Playwright 时 `LOCALAPPDATA/APPDATA` 也必须重定向——Edge 找不到用户数据目录直接拒启（"DevTools remote debugging requires a non-default data directory"），看起来像浏览器二进制坏了。本机可跑通的备用二进制：`Data/tools/chromium-1248/chrome-win64/chrome.exe`。
+
 ## 脱敏记录
 
 - 文首本地参考归档绝对路径改为归档描述，不随包发布。

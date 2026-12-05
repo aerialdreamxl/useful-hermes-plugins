@@ -5,7 +5,8 @@
    现判活 = 进程活 且 tray_lease 新鲜(<8s) 且 pid/token 双匹配；进程活但租约陈旧
    >12s = 卡死 → terminate→kill→重拉。worker 侧另有看门狗自毁兜底（契约§4）。
 2. 「连续 5 败永久放弃」+ tray_enabled=false 分支 return 终止线程。
-   现循环永不退出：失败指数退避 3→6→12→30s 封顶，健康心跳即清零；
+   现循环永不退出：任何 unhealthy 结算（spawn 异常/早退/卡死）都记失败并指数退避
+   6→12→24→30s 封顶（旧版退避只盖 spawn 异常，早退=秒级重启风暴），健康心跳即清零；
    tray_enabled=false 只杀 worker 继续等开回。
 3. 租约自检「同宿主陈旧租约自家接手」放行同宿主双 worker（A3 套娃）。
    现 supervisor spawn 前查租约：新鲜+pid 活=有 worker 持托盘（无论哪个宿主）→不 spawn；
@@ -88,6 +89,7 @@ class Supervisor:
         self.spawn_token = None
         self.fails = 0
         self.spawned_at = 0.0
+        self._retry_at = 0.0
         self._last_killed_pid = 0
         self._meta_path = self.bus_dir / "tray_meta.json"
         self._lease_path = self.bus_dir / "tray_lease.json"
@@ -214,7 +216,8 @@ class Supervisor:
         real_pid = 0
         with contextlib.suppress(Exception):
             d = json.loads(self._lease_path.read_text(encoding="utf-8"))
-            real_pid = int(d.get("pid") or 0)
+            if d.get("spawn_token") == self.spawn_token:
+                real_pid = int(d.get("pid") or 0)
         self._last_killed_pid = real_pid or w.pid
         with contextlib.suppress(Exception):
             if w.stdin:
@@ -228,6 +231,12 @@ class Supervisor:
                     w.kill()
 
     # ------------------------------------------------------------ 主循环 ----
+    def _record_failure(self, now: float, reason: str) -> None:
+        self.fails += 1
+        delay = min(BACKOFF_CAP_S, BACKOFF_BASE_S * (2 ** min(self.fails, 4)))
+        self._retry_at = now + delay
+        self._log(f"{reason} (fails={self.fails}, backoff {delay:.0f}s)")
+
     def step(self, now: float) -> None:
         """单拍（测试直接调）。生产 run() 以 tick_s 周期调用。"""
         if not self.tray_enabled_fn():
@@ -236,26 +245,30 @@ class Supervisor:
                 self._kill_worker()
             return
         if self.worker is not None:
-            if self.worker.poll() is not None:
-                self._log(f"worker pid={self.worker.pid} exited rc={self.worker.returncode}")
-                self.worker = None
+            rc = self.worker.poll()
+            if rc is not None:
+                pid = self.worker.pid
+                self._kill_worker()
+                self._record_failure(now, f"worker pid={pid} exited rc={rc}")
+                return
             elif self._heartbeat_ok(now):
                 if self.fails:
                     self._log(f"worker healthy after {self.fails} failures, counter reset")
                 self.fails = 0
+                self._retry_at = 0.0
                 return
             elif now - self.spawned_at > WEDGE_S:
-                self._log(f"worker pid={self.worker.pid} WEDGED (alive, no heartbeat "
-                          f">{WEDGE_S:.0f}s) -> kill+respawn")
-                self.vlog(f"supervisor: wedged worker {self.worker.pid} killed")
+                pid = self.worker.pid
                 self._kill_worker()
+                self._record_failure(now, f"worker pid={pid} WEDGED (no heartbeat >{WEDGE_S:.0f}s)")
+                self.vlog(f"supervisor: wedged worker {pid} killed")
+                return
             else:
                 return  # 启动宽限期内，等首次心跳
         if self.worker is None and lease_held(self._lease_path, now,
                                               exclude_pid=self._last_killed_pid):
             return  # 另一宿主的 worker 持托盘，本进程只跑总线
-        if self.fails and now - self.spawned_at < min(BACKOFF_CAP_S,
-                                                      BACKOFF_BASE_S * (2 ** self.fails)):
+        if now < self._retry_at:
             return  # 退避中
         try:
             pyexe = self.env_python_fn()
@@ -266,10 +279,7 @@ class Supervisor:
             self._log(f"worker spawned pid={self.worker.pid} token={self.spawn_token[:8]}")
             self.vlog(f"spawn worker pid={self.worker.pid}")
         except Exception as exc:
-            self.fails += 1
-            self.spawned_at = now
-            self._log(f"spawn failed (fails={self.fails}, backoff "
-                      f"{min(BACKOFF_CAP_S, BACKOFF_BASE_S * (2 ** self.fails)):.0f}s): {exc}")
+            self._record_failure(now, f"spawn failed: {exc}")
 
     def run(self) -> None:
         while True:

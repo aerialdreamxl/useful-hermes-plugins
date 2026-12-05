@@ -97,15 +97,23 @@ def _run_search(request: dict) -> int:
     queue = str(request.get("queue") or "")
     if not queue:
         return _fail("empty queue", 2)
+    mod = None
     try:
         mod = _load_plugin_module()
         mod._pluginCtx = _SettingsShim(request.get("settings"))
-        results = mod.ladderSearchHtml(queue)
-        # F17：把子进程里记的诊断（尝试档数/最终 URL/页面体积）带回父进程
-        _write_envelope({"ok": True, "results": results, "debug": getattr(mod, "_lastSearchDiag", None) or {}})
+        results, debug = mod.ladderSearchHtml(queue)
+        # F17：数值诊断（尝试档数/页面体积）随信封回父进程；v1.6 起 ladderSearchHtml
+        # 返回 (results, diag)，不再经模块级全局，并发查询互不串诊。
+        _write_envelope({"ok": True, "results": results, "debug": debug or {}})
         return 0
     except Exception as exc:
-        return _fail(f"{type(exc).__name__}: {exc}", 1)
+        # 失败信封不带查询原文：上游异常文本可能复述了查询/URL，抠掉再回。
+        if mod is not None:
+            try:
+                return _fail(f"{type(exc).__name__}: {mod._scrubQuery(exc, queue)}", 1)
+            except Exception:
+                pass
+        return _fail(f"{type(exc).__name__}: <scrubbed>", 1)
 
 
 def _run_extract(request: dict) -> int:
@@ -120,7 +128,14 @@ def _run_extract(request: dict) -> int:
         _write_envelope({"ok": True, "raw_content": raw_content})
         return 0
     except Exception as exc:
-        return _fail(f"{type(exc).__name__}: {exc}", 1)
+        # 失败信封不带 URL 原文（异常文本可能复述 host/path），抠掉再回。
+        try:
+            mod = sys.modules.get("web_bingsearch_plugin")
+            if mod is not None:
+                return _fail(f"{type(exc).__name__}: {mod._scrubQuery(exc, url)}", 1)
+        except Exception:
+            pass
+        return _fail(f"{type(exc).__name__}: <scrubbed>", 1)
 
 
 def main() -> int:

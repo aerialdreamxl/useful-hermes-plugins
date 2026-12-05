@@ -117,8 +117,10 @@ key = `<prefix>/<dir名>`，如 `custom-plugins/smart-terminal-cwd`）。`ctx.ge
 旧 `../stc_test.py`（表面判据/双键钉住/守卫重断言等 15 项）已失散，如找回请放
 `tests/` 下。
 `tests/test_explicit_cd.py`（v1.3.0 审计回归，stdlib unittest，无需 pytest）：
-20 项断言覆盖四项验收——新会话默认生效、显式 cd 后下一条命令不被改回、
-远端会话后端不误用本地自动值、无效目录/宿主拒绝如实报错不静默。
+26 项断言覆盖四项验收——新会话默认生效、显式 cd 后下一条命令不被改回、
+远端会话后端不误用本地自动值、无效目录/宿主拒绝如实报错不静默；外加 v1.4.0
+作用域回归 6 项（绑定 local profile 的会话在 docker 启动进程下照常钉值、
+远端 profile 会话起点不解析/不 stat 远端路径、便签先核对实际目录载体再断言）。
 
 ## 显式 cd 让位修复（v1.3.0，2026-11-29 审计）
 
@@ -129,8 +131,14 @@ key = `<prefix>/<dir名>`，如 `custom-plugins/smart-terminal-cwd`）。`ctx.ge
 1. **(a) 起点让位**：`on_session_start` 遇宿主登记 `explicit_cwd` 的会话或
    已有钉值/让位状态的键（重开重注册）不再钉默认值。
 2. **(b) 按会话复核后端**：`_apply` 统一走 `_backend_is_local_for(keys)`——
-   会话所绑 profile 的后端优先（复用 `tui_gateway.server._bound_terminal_backend`），
-   查不到才退回进程级 `TERMINAL_ENV`/`terminal.backend`。远端会话拒钉宿主路径。
+   会话所绑 profile 的后端优先（复用 `tui_gateway.server._bound_terminal_backend`；
+   无活会话记录时读**当前按轮 terminal scope** `tools.terminal_scope.get_terminal_scope()`
+   ——宿主逐轮为路由 profile 绑定它，与 terminal_tool 执行侧同一权威源），
+   两者都查不到才退回进程级 `TERMINAL_ENV`/`terminal.backend`。远端会话拒钉宿主路径。
+   v1.4.0：后端判定一律**先查会话再回退启动进程**——`on_session_start` 不再拿
+   "启动后端非 local"当早退闸门（多路复用 gateway 下启动 profile 的后端绝不能
+   否决一个绑定 local profile 的会话，反之亦然）；判定为远端时**先拒再解析目录**，
+   对 ssh 会话不再本地 stat/`Path.resolve` 远端路径。
 3. **(c) cd 让位**：守卫检测显式换目录（命令指纹 `cd|pushd|Set-Location`/
    `os.chdir(`/`%cd`，或载体证据：记录离开钉值而 overrides 仍==钉值——宿主冲值
    必经 `register_task_env_overrides` 同写两载体，造不出这种组合）→ 键进
@@ -139,3 +147,7 @@ key = `<prefix>/<dir名>`，如 `custom-plugins/smart-terminal-cwd`）。`ctx.ge
    `terminal_cwd` 工具是显式意图（force），重新接管并清除让位状态。
 4. **失败可见**：`_apply` 拒写返回原因；显式切换失败如实回文案，工具层
    `ok:false`；守卫重申被拒写 INFO 日志，不再静默。
+5. **便签先核载体（v1.4.0）**：`pre_llm_call` 断言"实际默认目录是钉值"前先读
+   `get_session_cwd`/`resolve_task_overrides` 两载体与目录存在性：载体已被宿主
+   改绑、显式 cd、或钉值目录已失效 → 不发便签（宁可不提醒，不给模型错值）；
+   远端会话/显式工作区同样静默，绝不比较/宣称远端路径。

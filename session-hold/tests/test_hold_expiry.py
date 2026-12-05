@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _FRESH = str(PLUGIN_DIR) not in sys.path
@@ -35,6 +36,9 @@ def _load_plugin(tmp_home: str):
     sys.modules["session_hold_plugin.freeze"] = fz  # 单一身份
     spec.loader.exec_module(sh)
     assert sh._freeze is fz, "freeze module identity split"
+    # These unit tests never need live TUI/CLI discovery, which can bootstrap a runtime.
+    sh._tui_server = lambda: None
+    sh._cli_ref = lambda: None
     sh._home = lambda: Path(tmp_home)               # 隔离：state.json/frozen/ 重定向
     sh._state.clear()
     sh._loaded = False
@@ -256,6 +260,94 @@ class TestReArmHygiene(HoldExpiryBase):
             self.assertNotIn(k, e)                       # 旧痕迹全部清空
         self.assertGreater(e["armed_at"], time.time() - 60)
         self.assertFalse(self.fz.is_expired(e))          # 新挂起立即可用
+
+
+class TestParkCancellation(HoldExpiryBase):
+    KEY = "FAKE-SESSION"
+    REQUEST = {"messages": [{"role": "user", "content": "fake request"}]}
+
+    def setUp(self):
+        super().setUp()
+        self.sh._tui_server = lambda: None
+        self.sh._cli_ref = lambda: None
+        self.sh._make_hold_command()(self.KEY)
+        self.parked = threading.Event()
+        self.middleware = self.fz.make_park_middleware(
+            self.sh._state, self.sh._lock, self.sh._SNAPSTORE, self.sh._persist_locked,
+            lambda ctx: (self.KEY,), log_fn=self._observe_park)
+
+    def _observe_park(self, message):
+        if message.startswith("parked at"):
+            self.parked.set()
+
+    def _start_turn(self):
+        sent = threading.Event()
+        worker = threading.Thread(target=self.middleware, args=(self.REQUEST, lambda req: sent.set()),
+                                  daemon=True)
+        worker.start()
+        return worker, sent
+
+    def test_unhold_while_snapshot_is_being_written(self):
+        store = self.sh._SNAPSTORE
+        rearm = store.rearm
+        writing, finish = threading.Event(), threading.Event()
+
+        def paused_rearm(key, request):
+            writing.set()
+            return finish.wait(5) and rearm(key, request)
+
+        with patch.object(store, "rearm", paused_rearm):
+            worker, sent = self._start_turn()
+            try:
+                self.assertTrue(writing.wait(5))
+                reply = self.unhold(self.KEY)
+                finish.set()
+                self.assertIn("parked API call continues", reply)
+                self.assertTrue(sent.wait(5), "the same turn must continue without a second /unhold")
+            finally:
+                finish.set()
+                # If the old implementation missed /unhold, await registration before releasing.
+                self.parked.wait(5)
+                self.fz.PARKS.release(self.KEY)
+                worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(store.load(self.KEY))
+        self.assertNotIn(self.KEY, self.state_file())
+
+    def test_canceled_snapshot_failure_does_not_degrade_new_hold(self):
+        store = self.sh._SNAPSTORE
+        writing, finish = threading.Event(), threading.Event()
+
+        def failed_rearm(key, request):
+            writing.set()
+            finish.wait(5)
+            return False
+
+        with patch.object(store, "rearm", failed_rearm):
+            worker, sent = self._start_turn()
+            try:
+                self.assertTrue(writing.wait(5))
+                hold = self.sh._make_hold_command()
+                self.assertIn("disarmed", hold(f"off {self.KEY}"))
+                self.assertIn("armed", hold(self.KEY))
+            finally:
+                finish.set()
+                worker.join(5)
+        self.assertTrue(sent.is_set())
+        self.assertEqual(self.state_file()[self.KEY]["phase"], "armed")
+        self.assertEqual(self.state_file()[self.KEY]["mode"], "park")
+
+        self.parked.clear()
+        worker, sent = self._start_turn()
+        try:
+            self.assertTrue(self.parked.wait(5))
+            self.assertFalse(sent.is_set(), "only another /unhold may release the new hold")
+            self.assertIsNotNone(store.load(self.KEY))
+            self.assertIn("parked API call continues", self.unhold(self.KEY))
+            self.assertTrue(sent.wait(5))
+        finally:
+            self.fz.PARKS.release(self.KEY)
+            worker.join(5)
 
 
 if __name__ == "__main__":

@@ -13,8 +13,10 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from functools import wraps
 
 from ..common import auth, config
+from ..common.approval import WriteNotApproved, require_write_approval
 from ..common.ffmpeg import ffmpeg_bin, have_ffmpeg, run as ff_run
 from ..common.util import (clean_title, err, get_bytes, get_json, ok,
                            post_form, resolve_bvid, wbi_sign)
@@ -63,10 +65,48 @@ def _need_login() -> str:
     return err("未登录：先调用 bili_login 生成二维码，扫码后 bili_login_check 确认")
 
 
+def _action(args: dict, allowed: tuple, default: str = "") -> str:
+    """动作白名单：非法/缺失/非字符串一律报错，绝不落到任何执行分支。
+
+    历史缺陷（2026-11-30 修复）：delete 分支原先挂在 post 之外的 else 路径上，
+    action 拼错（如 "dlete"）会被当成 delete 执行——无效动作绝不能走删除。
+    """
+    value = args.get("action", default)
+    value = value.strip().lower() if isinstance(value, str) else ""
+    if value not in allowed:
+        raise WriteNotApproved("action 无效（允许：" + "/".join(allowed) + "），未执行任何操作")
+    return value
+
+
+def _guarded(handler):
+    """把审批/白名单拒绝转成工具 error 回执（不炸宿主调度层）。"""
+    @wraps(handler)
+    def call(args: dict) -> str:
+        try:
+            return handler(args or {})
+        except WriteNotApproved as e:
+            return err(e)
+    return call
+
+
+def _account_post(action: str, cred: dict, url: str, form: dict, headers: dict):
+    """账号写：宿主逐次人工审批最终目标参数后才发请求。
+
+    审批单只展示操作参数；csrf/请求设备标识/时间戳不进展示、也不进会话。"""
+    account = str(cred.get("dedeuserid") or "")
+    if not account.isascii() or not account.isdecimal():
+        raise WriteNotApproved("无法确认当前 B 站账号 UID，拒绝写操作。")
+    shown = {k: v for k, v in form.items()
+             if k not in ("csrf", "csrf_token", "msg[dev_id]", "msg[timestamp]")}
+    require_write_approval(action, account=account, endpoint=url, form=shown)
+    return post_form(url, form, headers=headers)
+
+
 # ---------------------------------------------------------------------------
 # QR login (stdlib)
 # ---------------------------------------------------------------------------
 
+@_guarded
 def _login(args: dict) -> str:
     if auth.load_cred():
         return ok({"status": "already_logged_in", "credential_file": auth.cred_path()})
@@ -123,6 +163,7 @@ def _parse_redirect_url(url: str) -> dict:
     return out
 
 
+@_guarded
 def _login_check(args: dict) -> str:
     key = str(args.get("qrcode_key") or _LOGIN_BOX.get("qrcode_key") or "")
     if not key:
@@ -154,6 +195,11 @@ def _login_check(args: dict) -> str:
         }
         if not cred["sessdata"]:
             return err("登录成功但没拿到 SESSDATA（响应缺 Set-Cookie 与跳转 URL）；重试 bili_login")
+        if not str(cred["dedeuserid"]).isascii() or not str(cred["dedeuserid"]).isdecimal():
+            return err("登录响应缺少可确认的账号 UID，未保存凭据。")
+        # 凭据落盘＝把账号控制权交给这台机器，同样走宿主逐次人审。
+        require_write_approval("bili_login_check.save_credential",
+                               account=str(cred["dedeuserid"]), path=auth.cred_path())
         path = auth.save_cred(cred)
         _LOGIN_BOX.pop("qrcode_key", None)
         return ok({"status": "done", "dedeuserid": cred["dedeuserid"],
@@ -237,18 +283,21 @@ def _download_hd(args: dict) -> str:
 # interactions
 # ---------------------------------------------------------------------------
 
+@_guarded
 def _interact(args: dict) -> str:
     cred, h = _ck()
     if not cred:
         return _need_login()
+    action = _action(args, ("like", "unlike", "coin", "fav", "triple"))
     bvid, aid, title, _cid, _ = resolve_bvid(args, headers=h)
-    action = (args.get("action") or "like").strip().lower()
     csrf = auth.csrf(cred)
     if action in ("like", "unlike"):
-        d = post_form("https://api.bilibili.com/x/web-interface/archive/like",
+        d = _account_post("bili_interact." + action, cred,
+                      "https://api.bilibili.com/x/web-interface/archive/like",
                       {"bvid": bvid, "like": 1 if action == "like" else 2, "csrf": csrf}, headers=h)
     elif action == "coin":
-        d = post_form("https://api.bilibili.com/x/web-interface/coin/add",
+        d = _account_post("bili_interact.coin", cred,
+                      "https://api.bilibili.com/x/web-interface/coin/add",
                       {"bvid": bvid, "multiply": int(args.get("multiply") or 1),
                        "select_like": 1 if args.get("select_like") else 0, "csrf": csrf},
                       headers=h)
@@ -256,14 +305,16 @@ def _interact(args: dict) -> str:
         folder = args.get("folder_id") or _first_folder(cred, h)
         if not folder:
             return err("没有可用收藏夹；先在 B 站创建收藏夹或传 folder_id")
-        d = post_form("https://api.bilibili.com/x/v3/fav/resource/deal",
+        d = _account_post("bili_interact.fav", cred,
+                      "https://api.bilibili.com/x/v3/fav/resource/deal",
                       {"rid": aid, "type": 2, "add_media_ids": folder, "csrf": csrf},
                       headers=h)
     elif action == "triple":
-        d = post_form("https://api.bilibili.com/x/web-interface/archive/like/triple",
+        d = _account_post("bili_interact.triple", cred,
+                      "https://api.bilibili.com/x/web-interface/archive/like/triple",
                       {"bvid": bvid, "csrf": csrf}, headers=h)
-    else:
-        return err("action 只能是 like/unlike/coin/fav/triple")
+    else:  # _action 白名单后理论上不可达；留防御分支兜底
+        raise WriteNotApproved("action 无效，未执行任何操作")
     if d.get("code") != 0:
         return err("%s code %s: %s" % (action, d.get("code"), d.get("message")))
     return ok({"bvid": bvid, "title": title, "action": action,
@@ -281,11 +332,12 @@ def _first_folder(cred: dict, h: dict):
         return None
 
 
+@_guarded
 def _dm(args: dict) -> str:
     cred, h = _ck()
     if not cred:
         return _need_login()
-    action = (args.get("action") or "list").strip().lower()
+    action = _action(args, ("send", "list"), "list")
     if action == "send":
         uid = args.get("uid")
         text = (args.get("text") or "").strip()
@@ -304,7 +356,8 @@ def _dm(args: dict) -> str:
             "csrf": csrf,
             "csrf_token": csrf,
         }
-        d = post_form("https://api.vc.bilibili.com/web_im/v1/web_im/send_msg", form, headers=h)
+        d = _account_post("bili_dm.send", cred,
+                          "https://api.vc.bilibili.com/web_im/v1/web_im/send_msg", form, headers=h)
         if d.get("code") != 0:
             return err("send_msg code %s: %s" % (d.get("code"), d.get("message")))
         return ok({"action": "send", "uid": uid, "message": d.get("message") or "ok"})
@@ -321,11 +374,12 @@ def _dm(args: dict) -> str:
     return ok({"action": "list", "count": len(rows), "sessions": rows})
 
 
+@_guarded
 def _comment_write(args: dict) -> str:
     cred, h = _ck()
     if not cred:
         return _need_login()
-    action = (args.get("action") or "post").strip().lower()
+    action = _action(args, ("post", "delete"))
     bvid, aid, title, _cid, _ = resolve_bvid(args, headers=h)
     csrf = auth.csrf(cred)
     if action == "post":
@@ -337,7 +391,8 @@ def _comment_write(args: dict) -> str:
         if rpid:
             form["parent"] = rpid
             form["root"] = int(args.get("root_rpid") or 0) or rpid
-        d = post_form("https://api.bilibili.com/x/v2/reply/add", form, headers=h)
+        d = _account_post("bili_comment_write.post", cred,
+                          "https://api.bilibili.com/x/v2/reply/add", form, headers=h)
         if d.get("code") != 0:
             return err("reply/add code %s: %s" % (d.get("code"), d.get("message")))
         return ok({"action": "post", "bvid": bvid, "title": title,
@@ -345,13 +400,15 @@ def _comment_write(args: dict) -> str:
     rpid = args.get("rpid")
     if not rpid:
         return err("delete 需要 'rpid'")
-    d = post_form("https://api.bilibili.com/x/v2/reply/del",
+    d = _account_post("bili_comment_write.delete", cred,
+                  "https://api.bilibili.com/x/v2/reply/del",
                   {"oid": aid, "type": 1, "rpid": rpid, "csrf": csrf}, headers=h)
     if d.get("code") != 0:
         return err("reply/del code %s: %s" % (d.get("code"), d.get("message")))
     return ok({"action": "delete", "bvid": bvid, "rpid": rpid})
 
 
+@_guarded
 def _danmaku_post(args: dict) -> str:
     cred, h = _ck()
     if not cred:
@@ -368,7 +425,8 @@ def _danmaku_post(args: dict) -> str:
             "progress": int(offset * 1000), "color": 16777215,
             "fontsize": 25, "pool": 0, "mode": 1, "plat": 1,
             "csrf": auth.csrf(cred)}
-    d = post_form("https://api.bilibili.com/x/v2/dm/post", form, headers=h)
+    d = _account_post("bili_danmaku_post", cred,
+                      "https://api.bilibili.com/x/v2/dm/post", form, headers=h)
     if d.get("code") != 0:
         return err("danmaku code %s: %s" % (d.get("code"), d.get("message")))
     return ok({"bvid": bvid, "title": title, "cid": cid, "segment": seg,
@@ -379,11 +437,12 @@ def _danmaku_post(args: dict) -> str:
 # favorites / watch later / history / AI subtitle / follow
 # ---------------------------------------------------------------------------
 
+@_guarded
 def _fav(args: dict) -> str:
     cred, h = _ck()
     if not cred:
         return _need_login()
-    action = (args.get("action") or "folders").strip().lower()
+    action = _action(args, ("folders", "list", "add", "remove"), "folders")
     mid = cred.get("dedeuserid", "")
     if action == "folders":
         d = get_json("https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=%s" % mid,
@@ -413,20 +472,20 @@ def _fav(args: dict) -> str:
     if not fid:
         return err("没有可用收藏夹；传 folder_id")
     field = "add_media_ids" if action == "add" else "del_media_ids"
-    if action not in ("add", "remove"):
-        return err("action 只能是 folders/list/add/remove")
-    d = post_form("https://api.bilibili.com/x/v3/fav/resource/deal",
+    d = _account_post("bili_fav." + action, cred,
+                      "https://api.bilibili.com/x/v3/fav/resource/deal",
                   {"rid": aid, "type": 2, field: fid, "csrf": auth.csrf(cred)}, headers=h)
     if d.get("code") != 0:
         return err("%s code %s: %s" % (action, d.get("code"), d.get("message")))
     return ok({"action": action, "bvid": bvid, "folder_id": fid})
 
 
+@_guarded
 def _watch_later(args: dict) -> str:
     cred, h = _ck()
     if not cred:
         return _need_login()
-    action = (args.get("action") or "list").strip().lower()
+    action = _action(args, ("list", "add", "remove"), "list")
     if action == "list":
         d = get_json("https://api.bilibili.com/x/v2/history/toview?ps=30", headers=h)
         if d.get("code") != 0:
@@ -438,13 +497,15 @@ def _watch_later(args: dict) -> str:
         return ok({"action": "list", "count": len(rows), "videos": rows})
     bvid, aid, title, _cid, _ = resolve_bvid(args, headers=h)
     if action == "add":
-        d = post_form("https://api.bilibili.com/x/v2/history/toview/add",
+        d = _account_post("bili_watch_later.add", cred,
+                          "https://api.bilibili.com/x/v2/history/toview/add",
                       {"aid": aid, "csrf": auth.csrf(cred)}, headers=h)
     elif action == "remove":
-        d = post_form("https://api.bilibili.com/x/v2/history/toview/del",
+        d = _account_post("bili_watch_later.remove", cred,
+                          "https://api.bilibili.com/x/v2/history/toview/del",
                       {"aid": aid, "csrf": auth.csrf(cred)}, headers=h)
-    else:
-        return err("action 只能是 list/add/remove")
+    else:  # _action 白名单后理论上不可达；留防御分支兜底
+        raise WriteNotApproved("action 无效，未执行任何操作")
     if d.get("code") != 0:
         return err("%s code %s: %s" % (action, d.get("code"), d.get("message")))
     return ok({"action": action, "bvid": bvid, "title": title})
@@ -506,6 +567,7 @@ def _subtitle_ai(args: dict) -> str:
     return ok({"bvid": bvid, "title": title, "available": True, "subtitles": out})
 
 
+@_guarded
 def _follow(args: dict) -> str:
     cred, h = _ck()
     if not cred:
@@ -513,11 +575,10 @@ def _follow(args: dict) -> str:
     mid = args.get("mid")
     if not mid:
         return err("需要 'mid'")
-    action = (args.get("action") or "follow").strip().lower()
+    action = _action(args, ("follow", "unfollow"), "follow")
     act = 1 if action == "follow" else 2
-    if action not in ("follow", "unfollow"):
-        return err("action 只能是 follow/unfollow")
-    d = post_form("https://api.bilibili.com/x/relation/modify",
+    d = _account_post("bili_follow." + action, cred,
+                      "https://api.bilibili.com/x/relation/modify",
                   {"fid": mid, "act": act, "re_src": 11,
                    "csrf": auth.csrf(cred)}, headers=h)
     if d.get("code") != 0:

@@ -127,7 +127,10 @@ def _require_httpx() -> Any:
 
 def _allow_fallback_key() -> bool:
     """F20 开关：只有显式 DASHSCOPE_VOICE_ALLOW_ANTHROPIC_TOKEN=1 才复用
-    Anthropic 凭证；缺省（未设/空/其它值）一律视为不允许。"""
+    Anthropic 凭证；缺省（未设/空/其它值）一律视为不允许。
+
+    开关本身（非密钥）保留进程 env 读取；被复用的凭证值一律走宿主
+    profile 作用域（scoped_secret），路由态绝不回落 ambient env。"""
     return str(os.environ.get(ALLOW_FALLBACK_KEY_ENV, "")).strip().lower() in _TRUTHY
 
 
@@ -158,7 +161,12 @@ def _resolve_key(get_setting: SettingGetter) -> tuple:
         or ""
     ).strip()
     for name in _key_envs(get_setting):
-        value = os.environ.get(name) or ""
+        # 2026-11-30：凭证走宿主 profile 作用域，不再裸读进程 env；
+        # 无绑定作用域的路由态由宿主 raise，这里按“该来源无 key”继续/报错。
+        try:
+            value = ds_settings.scoped_secret(name)
+        except Exception:
+            continue
         if not value:
             continue
         if name == env_name:
@@ -350,9 +358,12 @@ class TokenPlanTTS(TTSProvider):
         """Local checks only (picker paints call this every frame)."""
         if importlib.util.find_spec("httpx") is None:
             return False
-        # 与 _resolve_key 同一份 env 名单：不允许复用时就不把 Anthropic
-        # 凭证算成"可用"（否则 picker 点亮、真调用必失败）。
-        return any(os.environ.get(n) for n in _key_envs(self._get))
+        # 与 _resolve_key 同一份 key 名单：不允许复用时就不把 Anthropic
+        # 凭证算成"可用"（否则 picker 点亮、真调用必失败）。作用域读取。
+        try:
+            return any(ds_settings.scoped_secret(n) for n in _key_envs(self._get))
+        except Exception:
+            return False
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [
@@ -488,7 +499,10 @@ class TokenPlanSTT(TranscriptionProvider):
         if importlib.util.find_spec("httpx") is None:
             return False
         # 同 TTS：key 名单只有一份来源（_key_envs），F20 开关在这里也生效。
-        return any(os.environ.get(n) for n in _key_envs(self._get))
+        try:
+            return any(ds_settings.scoped_secret(n) for n in _key_envs(self._get))
+        except Exception:
+            return False
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [

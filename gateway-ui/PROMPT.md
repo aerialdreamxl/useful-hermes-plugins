@@ -1116,6 +1116,50 @@ security.approval.transport 由主人亲手改（配置神圣），改后须同�
 - 本机判定含"空键→本地"保守分支：hook 未带 session_key 的极端情形宁弹本机窗
   不静默拒；若该审批实属远程且弹窗无人答，fail-closed 到超时后凭 fallback 回落。
 
+## 14. 修复轮 remediation-9Q（2026-11-30，审批回执/取消竞态 + 设置丢单 + worker 崩溃退避）
+
+**审计锚点逐条裁决**（现盘行号以修复前为准）：
+
+- `approval_host.py` 143–151/265–284/307–330 + `__init__.py` 143–151：取消经可丢
+  遥测队列（`_Q.put_nowait` Full 即弃）+ `_clip(48)` 截断；`_write_req_locked` 在
+  `_LOCK` 内做磁盘 IO（撤回被慢盘拖住）；`_receive_ipc` 锁内读租约/lease 文件。
+  **修复**：`_on_loop_stopped` 同步直调 `approval_host.cancel_session`（完整会话键，
+  hint 表与 pending 双路同锁标记，`cancel` 先于 `present` 也拦得住）；hint 改存
+  `(完整键, monotonic 起点, cancelled, digest)` 四元组（cap 128 仍 FIFO）；req 快照
+  与 withdrawn 写盘移入独立 `_BUS_LOCK`（状态锁内零 IO）；`_receive_ipc` 身份/存活
+  判定全部前置锁外。**deadline 锚定 pre_approval hook 的 monotonic 起点**——present
+  排队迟启不再顺延窗口。
+- `worker/approval_popup.py` 458–490（暂存 ok 当结案）：**修复**：宿主 `_receive_ipc`
+  消费改在 `_wait_decision` 同一锁窗口线性化（`_terminal_reason` 先行：cancelled/stop
+  → withdrawn、monotonic 到期 → expired；过期/已撤回的暂存 choice 一律丢弃
+  fail-closed）；`_receive_ipc` 拒收已封存/已撤回/已到期的迟到决定；回执
+  `{"ok":true,"status":"delivered"}` 明确只是**已送达**。弹窗 `last_resp` 带 status。
+  结案证据 = 宿主 `post_approval_response` 钩子（surface=transport:gateway-ui 且
+  request_id+digest 双匹配）→ `_RESULTS_WAITING` 相关 → withdrawn 追加
+  `reason:host_result, choice:<终局>`；旧宿主不发钩子时仅报已送达，UI 不宣称已裁决
+  （fail closed）。`_SESSION_HINTS` 也存 digest——present 前被宿主直接判超时/打断，
+  钩子照样能凭 hint 标记撤回。
+- `worker/main.py` 267–287 与 `__init__.py` 418–514（请求/回执单文件覆盖丢单）：
+  **修复**：worker `SETTINGS["outbox"]` 单飞握手队列（队头在途、回执 id==inflight
+  才出队推下一头、REQ_RETRY_S=2s 超时重投）；宿主幂等表升级 `_REQ_RESULT`（同 id
+  重放=重发上次回执不再写）；`_apply_setting` 后 **回读比对**，不符回执
+  `ok=false, error="read-back mismatch after writer: <key>"`；旧兼容层删除——
+  token 不可用=拒写（fail closed），`ack.token` 三态 ok/unavailable（伪造/错 token
+  仍 "bad bus token"）。旧请求兼容不降为无鉴权：token 字段缺失在 fail-closed 下
+  统一被拒，宿主重 register 换 token 后 worker 现读现带自动跟新（含重投路径）。
+- `supervisor.py` `Supervisor.step`（早退/无心跳不算失败）：**修复**：早退（含 rc=0）、
+  卡死 kill、spawn 异常统一走 `_record_failure`（fails+=1，退避
+  6→12→24→30s 封顶，锚点 `_retry_at` 从结算时刻起算），健康心跳清零；
+  `_kill_worker` 的租约 pid 排除加 spawn_token 匹配（旧轮幽灵租约不再挡重拉）。
+
+**保留不动**：身份/摘要/PID 五重校验语义、pending 权威源、R29 平台分流、A1/A2。
+
+**验证**（新增 4 套 remediation + 全量回归）：不同设置连发全结算、多条回执
+（stray/匹配/重放）、相同长前缀会话（48+ 字符键满队列取消）、迟到决定（IPC 拒收 +
+暂存过期作废）、worker 崩溃退避（早退/卡死/spawn 异常三类）。测试先红后绿：
+4 套新测试在改码前分别 4F/3F+1E/2F+4E/1F。全量 39 套件（宿主 17 + side-env 22，
+含 integration smoke 真 spawn）0 失败。README/CONTRACT §5.2/§6/§8/§11 同步新契约。
+
 ## 附录：取证锚点
 
 - `hermes --version` → v0.23.1 (2026.9.24) stable, local 3b4215785882，

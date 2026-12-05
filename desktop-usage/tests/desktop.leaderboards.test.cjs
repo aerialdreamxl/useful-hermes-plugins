@@ -83,7 +83,7 @@ async function fixture({ deferred = false, variant = 'sample', clock } = {}) {
       }
       return d;
     }
-    const report = { usageRows: [], sessionRows: [], messageRows: [] };
+    const report = { usageRows: [['2026-11-29','qwen4-max','',17,0,0,0,0,1,null,''],['2026-11-29','mystery-model','',5,0,0,0,0,1,null,'']], sessionRows: [], messageRows: [] };
     const lbLog = [], pending = [], contributions = {};
     plugin.register({register(v){contributions[v.id]=v}, onDispose(){}, setTimeout(fn,ms){const id=setTimeout(fn,ms);return ()=>clearTimeout(id)}, addEventListener(el,event,fn){el.addEventListener(event,fn);return ()=>el.removeEventListener(event,fn)}, rest(p){
       if (p === '/report') return Promise.resolve(report);
@@ -97,7 +97,11 @@ async function fixture({ deferred = false, variant = 'sample', clock } = {}) {
       page:()=>{document.querySelector('main').hidden=true;page.render(contributions.page.render())},
       pageOff:()=>page.render(null),
       lbLog:()=>lbLog.slice(), pendingCount:()=>pending.length,
-      resolve:i=>pending[i].resolve(lbData()), fail:(i,msg)=>pending[i].reject(new Error(msg||'leaderboard fixture unavailable')),
+      resolve:(i, order)=>{
+        const d = lbData();
+        if (order) d.points = order.map((index, i) => ({...d.points[index], key:'p'+i}));
+        pending[i].resolve(d);
+      }, fail:(i,msg)=>pending[i].reject(new Error(msg||'leaderboard fixture unavailable')),
       lbRefresh:()=>{const b=[...document.querySelectorAll('[data-desktop-usage-leaderboards] button')].find(x=>/刷新榜单|刷新中/.test(x.textContent)); b.click()},
       profile:v=>host.state.profile.set(v), connection:v=>host.state.connectionId.set(v)
     };
@@ -105,7 +109,7 @@ async function fixture({ deferred = false, variant = 'sample', clock } = {}) {
   const pluginSource = source.replace(/from '@hermes\/plugin-sdk'/, 'from "sdk-stub"')
   const sdk = `import {createElement,useSyncExternalStore} from 'react';
     const atom = initial => { let value=initial; const listeners=new Set(); return {get:()=>value,listen:fn=>{listeners.add(fn);return ()=>listeners.delete(fn)},set:v=>{value=v;for(const fn of listeners)fn()}} };
-    export const COMPOSER_AREAS={underside:'composer.underside'}, ROUTES_AREA='routes', SIDEBAR_NAV_AREA='sidebar', ScrollArea=p=>createElement('div',p), host={state:{focusedStoredSessionId:atom('stale-session'),activeSessionId:atom('stale-runtime'),profile:atom('default'),connectionId:atom('local')}}, useValue=x=>useSyncExternalStore(x.listen,x.get);`
+    export const COMPOSER_AREAS={underside:'composer.underside'}, ROUTES_AREA='routes', SIDEBAR_NAV_AREA='sidebar', ScrollArea=p=>createElement('div',p), host={state:{focusedStoredSessionId:atom('stale-session'),activeSessionId:atom('stale-runtime'),profile:atom('default'),connectionId:atom('local')}, notify:msg=>{(window.__notified=window.__notified||[]).push(msg)}, activeConnectionId:()=>null}, useValue=x=>useSyncExternalStore(x.listen,x.get);`
   const output = await build({
     stdin: { contents: harness, resolveDir: desktop, loader: 'jsx' }, bundle: true, write: false,
     define: { 'process.env.NODE_ENV': '"production"' },
@@ -385,5 +389,226 @@ test('connection switch discards the old snapshot and ignores late replies', asy
     await page.evaluate(() => window.testBoard.resolve(1))
     await page.locator(`${CARD} circle[data-model-key="p4"]`).waitFor({ timeout: 2500 })
     assert.deepEqual(await page.evaluate(() => window.testBoard.lbLog()), ['/leaderboards', '/leaderboards'])
+  } finally { await browser.close() }
+})
+// ---------------------------------------------------------------------------
+// v0.5.1: right-side model list, smaller dots, configured rings, only-local
+// ---------------------------------------------------------------------------
+
+const rowKeys = page => page.locator(`${CARD} [data-lb-row]`).evaluateAll(els => els.map(el => el.getAttribute('data-model-key')))
+
+test('model list renders score-sorted rows; dots are one size smaller; configured rings present', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} [data-lb-list]`).waitFor({ timeout: 2500 })
+    // aa scores: p1 62.2 > p0 58 > p2 57.1 > p4 54.5 > p5 49.3
+    assert.deepEqual(await rowKeys(page), ['p1', 'p0', 'p2', 'p4', 'p5'])
+    const firstRowText = await page.locator(`${CARD} [data-lb-row][data-model-key="p1"]`).innerText()
+    assert.ok(firstRowText.includes('GPT-6.2 Astra') && firstRowText.includes('62.2'), firstRowText)
+    // dots shrunk to r=3.5
+    const r = await page.locator(`${CARD} circle[data-model-key="p0"]`).getAttribute('r')
+    assert.equal(r, '3.5')
+    // configured outer rings use data-ring-for so dot selectors stay unique
+    const rings = await page.locator(`${CARD} [data-config-ring="1"]`).evaluateAll(els => els.map(el => el.getAttribute('data-ring-for')).sort())
+    assert.deepEqual(rings, ['p0', 'p4', 'p5'])
+    assert.deepEqual(await attrKeys(page, 'data-configured'), ['p0', 'p4', 'p5'])
+    // row badges: configured rows p0/p4/p5, local rows p0/p4
+    const rowConfigured = await page.locator(`${CARD} [data-lb-row][data-configured="1"]`).evaluateAll(els => els.map(el => el.getAttribute('data-model-key')).sort())
+    assert.deepEqual(rowConfigured, ['p0', 'p4', 'p5'])
+  } finally { await browser.close() }
+})
+
+test('search narrows rows and dims non-matching dots; no-match shows guidance', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} [data-lb-search]`).waitFor({ timeout: 2500 })
+    await page.locator(`${CARD} [data-lb-search]`).pressSequentially('qwen')
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] [data-lb-row]').length === 1, null, { timeout: 2500 })
+    assert.deepEqual(await rowKeys(page), ['p4'])
+    assert.deepEqual(await attrKeys(page, 'data-lb-dim'), ['p0', 'p1', 'p2', 'p5'])
+    await page.locator(`${CARD} [data-lb-search]`).press('ControlOrMeta+a')
+    await page.locator(`${CARD} [data-lb-search]`).pressSequentially('zzzz-no-such')
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] [data-lb-row]').length === 0, null, { timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} [data-lb-list]`).getByText('没有匹配搜索的模型').count(), 1)
+    await page.locator(`${CARD} [data-lb-search]`).press('ControlOrMeta+a')
+    await page.locator(`${CARD} [data-lb-search]`).press('Backspace')
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] [data-lb-row]').length === 5, null, { timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} [data-lb-dim]`).count(), 0)
+  } finally { await browser.close() }
+})
+
+test('list row hover activates the matching dot and positions the tooltip on it', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p0"]`).waitFor({ timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} circle[data-lb-active="1"]`).count(), 0)
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p0"]`).hover()
+    await page.locator(`${CARD} circle[data-lb-active="1"][data-model-key="p0"]`).waitFor({ timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} circle[data-model-key="p0"]`).getAttribute('r'), '6')
+    await page.waitForFunction(() => {
+      const tip = document.querySelector('[data-desktop-usage-leaderboards] [data-lb-tip]')
+      return tip && tip.style.opacity === '1' && tip.textContent.includes('Claude Opus 5.5 (High)') && tip.textContent.includes('已配置：我的线路')
+    }, null, { timeout: 2500 })
+    await page.locator(`${CARD} [data-lb-caption]`).hover()
+    await page.waitForFunction(() => !document.querySelector('[data-desktop-usage-leaderboards] circle[data-lb-active="1"]'), null, { timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} circle[data-model-key="p0"]`).getAttribute('r'), '3.5')
+  } finally { await browser.close() }
+})
+
+test('only-local toggle narrows chart and list to used-or-configured models in both sources', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} circle[data-model-key="p4"]`).waitFor({ timeout: 2500 })
+    const toggle = page.locator(`${CARD} [data-lb-only-local]`)
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'false')
+    await toggle.click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] circle[data-model-key]').length === 3, null, { timeout: 2500 })
+    // p5 appears purely because it is configured (no local usage, no cost)
+    assert.deepEqual(await dotKeys(page), ['p0', 'p4', 'p5'])
+    assert.deepEqual(await rowKeys(page), ['p0', 'p4', 'p5'])
+    assert.equal(await toggle.getAttribute('aria-pressed'), 'true')
+    await page.locator(`${CARD} [data-lb-caption]`).waitFor({ state: 'visible' })
+    const text = await page.locator(`${CARD} [data-lb-caption]`).innerText()
+    assert.ok(text.includes('当前 3 点'), text)
+    // arena source: local/configured among arena-scored points = p0 + p6
+    await page.locator(`${CARD} [data-lb-source="arena"]`).click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] circle[data-model-key]').length === 2, null, { timeout: 2500 })
+    assert.deepEqual(await dotKeys(page), ['p0', 'p6'])
+    await toggle.click()
+    await page.waitForFunction(() => document.querySelectorAll('[data-desktop-usage-leaderboards] circle[data-model-key]').length === 5, null, { timeout: 2500 })
+    assert.deepEqual(await dotKeys(page), ['p0', 'p1', 'p2', 'p3', 'p6'])
+  } finally { await browser.close() }
+})
+// ---------------------------------------------------------------------------
+// v0.5.2: click-to-select (list + ranking), kill zones, Pareto frontier
+// ---------------------------------------------------------------------------
+
+test('list row click selects a model, shows kill/dead zones, and toggles off', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p1"]`).waitFor({ timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} [data-lb-killzone]`).count(), 0)
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p1"]`).click()
+    await page.locator(`${CARD} circle[data-lb-selected="1"][data-model-key="p1"]`).waitFor({ timeout: 2500 })
+    // selection survives leaving the list (persistent, unlike hover)
+    await page.locator(`${CARD} [data-lb-caption]`).hover()
+    await page.locator(`${CARD} circle[data-lb-selected="1"][data-model-key="p1"]`).waitFor({ timeout: 2500 })
+    // p1 (62.2, $3.1): kill zone = score<62.2 & cost>3.1 -> p0 only; dead zone = none
+    const killzone = page.locator(`${CARD} [data-lb-killzone]`)
+    const deadzone = page.locator(`${CARD} [data-lb-deadzone]`)
+    await killzone.waitFor({ timeout: 2500 })
+    assert.equal(await killzone.getAttribute('data-count'), '1')
+    assert.equal(await deadzone.getAttribute('data-count'), '0')
+    assert.equal(await page.locator(`${CARD} [data-lb-killzone] text`).count(), 1)
+    assert.ok((await page.locator(`${CARD} [data-lb-killzone] text`).textContent()).includes('斩杀区（1）'))
+    // geometry: kill rect starts at p1 and p0 sits inside it (right-bottom of p1)
+    const rect = await page.locator(`${CARD} [data-lb-killzone] rect`).evaluate(el => ({ x: Number(el.getAttribute('x')), y: Number(el.getAttribute('y')) }))
+    const p1 = await page.locator(`${CARD} circle[data-model-key="p1"]`).evaluate(el => ({ x: Number(el.getAttribute('cx')), y: Number(el.getAttribute('cy')) }))
+    const p0 = await page.locator(`${CARD} circle[data-model-key="p0"]`).evaluate(el => ({ x: Number(el.getAttribute('cx')), y: Number(el.getAttribute('cy')) }))
+    assert.ok(Math.abs(rect.x - p1.x) < 0.01 && Math.abs(rect.y - p1.y) < 0.01)
+    assert.ok(p0.x > rect.x && p0.y > rect.y)
+    // guide lines to both axes
+    assert.equal(await page.locator(`${CARD} [data-lb-guide]`).count(), 2)
+    // caption carries the selection summary
+    const captionText = await page.locator(`${CARD} [data-lb-caption]`).innerText()
+    assert.ok(captionText.includes('斩杀 1 · 被斩杀 0'), captionText)
+    // click again to deselect
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p1"]`).click()
+    await page.waitForFunction(() => !document.querySelector('[data-desktop-usage-leaderboards] [data-lb-killzone]'), null, { timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} circle[data-lb-selected="1"]`).count(), 0)
+    assert.equal(await page.locator(`${CARD} [data-lb-guide]`).count(), 0)
+  } finally { await browser.close() }
+})
+
+test('usage ranking row click selects the matching point; unknown model notifies', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} circle[data-model-key="p4"]`).waitFor({ timeout: 2500 })
+    // ranking rows come from /report usageRows: "qwen4-max" maps to p4 via local.models
+    await page.locator('[data-usage-model="qwen4-max"]').click()
+    await page.locator(`${CARD} circle[data-lb-selected="1"][data-model-key="p4"]`).waitFor({ timeout: 2500 })
+    assert.equal(await page.locator(`${CARD} [data-lb-guide]`).count(), 2)
+    // a model with no chart point: selection unchanged + info notify
+    await page.locator('[data-usage-model="mystery-model"]').click()
+    await page.locator(`${CARD} circle[data-lb-selected="1"][data-model-key="p4"]`).waitFor({ timeout: 2500 })
+    const notified = await page.evaluate(() => window.__notified || [])
+    assert.equal(notified.length, 1)
+    assert.ok(String(notified[0].message).includes('mystery-model'), JSON.stringify(notified))
+  } finally { await browser.close() }
+})
+
+test('selection follows the model when a refresh reassigns pN keys', async () => {
+  const { browser, page } = await fixture({ deferred: true })
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.waitForFunction(() => window.testBoard.pendingCount() === 1)
+    await page.evaluate(() => window.testBoard.resolve(0))
+    await page.locator('[data-usage-model="qwen4-max"]').click()
+    const selected = page.locator(`${CARD} circle[data-lb-selected="1"]`)
+    assert.equal(await selected.getAttribute('data-model-key'), 'p4')
+    await page.evaluate(() => window.testBoard.lbRefresh())
+    await page.waitForFunction(() => window.testBoard.pendingCount() === 2)
+    const order = sample.points.map((_, i) => i)
+    ;[order[0], order[4]] = [order[4], order[0]]
+    await page.evaluate(order => window.testBoard.resolve(1, order), order)
+    await page.waitForFunction(() => !document.querySelector('[data-desktop-usage-leaderboards] button:disabled'))
+    assert.equal(await selected.getAttribute('data-model-key', { timeout: 2500 }), 'p0')
+    await page.locator(`${CARD} [data-lb-row][data-model-key="p0"]`).click()
+    await selected.waitFor({ state: 'detached', timeout: 2500 })
+  } finally { await browser.close() }
+})
+
+for (const switchScope of ['connection', 'profile']) {
+  test(`selection clears on ${switchScope} switch even with the same leaderboard`, async () => {
+    const { browser, page } = await fixture({ deferred: true })
+    try {
+      await page.evaluate(() => window.testBoard.page())
+      await page.waitForFunction(() => window.testBoard.pendingCount() === 1)
+      await page.evaluate(() => window.testBoard.resolve(0))
+      const row = page.locator(`${CARD} [data-lb-row][data-model-key="p4"]`)
+      const selected = page.locator(`${CARD} circle[data-lb-selected="1"]`)
+      await row.click()
+      await selected.waitFor({ timeout: 2500 })
+      await page.evaluate(kind => window.testBoard[kind]('other'), switchScope)
+      await page.waitForFunction(() => window.testBoard.pendingCount() === 2)
+      await page.evaluate(() => window.testBoard.resolve(1))
+      await row.waitFor({ timeout: 2500 })
+      assert.equal(await selected.count(), 0)
+      assert.equal(await page.locator(`${CARD} [data-lb-guide]`).count(), 0)
+    } finally { await browser.close() }
+  })
+}
+
+test('pareto frontier dashed polyline follows the non-dominated points', async () => {
+  const { browser, page } = await fixture()
+  try {
+    await page.evaluate(() => window.testBoard.page())
+    await page.locator(CARD).hover()
+    await page.locator(`${CARD} [data-lb-pareto]`).waitFor({ timeout: 2500 })
+    // aa+blended: valued p4(0.9,54.5), p1(3.1,62.2), p0(8.2,58 dominated) -> frontier p4,p1
+    const pareto = page.locator(`${CARD} [data-lb-pareto]`)
+    assert.equal(await pareto.getAttribute('data-lb-pareto-count'), '2')
+    const points = await pareto.getAttribute('points')
+    const p4xy = await page.locator(`${CARD} circle[data-model-key="p4"]`).evaluate(el => `${el.getAttribute('cx')},${el.getAttribute('cy')}`)
+    const p1xy = await page.locator(`${CARD} circle[data-model-key="p1"]`).evaluate(el => `${el.getAttribute('cx')},${el.getAttribute('cy')}`)
+    assert.ok(points.startsWith(p4xy) && points.endsWith(p1xy), `frontier ${points} vs ${p4xy} ${p1xy}`)
+    assert.equal(await pareto.getAttribute('stroke-dasharray'), '6 4')
+    // switching cost basis recomputes; switching to arena keeps a 2-point frontier (p1,p0)
+    await page.locator(`${CARD} [data-lb-cost="task"]`).click()
+    await page.waitForFunction(() => document.querySelector('[data-desktop-usage-leaderboards] [data-lb-pareto]')?.getAttribute('data-lb-pareto-count') === '2', null, { timeout: 2500 })
+    await page.locator(`${CARD} [data-lb-source="arena"]`).click()
+    await page.waitForFunction(() => document.querySelector('[data-desktop-usage-leaderboards] [data-lb-pareto]')?.getAttribute('data-lb-pareto-count') === '2', null, { timeout: 2500 })
   } finally { await browser.close() }
 })

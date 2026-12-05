@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import hmac
+import math
 import threading
 import time
 from pathlib import Path
@@ -47,8 +48,10 @@ _POLL_S = 0.25
 _HINT_CAP = 128
 
 _LOCK = threading.Lock()
-_PENDING: dict = {}          # request_id -> entry{request, session_key, cancelled, reason, ts}
-_SESSION_HINTS: dict = {}    # request_id -> session_key（pre_approval_request hook O(1) 记）
+_BUS_LOCK = threading.Lock()  # 撤回 hook 不等磁盘 IO
+_PENDING: dict = {}          # request_id -> entry
+_SESSION_HINTS: dict = {}    # request_id -> (完整会话键, 开始时间, 已撤回, digest)
+_RESULTS_WAITING: dict = {}   # request_id -> digest（等待宿主事后 hook）
 _REQ_SEQ = 0
 _BUS_DIR: Path | None = None
 _STOP = None
@@ -122,6 +125,7 @@ def init(bus_dir, stop_event=None, logger=None, cfg_fn=None) -> None:
         _PENDING.clear()
         _SESSION_HINTS.clear()
         _RESPONSES.clear()
+        _RESULTS_WAITING.clear()
     try:
         _IPC_ENDPOINT = approval_ipc.new_endpoint(_BUS_DIR)
         _IPC_TOKEN = approval_ipc.new_handshake()
@@ -143,6 +147,8 @@ def shutdown() -> None:
     _IPC_TOKEN = ""
     with _LOCK:
         _RESPONSES.clear()
+        for e in _PENDING.values():
+            e["cancelled"] = True
     if server is not None:
         try:
             server.close()
@@ -167,19 +173,19 @@ def worker_handshake() -> str:
 def pending_count() -> int:
     """R28-5：当前等待人类批准的请求数（消费线程每拍读，进 state.json）。"""
     with _LOCK:
-        return len(_PENDING)
+        return sum(not e["cancelled"] and not e["sealed"] for e in _PENDING.values())
 
 
-def note_request_session(request_id, session_key) -> None:
+def note_request_session(request_id, session_key, digest="") -> None:
     """pre_approval_request hook（主循环线程，O(1)）记 request_id→session_key，
     供 cancel_session 按会话取消。仅 transport 面（surface=transport:*）调用。"""
     rid = str(request_id or "")
     if not rid:
         return
-    _SESSION_HINTS[rid] = str(session_key or "")[:48]
-    if len(_SESSION_HINTS) > _HINT_CAP:
-        for k in list(_SESSION_HINTS)[:len(_SESSION_HINTS) - _HINT_CAP]:
-            _SESSION_HINTS.pop(k, None)
+    with _LOCK:
+        _SESSION_HINTS[rid] = (str(session_key or ""), time.monotonic(), False, digest)
+        if len(_SESSION_HINTS) > _HINT_CAP:
+            _SESSION_HINTS.pop(next(iter(_SESSION_HINTS)))
 
 
 def cancel_session(session_key) -> None:
@@ -189,26 +195,60 @@ def cancel_session(session_key) -> None:
     if not sk:
         return
     with _LOCK:
-        for e in _PENDING.values():
-            if e.get("session_key") == sk:
+        for rid, (key, started, cancelled, digest) in _SESSION_HINTS.items():
+            if key == sk and not cancelled:
+                _SESSION_HINTS[rid] = (key, started, True, digest)
+        for rid, e in _PENDING.items():
+            if e["session_key"] == sk and not e["sealed"]:
                 e["cancelled"] = True
+                _RESPONSES.pop(rid, None)
+
+
+def note_host_result(rid: str, digest: str, choice: str) -> None:
+    """仅 post_approval_response 的本 transport 结果；不是命令执行/持久化回执。
+    合法值：采纳的 choice（once/session/always/deny）或宿主归因 transport_*（含
+    timeout/interrupted/invalid/error/busy/unavailable/stale…）。其余一律忽略。"""
+    choice = str(choice or "")
+    if not rid or not digest or len(choice) > 24 or not (
+            choice in ("once", "session", "always", "deny")
+            or choice.startswith("transport_")):
+        return
+    with _LOCK:
+        if _RESULTS_WAITING.get(rid) != digest:
+            hint = _SESSION_HINTS.get(rid)
+            if hint and hint[3] == digest and choice.startswith("transport_"):
+                key, started, _, _ = hint
+                _SESSION_HINTS[rid] = (key, started, True, digest)
+            return
+        _RESULTS_WAITING.pop(rid)
+        entry = _PENDING.get(rid)
+        if entry is not None:
+            entry["cancelled"] = True
+            _RESPONSES.pop(rid, None)
+    _append_withdrawn(rid, "host_result", choice=choice)
 
 
 # ------------------------------------------------------------ 总线 ----
-def _write_req_locked() -> None:
-    """pending 全量快照 → approval_req.json（调用方持 _LOCK）。"""
+def _write_req() -> None:
+    """pending 全量快照 → approval_req.json；状态锁外做文件 IO（BUS 锁串行化写者）。"""
     global _REQ_SEQ
     if _BUS_DIR is None:
         return
-    _REQ_SEQ += 1
-    reqs = []
-    for rid, e in _PENDING.items():
-        r = e["request"]
+    with _BUS_LOCK:
+        with _LOCK:
+            _REQ_SEQ += 1
+            reqs = [_request_row(rid, e) for rid, e in _PENDING.items()
+                    if not e["cancelled"] and not e["sealed"]]
         try:
-            timeout = float(r.timeout_seconds or 300)
-        except (TypeError, ValueError):
-            timeout = 300.0
-        reqs.append({
+            write_json(_BUS_DIR / "approval_req.json",
+                       {"seq": _REQ_SEQ, "ts": round(time.time(), 3), "requests": reqs})
+        except Exception as exc:
+            _log(f"req write failed: {exc}")
+
+
+def _request_row(rid, e):
+    r = e["request"]
+    return {
             "request_id": rid,
             "digest": r.digest,
             "command": r.command,            # 宿主已脱敏副本，原样透传
@@ -218,25 +258,22 @@ def _write_req_locked() -> None:
             "pattern_key": r.pattern_key,
             "allowed_choices": list(r.allowed_choices),
             "timeout_seconds": r.timeout_seconds,
-            "expires_ts": round(e["ts"] + timeout, 3),
-        })
-    try:
-        write_json(_BUS_DIR / "approval_req.json",
-                   {"seq": _REQ_SEQ, "ts": round(time.time(), 3), "requests": reqs})
-    except Exception as exc:
-        _log(f"req write failed: {exc}")
+            "expires_ts": round(e["expires_ts"], 3),
+    }
 
 
-def _append_withdrawn(rid: str, reason: str) -> None:
+def _append_withdrawn(rid: str, reason: str, *, choice=None) -> None:
     if _BUS_DIR is None:
         return
     try:
         p = _BUS_DIR / "approval_withdrawn.jsonl"
-        with _LOCK:
+        row = {"request_id": rid, "reason": reason, "ts": round(time.time(), 3)}
+        if choice is not None:
+            row["choice"] = choice
+        with _BUS_LOCK:
             with p.open("a", encoding="utf-8") as f:
-                f.write(json.dumps({"request_id": rid, "reason": reason,
-                                    "ts": round(time.time(), 3)},
-                                   ensure_ascii=False, separators=(",", ":")) + "\n")
+                f.write(json.dumps(row, ensure_ascii=False,
+                                   separators=(",", ":")) + "\n")
     except Exception:
         pass
 
@@ -262,32 +299,32 @@ def _receive_ipc(payload: dict, peer_pid: int) -> dict:
     choice = str(payload.get("choice") or "")
     token = str(payload.get("token") or "")
     sent_spawn = str(payload.get("spawn_token") or "")
+    # 身份/存活判定先于状态锁（磁盘读不进锁）；任何一项不过直接拒。
+    expected_pid, expected_spawn = _worker_identity()
+    if not peer_pid or peer_pid != expected_pid or not expected_spawn or not _worker_alive():
+        return {"ok": False}
     with _LOCK:
         entry = _PENDING.get(rid)
-        if entry is None:
+        # 迟到决定 fail closed：已撤回/到期/封存的请求不再收 choice。
+        if entry is None or entry["sealed"] or _terminal_reason(entry):
             return {"ok": False}
-        expected_pid, expected_spawn = _worker_identity()
         request = entry["request"]
-        if not peer_pid or peer_pid != expected_pid or not _worker_alive():
+        if not _IPC_TOKEN or not hmac.compare_digest(token.encode("utf-8"),
+                                                     _IPC_TOKEN.encode("utf-8")):
             return {"ok": False}
-        if not _IPC_TOKEN or not hmac.compare_digest(token, _IPC_TOKEN):
+        if not hmac.compare_digest(sent_spawn.encode("utf-8"),
+                                   expected_spawn.encode("utf-8")):
             return {"ok": False}
-        if not hmac.compare_digest(sent_spawn, expected_spawn):
-            return {"ok": False}
-        if not hmac.compare_digest(digest, str(request.digest or "")):
+        if not hmac.compare_digest(digest.encode("utf-8"),
+                                   str(request.digest or "").encode("utf-8")):
             return {"ok": False}
         if choice not in tuple(request.allowed_choices):
             return {"ok": False}
         if rid in _RESPONSES:
             return {"ok": False}
         _RESPONSES[rid] = choice
-    return {"ok": True}
-
-
-def _read_resp_choice(rid: str):
-    """一次性消费内存中的 IPC 决定；不再读取 approval_resp.json。"""
-    with _LOCK:
-        return _RESPONSES.pop(rid, None)
+    # ok=True 只代表"已送达暂存"，真正消费在 _wait_decision 的同一锁窗口里线性化。
+    return {"ok": True, "status": "delivered"}
 
 
 def _worker_alive() -> bool:
@@ -304,30 +341,31 @@ def _worker_alive() -> bool:
 
 
 # ------------------------------------------------------------ present ----
+def _terminal_reason(entry) -> str:
+    """撤回/停机 > 到期；均无返回 ""（还在有效窗口内）。"""
+    stop = entry.get("stop")
+    if entry["cancelled"] or (stop is not None and stop.is_set()):
+        return "withdrawn"
+    return "expired" if time.monotonic() >= entry["deadline"] else ""
+
+
 def _wait_decision(request, entry):
-    """轮询直到拿到 choice 或触发自终止。返回 choice(str) 或 None（fail-closed）。"""
+    """消费/终止同锁线性化：迟到或已撤回的暂存 choice 一律丢弃（fail closed），
+    绝不把 IPC 回执 ok 当结案。返回 ApprovalDecision。"""
     rid = request.request_id
-    try:
-        timeout = float(request.timeout_seconds)
-    except (TypeError, ValueError):
-        timeout = 300.0
-    deadline = time.time() + max(1.0, timeout - SELF_TERMINATE_MARGIN_S)
     while True:
-        if _STOP is not None and _STOP.is_set():
-            entry["reason"] = "withdrawn"
-            return None
-        if entry.get("cancelled"):
-            entry["reason"] = "withdrawn"
-            return None
-        choice = _read_resp_choice(rid)
-        if choice is not None:
-            return choice
-        if not _worker_alive():
-            entry["reason"] = "expired"
-            return None
-        if time.time() >= deadline:
-            entry["reason"] = "expired"
-            return None
+        alive = _worker_alive()
+        with _LOCK:
+            if _PENDING.get(rid) is not entry:
+                return request.respond("no_response")
+            reason = _terminal_reason(entry) or ("expired" if not alive else "")
+            if reason or rid in _RESPONSES:
+                entry["sealed"] = True
+                entry["reason"] = reason or "completed"
+                choice = None if reason else _RESPONSES.pop(rid, None)
+                if choice is not None and choice in tuple(request.allowed_choices):
+                    return request.respond(choice)
+                return request.respond("no_response")
         time.sleep(_POLL_S)
 
 
@@ -339,28 +377,41 @@ def present(request):
     no_response，交宿主按 transport_fallback 顺序回落到原生聊天卡；不登记 pending、
     不写 req、不弹窗，await 权威源也因此不被远程会话点亮。"""
     rid = request.request_id
-    session_key = _SESSION_HINTS.get(rid, "")
     takeover = bool(_present_cfg().get("platform_takeover", False))
-    if not takeover and not is_local_session(session_key):
-        _SESSION_HINTS.pop(rid, None)   # 交还即释放 hint，不随远程会话攒垃圾
-        _log(f"present {rid[:8]} deferred to native surface "
-             f"(platform={session_platform_of(session_key) or '?'}, takeover=false)")
-        return request.respond("no_response")
-    entry = {"request": request, "session_key": session_key,
-             "cancelled": False, "reason": "completed", "ts": time.time()}
+    try:
+        timeout = float(request.timeout_seconds)
+    except (TypeError, ValueError):
+        timeout = 0.0
+    if not math.isfinite(timeout) or timeout <= 0:
+        timeout = 0.0
+    window = min(timeout, max(1.0, timeout - SELF_TERMINATE_MARGIN_S))
     with _LOCK:
+        # hint 与撤回标记同锁移交：cancel 先于 present 也拦得住（fail closed）。
+        session_key, started, cancelled, _hint_digest = _SESSION_HINTS.pop(
+            rid, ("", time.monotonic(), False, ""))
+        if not takeover and not is_local_session(session_key):
+            _log(f"present {rid[:8]} deferred to native surface "
+                 f"(platform={session_platform_of(session_key) or '?'}, takeover=false)")
+            return request.respond("no_response")
+        deadline = started + window
+        entry = {"request": request, "session_key": session_key, "stop": _STOP,
+                 "cancelled": cancelled, "sealed": False, "reason": "withdrawn",
+                 "deadline": deadline,
+                 "expires_ts": time.time() + deadline - time.monotonic()}
         _PENDING[rid] = entry
-        _write_req_locked()
+        _RESULTS_WAITING[rid] = request.digest
+        if len(_RESULTS_WAITING) > _HINT_CAP:
+            _RESULTS_WAITING.pop(next(iter(_RESULTS_WAITING)))
+    _write_req()
     _log(f"present {rid[:8]} surface={request.surface} choices={request.allowed_choices}")
     try:
-        choice = _wait_decision(request, entry)
-        if choice is not None and choice in tuple(request.allowed_choices):
-            entry["reason"] = "completed"
-            return request.respond(choice)
-        return request.respond("no_response")
+        return _wait_decision(request, entry)
     finally:
         with _LOCK:
-            _PENDING.pop(rid, None)
-            _SESSION_HINTS.pop(rid, None)
-            _write_req_locked()
-        _append_withdrawn(rid, entry.get("reason", "completed"))
+            if _PENDING.get(rid) is entry:
+                _PENDING.pop(rid, None)
+                _RESPONSES.pop(rid, None)
+            # _RESULTS_WAITING 保留：post_approval_response 随后到达时才有可靠
+            # 结案钩子（host_result 记录）；旧宿主不发钩子则 FIFO 上限自然淘汰。
+        _write_req()
+        _append_withdrawn(rid, entry["reason"])

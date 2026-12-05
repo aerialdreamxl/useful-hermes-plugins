@@ -115,8 +115,9 @@ gui.register(ctx)   # register 自建独立 stop token + 清 _REQ_DONE/_VIEW_LAS
 
 want_hooks = {"pre_gateway_dispatch", "pre_api_request", "post_api_request",
               "post_llm_call", "pre_tool_call", "api_request_error", "agent_loop_stopped",
-              "on_session_end", "pre_approval_request"}   # 事件反应 7→9
-ck("9 hooks registered", set(ctx.hooks) == want_hooks)
+              "on_session_end", "pre_approval_request",
+              "post_approval_response"}   # 事件反应 7→9 + 审批回执结案钩子
+ck("10 hooks registered", set(ctx.hooks) == want_hooks)
 ck("supervisor constructed", FakeSup.last is not None)
 ck("supervisor worker path = worker/main.py",
    str(FakeSup.last.kw["worker_path"]).replace("\\", "/").endswith("gateway-ui/worker/main.py"))

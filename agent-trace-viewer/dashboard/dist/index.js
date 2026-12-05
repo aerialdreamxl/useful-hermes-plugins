@@ -130,13 +130,16 @@
     }
 
     if (m.content != null && m.content !== '') {
-      var long = String(m.content).length > 1500
+      // Structured content-part arrays arrive as JSON values: render them as
+      // pretty JSON instead of "[object Object]".
+      var shown = typeof m.content === 'string' ? m.content : JSON.stringify(m.content, null, 2)
+      var long = shown.length > 1500
       children.push(long
-        ? e(Foldable, { key: 'x', label: 'content · ' + String(m.content).length + ' chars' }, m.content)
+        ? e(Foldable, { key: 'x', label: 'content · ' + shown.length + ' chars' }, shown)
         : e('div', {
             key: 'x',
             style: { marginTop: 4, fontSize: '12.5px', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }
-          }, m.content))
+          }, shown))
     }
 
     return e('div', {

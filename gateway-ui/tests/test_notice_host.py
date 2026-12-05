@@ -86,7 +86,7 @@ def wait_notice(pred, timeout=3.0):
 # ============ 初始：notice null ============
 st = read_state()
 ck("initial notice null", st.get("notice") is None)
-ck("9 hooks registered", len(ctx.hooks) == 9)
+ck("10 hooks registered", len(ctx.hooks) == 10)   # +post_approval_response（R28 回执钩子）
 
 # ============ turn_start(desktop) → on_session_end(completed) → done ============
 ctx.hooks["pre_api_request"](session_id="S1", task_id="T1", turn_id="U1",

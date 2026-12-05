@@ -8,6 +8,8 @@ from agent.web_search_provider import WebSearchProvider
 
 def crawlBing2RawRSS(queue: str):
     """
+    【已退役（v1.2 裁定，保留不删）】RSS 蜜罐对 ≥4 词查询静默降级成垃圾结果，
+    主通道已改纯 HTML（crawlBing2RawHtmlSearch）。本函数仅供考古/对照，不再接线。
     以某种聪明的方式爬Bing的RSS Feed不被抓
     queue: 字符串，你要搜索的东西。
     """
@@ -35,6 +37,7 @@ def crawlUrlRawHtml(url: str):
 
 def parseBingRSS(rawRSS: str):
     """
+    【已退役（不删）】配 crawlBing2RawRSS 的老解析器，主通道不再使用。
     用 Python 标准库 xml.etree.ElementTree 把 Bing RSS 解析成结构化结果列表
     rawRSS: crawlBing2RawRSS 返回的 RSS 文本字符串。
     返回: list[dict]，每项 {"title": 标题, "url": 链接, "description": 摘要}
@@ -80,6 +83,7 @@ def pickNextFingerprint():
 
 def crawlBing2RawRSSWithFingerprint(queue: str):
     """
+    【已退役（不删）】RSS 老通道的指纹轮换版，主通道不再使用。
     和 crawlBing2RawRSS 一样爬 Bing RSS，但 TLS 指纹走轮换池。
     原函数保留不动，这个是反爬增强版。
     """
@@ -158,6 +162,8 @@ def rssLooksLikeGarbage(parsedRss, queue: str):
 
 def ladderSearch(queue: str):
     """
+    【已退役（不删）】v1.0 的 RSS 三档截词阶梯（RSS 蜜罐静默降级已弃）；
+    主通道走 ladderSearchHtml（纯 HTML，不截词）。保留仅供考古。
     反蜜罐三档阶梯：原句发 → 截到3词发 → 只发最值钱的一个词。
     每一档都用 rssLooksLikeGarbage 验货，判垃圾就降一档；
     全部判垃圾时返回最后一档的结果（聊胜于无，跟原行为一致）。
@@ -973,20 +979,45 @@ def htmlLooksLikeGarbage(parsed, queue: str):
         return(True)
     return(False)
 
-# 最近一次搜索的诊断（F17）：零命中时随 error 一起回给调用方，别让"网上没有"变成静默结论
-_lastSearchDiag={}
+# 诊断（F17，2026-11-30 收口）：零命中时随 error 一起回给调用方，别让"网上没有"
+# 变成静默结论。两条铁律：
+#   ① 诊断随单次查询走（ladderSearchHtml 返回 (results, diag)，不再存模块级
+#      "最近一次"全局——并发查询会互相顶掉彼此的诊断）；
+#   ② 诊断只带数值遥测，绝不回显查询原文与最终 URL——那两样本来就是调用方
+#      交进来的数据，失败输出里再抄一遍只会把它们多送进一次模型上下文/日志。
 
-def _recordSearchDiag(tiers: int, query: str, htmlLen: int = 0):
-    """记一次搜索的尝试档数/最终查询/最终 URL/最终页面体积（模块级，非线程局部；
-    并发搜索只会互相覆盖诊断字段，不影响结果本身）。"""
-    global _lastSearchDiag
+def _recordSearchDiag(tiers: int, htmlLen: int = 0):
+    """本次搜索的数值遥测（尝试档数 + 最终页面体积）。纯函数，无共享状态。"""
+    return({"tiers_tried": int(tiers), "final_html_bytes": int(htmlLen)})
+
+
+def _scrubQuery(text, *values):
+    """失败输出边界净化（v1.6）：把调用方交进来的查询/URL（原文、百分号编码
+    形态）从错误文本里抠掉，并抹掉一切 http(s) URL 形态的 token。
+    诊断/错误不需要复述输入——输入调用方自己知道。"""
+    import re as _re
     from urllib.parse import quote
-    _lastSearchDiag={
-        "tiers_tried": tiers,
-        "final_query": query or "",
-        "final_url": "https://cn.bing.com/search?q="+quote(query or "")+"&setlang=zh-CN&ensearch=0",
-        "final_html_bytes": htmlLen,
-    }
+    out = str(text or "")[:400]
+    for value in values:
+        raw = str(value or "")
+        if not raw:
+            continue
+        for form in (raw, quote(raw), quote(raw, safe=""), quote(raw, safe=":/?#&=@%+~!$'()*,")):
+            if form:
+                out = out.replace(form, "<input>")
+    return(_re.sub(r"https?://\S+", "<url>", out))
+
+
+def _sanitizeDebug(debug):
+    """子进程信封里的 debug 只收白名单数值键（防旧版/被替换的 child 回显查询）。"""
+    if not isinstance(debug, dict):
+        return({})
+    out = {}
+    for key in ("tiers_tried", "final_html_bytes"):
+        value = debug.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            out[key] = value
+    return(out)
 
 def ladderSearchHtml(queue: str):
     """
@@ -1035,17 +1066,17 @@ def ladderSearchHtml(queue: str):
                 if(truncFallback and htmlLooksLikeGarbage(parsed, use) and ci < len(candidates) - 1):
                     lastParsed=parsed
                     break
-                return(parsed)
+                return(parsed, {})
             # 解析空但结构正常：可能是真没结果（b_no），也可能是新变体——再试一档
             if(attempt < 2):
                 backoffDelay(attempt + 1)
-    # F17：零命中/只剩渣时把诊断留给调用方（父进程读的是子进程信封里的 debug 字段）
-    _recordSearchDiag(tiers=tiersTried, query=candidates[-1], htmlLen=lastHtmlLen)
+    # F17：零命中/只剩渣时把数值诊断随本次调用返回（不再写模块级全局，查询原文/URL 不复述）。
+    diag=_recordSearchDiag(tiers=tiersTried, htmlLen=lastHtmlLen)
     if(lastParsed):
-        return(lastParsed)
+        return(lastParsed, diag)
     if(lastErr is not None):
         raise lastErr
-    return([])
+    return([], diag)
 
 # ---- 结果缓存（U7，默认关）----
 _resultCache={}
@@ -1145,15 +1176,16 @@ def _snapshotSettings():
     return(snapshot)
 
 def _workerEnvelopeDict(raw: str, proc, label: str = "search"):
-    """把 worker stdout 解成信封 dict，形状不对一律 RuntimeError（search/extract 共用）"""
+    """把 worker stdout 解成信封 dict，形状不对一律 RuntimeError（search/extract 共用）。
+    2026-11-30：失败信息只报长度/形状，绝不把信封原文（可能复述了查询/URL）带进错误。"""
     import json
     raw=(raw or "").strip()
     if(not raw):
         raise RuntimeError("Bing %s worker exited without a result (code=%s)" % (label, proc.poll()))
     try:
         envelope=json.loads(raw)
-    except Exception as exc:
-        raise RuntimeError("Bing %s worker returned invalid JSON: %r" % (label, raw[:200])) from exc
+    except Exception:
+        raise RuntimeError("Bing %s worker returned invalid JSON (%d bytes)" % (label, len(raw)))
     if(not isinstance(envelope, dict)):
         raise RuntimeError("Bing %s worker returned an invalid envelope" % label)
     if(not envelope.get("ok")):
@@ -1220,11 +1252,11 @@ def runHtmlSearchBounded(queue: str):
     """
     一次性子进程跑 ladderSearchHtml，硬墙钟超时 terminate→kill（D9 根治 GIL 冻结）。
     v1.4：轮询/杀进程逻辑搬到 _runWorkerBounded，和 extract 通道共用。
+    v1.6：诊断随本调用返回 (results, debug)，不再写模块级全局；debug 只收数值键。
     抛 TimeoutError / RuntimeError / InterruptedError。
     """
     import json
     import os
-    global _lastSearchDiag
     # 把当前开关快照转发给子进程（子进程没有活 ctx，靠 _SettingsShim 读）
     request={"op": "search", "queue": queue, "settings": _snapshotSettings()}
     if(os.environ.get("HERMES_BING_ALLOW_TEST_HOOKS") == "1" and _testHook):
@@ -1232,14 +1264,13 @@ def runHtmlSearchBounded(queue: str):
     timeoutSecs=readIntSetting("search_timeout_secs", 45)
     raw, proc=_runWorkerBounded(request, timeoutSecs, "search")
     results=_parseWorkerEnvelope(raw, proc)
-    # F17：子进程里 ladderSearchHtml 记的诊断随信封回来（零命中时要给调用方看尝试档数/最终URL）
+    # F17：子进程里记的数值诊断随信封回来（零命中时给调用方看尝试档数/页面体积；
+    # 查询原文/URL 不进诊断，见 _sanitizeDebug）。
     try:
         debug=json.loads((raw or "").strip()).get("debug")
     except Exception:
         debug=None
-    if(isinstance(debug, dict) and debug):
-        _lastSearchDiag=debug
-    return(results)
+    return(results, _sanitizeDebug(debug))
 
 def _extractDatStub(url):
     """extract 单项返回骨架（键结构与 v1.3 完全一致，只有 raw_content 由子进程填）"""
@@ -1272,25 +1303,27 @@ def runExtractBounded(urls):
             try:
                 dat["raw_content"]=_runOneExtractBounded(url, settingsSnapshot, timeoutSecs)
             except Exception as e:
-                # 单个 URL 超时/崩溃只标记该项 error，其他 URL 照常返回（不整批失败）
-                dat["error"]=str(e)
+                # 单个 URL 超时/崩溃只标记该项 error，其他 URL 照常返回（不整批失败）；
+                # error 不复述 URL 原文（v1.6）。
+                dat["error"]=_scrubQuery(e, url)
         respDat.append(dat)
     return(respDat)
 
 def searchHtmlEntry(queue: str):
     """search 统一入口：缓存（可选）→ 子进程隔离（可选）→ 进程内直跑（兜底）。
+    返回 (results, debug)：诊断只随本次调用走。
     subprocess_isolation 关掉=退回 v1.0 式进程内直跑，有 GIL 冻结风险，README 写明。"""
     if(bool(getSetting("result_cache"))):
         hit=cacheGet(queue)
         if(hit is not None):
-            return(hit)
+            return(hit, {})
     if(bool(getSetting("subprocess_isolation"))):
-        parsed=runHtmlSearchBounded(queue)
+        parsed, debug=runHtmlSearchBounded(queue)
     else:
-        parsed=ladderSearchHtml(queue)
+        parsed, debug=ladderSearchHtml(queue)
     if(bool(getSetting("result_cache")) and parsed):
         cachePut(queue, parsed)
-    return(parsed)
+    return(parsed, debug)
 
 class BingCrawlerWebSearchProvider(WebSearchProvider):
     """Simple search provider against the Bing RSS feed."""
@@ -1325,12 +1358,12 @@ class BingCrawlerWebSearchProvider(WebSearchProvider):
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
         response=[]
         idx=1
-        
+        debug={}
         try:
             # v1.3 接线：纯 HTML 通道（不截词+多级容错解析+子进程隔离），
             # 替代 v1.0 的 RSS 三档阶梯（RSS 蜜罐静默降级已弃，见 PROMPT.md）。
             # v1.0 原接线保留在注释：parsedRss=ladderSearch(queue=query)
-            parsedRss=searchHtmlEntry(queue=query)
+            parsedRss, debug=searchHtmlEntry(queue=query)
             for res in parsedRss[:max(1, int(limit))]:
                 response.append({
                     "title": res.get("title","No Title Provided"), 
@@ -1340,10 +1373,12 @@ class BingCrawlerWebSearchProvider(WebSearchProvider):
                     })
                 idx = idx + 1
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            # 失败输出不带查询原文（v1.6）：异常文本里若有上游复述的查询/编码形态，抠掉。
+            return {"success": False, "error": _scrubQuery(e, query)}
 
         # F17：零命中不再静默 success=True + 空表（最坏形态是让模型断言"网上没有"）。
-        # 只有显式打开 settings.allow_empty 才放行空表；debug 带尝试档数/最终 URL 便于归因。
+        # 只有显式打开 settings.allow_empty 才放行空表；debug 只带数值遥测
+        # （尝试档数/页面体积），随本次调用返回，不复述查询与 URL。
         if(not response):
             if(bool(getSetting("allow_empty"))):
                 return {
@@ -1355,7 +1390,7 @@ class BingCrawlerWebSearchProvider(WebSearchProvider):
             return {
                 "success": False,
                 "error": "no results parsed (possible block/markup drift)",
-                "debug": dict(_lastSearchDiag or {}),
+                "debug": dict(debug or {}),
             }
 
         # Response shape is fixed — see "Response shape" below.

@@ -153,7 +153,10 @@ def probe_validate(mod):
     check("显式空价 empty 不算结构问题", not any(" empty" in s for s in issues))
     check("price_list 不是 mapping → 告警不抛", mod._validate_config(
         {"price_list": [1, 2]}) != [])
-    check("空表/无表不抛", mod._validate_config({}) == [])
+    check("空表/无表不抛（显式 USD 档）", mod._validate_config({"native_report": "USD",
+                                                              "price_list": {}}) == [])
+    check("缺 native_report 不再静默、给出告警", any(
+        "native_report" in s for s in mod._validate_config({})))
     # 报表遇坏条目不崩，坏行计无价目/缺省
     rows = [{"billing_provider": "broken-string", "model": "m", "task": "main",
              "api_call_count": 1, "input_tokens": 1, "output_tokens": 0,
@@ -169,11 +172,12 @@ def probe_validate(mod):
     except Exception as exc:
         out, crashed = "", exc
     check("build_report 遇坏条目不抛异常", crashed is None, repr(crashed))
-    check("非 mapping 提供商行计无价目", "无价目 1" in out and "有价 1" in out,
+    check("非 mapping 提供商行 + 坏 calls 价都计无价目（坏价不再按 0 计）",
+          "无价目 2" in out and "有价 0" in out,
           str([ln for ln in out.splitlines() if "有价" in ln]))
-    check("calls 坏价按 0 计但走独立体系不入美元总额",
-          "不计入总额: calls-bad/m3 ≈ 0 粒" in out,
-          str([ln for ln in out.splitlines() if "独立体系" in ln]))
+    check("calls 坏价行显示 无价目 而非 0 粒",
+          any("calls-bad" in ln and "无价目" in ln for ln in out.splitlines()),
+          str([ln for ln in out.splitlines() if "calls-bad" in ln]))
 
 
 def probe_config_path(mod):

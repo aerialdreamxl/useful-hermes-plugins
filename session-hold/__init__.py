@@ -442,6 +442,16 @@ def _status_line(key: str) -> str:
     return " \u2014 ".join(bits)
 
 
+def _arm_locked(key: str, kind: str) -> None:
+    # Re-arming replaces the state dict: its identity is the park generation.
+    e = _state.get(key, {})
+    _freeze.PARKS.release(key, e)
+    stale = {"resume_note", "held_at", "parked_at", "replay", "last_tool", "park_expired"}
+    _state[key] = {k: v for k, v in e.items() if k not in stale}
+    _state[key].update(phase="armed", armed_at=time.time(), armed_kind=kind, mode="park")
+    _persist_locked()
+
+
 def _make_hold_command() -> Callable[[str], str]:
     def _hold(raw_args: str = "") -> str:
         arg = (raw_args or "").strip()
@@ -453,11 +463,12 @@ def _make_hold_command() -> Callable[[str], str]:
             key = explicit or _resolve_key()[0]
             if not key:
                 return "\u26a0 could not resolve the session; pass /hold off <session_key>."
-            _freeze.PARKS.release(key)  # wake a parked thread; it drains on the gone entry
-            _SNAPSTORE.discard(key)
             with _lock:  # pop+persist as one critical section (park reads _state too)
                 _load()
-                if _state.pop(key, None):
+                e = _state.pop(key, None)
+                if not _freeze.PARKS.release(key, e) and not _freeze.PARKS.has_parked(key):
+                    _SNAPSTORE.discard(key)  # otherwise the waking turn owns cleanup
+                if e:
                     _persist_locked()
                     return f"\u25cf hold disarmed for {key}"
             return "\u25cf no active hold to disarm."
@@ -474,26 +485,14 @@ def _make_hold_command() -> Callable[[str], str]:
                 return "\u26a0 could not resolve the current session; pass /hold <session_key>."
             with _lock:  # arm atomically: park middleware reads/writes _state too
                 _load()
-                e = _state.setdefault(key, {})
-                e.pop("resume_note", None)  # a fresh arm starts clean; don't strand a stale continuation
-                # 时间戳卫生：新挂起不得继承上一轮的 held_at/parked_at/replay，
-                # 否则老化界限会把新记录误判过期（或让旧快照冒名复活）
-                for stale in ("held_at", "parked_at", "replay", "last_tool", "park_expired"):
-                    e.pop(stale, None)
-                e.update(phase="armed", armed_at=time.time(), armed_kind=kind, mode="park")
-                _persist_locked()
+                _arm_locked(key, kind)
             return (f"\u23f8 Hold armed on {key}. The session pauses at the next API call "
                     "— the model never learns a pause happened. Release later with /unhold "
                     "(works even after a restart).")
         # explicit session key form
         with _lock:
             _load()
-            e = _state.setdefault(arg, {})
-            e.pop("resume_note", None)
-            for stale in ("held_at", "parked_at", "replay", "last_tool", "park_expired"):
-                e.pop(stale, None)  # 同上：重挂不继承旧时间戳/旧回放标记
-            e.update(phase="armed", armed_at=time.time(), armed_kind="explicit", mode="park")
-            _persist_locked()
+            _arm_locked(arg, "explicit")
         return f"\u23f8 Hold armed on {arg}."
     return _hold
 
@@ -516,23 +515,19 @@ def _make_unhold_command() -> Callable[[str], str]:
             was = e.get("phase")
             had_note = bool(e.get("resume_note"))
             task_note = str(e.get("task_note") or "")
-        # 1) a thread is parked on this key in THIS process: release it and the
-        # exact frozen request goes out — fully invisible, no continuation turn.
-        if _freeze.PARKS.release(key):
-            return (f"\u25b6 {key} resumed — the parked API call continues; "
-                    "the model never sees the pause.")
-        # 2) park mode with a durable snapshot (we restarted since the park):
-        # arm the replay episode, then kick a continuation turn.
-        replayed = False
-        with _lock:
-            e = _state.get(key)
-            if (e is not None and e.get("phase") == "held"
-                    and e.get("mode", "park") == "park"
-                    and _SNAPSTORE.load(key)):
+            # Choose wake, replay or disarm under the same lock as park publication.
+            if _freeze.PARKS.release(key, e):
+                return (f"\u25b6 {key} resumed — the parked API call continues; "
+                        "the model never sees the pause.")
+            park_mode = was == "held" and e.get("mode", "park") == "park"
+            replayed = bool(park_mode and _SNAPSTORE.load(key))
+            if replayed:
                 e["replay"] = "pending"
                 e.pop("resume_note", None)
                 _persist_locked()
-                replayed = True
+            elif not had_note:
+                e["phase"] = "idle"
+                _persist_locked()
         if replayed:
             tail = f" The task that was in flight: {task_note}" if task_note else ""
             note = (_freeze.KICK_PREFIX + " A /hold pause was released for this session"
@@ -551,20 +546,13 @@ def _make_unhold_command() -> Callable[[str], str]:
                     "kept). Note: only the message rows are replayed, not the exact request.")
         # 3) v1 tool-block semantics (armed-never-fired, park without a usable
         # snapshot, or an expired record): clear + kick note.
-        missing_snap = bool(e and e.get("phase") == "held"
-                            and e.get("mode", "park") == "park"
-                            and not _freeze.PARKS.has_parked(key))
+        missing_snap = park_mode
         if missing_snap:
             # 缺快照（从未落盘/已过期被清扫）：诚实提示，不假装能逐字恢复
             logger.info("%s: no usable snapshot for %s; degrading to continuation turn",
                         PLUGIN_ID, key)
         note = _resume_note(task_note)
-        with _lock:
-            e = _state.get(key)
-            if e is not None and not had_note:
-                e.pop("resume_note", None)
-                e["phase"] = "idle"
-                _persist_locked()
+
         srv = _tui_server()
         if srv is not None and _kick_tui(srv, key, note):
             extra = (" Note: no usable snapshot was found, so this resumes as a "

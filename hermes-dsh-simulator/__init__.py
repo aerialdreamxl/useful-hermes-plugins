@@ -38,14 +38,37 @@ def register(ctx) -> None:
     from .dsh_modes import state as state_mod
     from .dsh_modes import translate
 
-    forwarders = forward.make_forwarders()
+    forwarders = None  # lazily built on first simulated call (heavy host imports)
     inject.bind_ctx(ctx)
 
     def _bash_tool(args, **kw):
-        return translate.handle_bash(args if isinstance(args, dict) else {}, kw, forwarders)
+        nonlocal forwarders
+        if forwarders is None:
+            forwarders = forward.make_forwarders()
+        hosts = inject.capability_hosts(str(kw.get("session_id") or ""), "bash")
+        if hosts is None:
+            return ("hermes-dsh-simulator: `bash` is not callable in this session — the "
+                    "host terminal tool is not live on the agent surface (or minimal mode "
+                    "is no longer active). Re-issue /dshsim minimal in a new session.")
+        return translate.handle_bash(args if isinstance(args, dict) else {}, kw,
+                                     forward.scoped(forwarders, hosts))
 
     def _editor_tool(args, **kw):
-        return translate.handle_editor(args if isinstance(args, dict) else {}, kw, forwarders)
+        nonlocal forwarders
+        if forwarders is None:
+            forwarders = forward.make_forwarders()
+        args = args if isinstance(args, dict) else {}
+        command = str(args.get("command") or "")
+        hosts = inject.capability_hosts(str(kw.get("session_id") or ""),
+                                        "str_replace_editor", command)
+        if hosts is None:
+            if command not in ("view", "create", "str_replace", "insert"):
+                # DSH answers unknown commands itself, without any host call.
+                return translate.handle_editor(args, kw, forward.scoped(forwarders, frozenset()))
+            return ("hermes-dsh-simulator: `%s` is not callable in this session — the host "
+                    "tools it rides are not live on the agent surface (or minimal mode is no "
+                    "longer active)." % command)
+        return translate.handle_editor(args, kw, forward.scoped(forwarders, hosts))
 
     # The pair is registered under a toolset no session grants (``dshsim``)
     # with a check_fn that always returns False: that combination removes them

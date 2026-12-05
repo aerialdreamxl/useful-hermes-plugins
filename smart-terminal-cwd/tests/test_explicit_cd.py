@@ -11,6 +11,7 @@ stdlib unittest（本机无 pytest）：python -m unittest discover -s tests -v
 
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 import types
@@ -117,6 +118,7 @@ class _Base(unittest.TestCase):
         # resolve() 展开 Windows 8.3 短路径（tempfile 落在 C:\Users\AERIAL~1 下），
         # 与插件内部 Path.resolve() 的长路径保持同一字面量。
         self.tmp = str(Path(tempfile.mkdtemp(prefix="stc-test-")).resolve())
+        self.addCleanup(shutil.rmtree, self.tmp)
         self.pin = os.path.join(self.tmp, "pinned")
         self.other = os.path.join(self.tmp, "elsewhere")
         self.launch = os.path.join(self.tmp, "launch")
@@ -283,6 +285,25 @@ class TestRemoteBackend(_Base):
         finally:
             os.environ.pop("TERMINAL_ENV", None)
 
+    def test_bound_local_session_can_pin_under_docker_launch(self):
+        self.core.sessions["ui-1"] = {"session_key": "sess-1", "profile_home": "profile-local"}
+        self._register("sess-1", self.launch)
+        CURRENT["config"] = {"terminal": {"backend": "docker"}}
+        self._start()
+        self.assertEqual(self.core.get_session_cwd("sess-1"), self.pin)
+        self.assertEqual(self.core.resolve_task_overrides("sess-1")["cwd"], self.pin)
+
+    def test_start_does_not_probe_remote_cwd(self):
+        self.core.add_session("sess-1", profile_home="profile-ssh")
+        self.core._set_backend(lambda ph: "ssh")
+        self.ctx._s["default_dirs"]["cli"] = "//fake-remote/workspace"
+        calls = []
+        orig = self.mod._expand
+        self.mod._expand = lambda raw: (calls.append(raw), orig(raw))[1]
+        self.addCleanup(setattr, self.mod, "_expand", orig)
+        self._start()
+        self.assertEqual(calls, [])  # 远端会话：先拒再解析，不本地 stat 远端路径
+
     def test_guard_skips_when_session_becomes_remote(self):
         self._register("sess-1", self.launch)
         self._start()
@@ -359,6 +380,39 @@ class TestPreLlmNoteStandsDown(_Base):
         note = self.mod._make_pre_llm_call(self.ctx)(task_id="sess-1", conversation_history=[])
         self.assertIsInstance(note, dict)
         self.assertIn("context", note)
+
+
+    def test_note_checks_recorded_cwd_before_next_tool_call(self):
+        self._register("sess-1", self.launch)
+        self._start()
+        CURRENT["prompt_cwd"] = self.launch
+        self.core.record_session_cwd("sess-1", self.other)
+        self.assertIsNone(self.mod._make_pre_llm_call(self.ctx)(task_id="sess-1"))
+
+    def test_note_checks_overrides_carrier(self):
+        self._register("sess-1", self.launch)
+        self._start()
+        CURRENT["prompt_cwd"] = self.launch
+        self.core.overrides["sess-1"]["cwd"] = self.other
+        self.assertIsNone(self.mod._make_pre_llm_call(self.ctx)(task_id="sess-1"))
+
+    def test_note_does_not_probe_remote_paths(self):
+        self._start()
+        CURRENT["prompt_cwd"] = "//fake-remote/workspace"
+        self.core.add_session("sess-1", profile_home="profile-ssh")
+        self.core._set_backend(lambda ph: "ssh")
+        calls = []
+        orig = self.mod._same_cwd
+        self.mod._same_cwd = lambda a, b: (calls.append((a, b)), orig(a, b))[1]
+        self.addCleanup(setattr, self.mod, "_same_cwd", orig)
+        self.assertIsNone(self.mod._make_pre_llm_call(self.ctx)(task_id="sess-1"))
+        self.assertEqual(calls, [])  # 远端判定先于任何路径比较/宣称
+
+    def test_note_does_not_claim_deleted_directory(self):
+        self._start()
+        CURRENT["prompt_cwd"] = self.launch
+        shutil.rmtree(self.pin)
+        self.assertIsNone(self.mod._make_pre_llm_call(self.ctx)(task_id="sess-1"))
 
 
 if __name__ == "__main__":

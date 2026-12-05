@@ -253,6 +253,21 @@ def _local_models_for_leaderboards() -> list[dict[str, Any]]:
         return []
 
 
+def _configured_models_for_leaderboards() -> list[dict[str, Any]]:
+    """v0.5.1: model ids configured in this profile's providers (read-only).
+
+    Unreadable/missing config degrades to an empty list (no highlight), never
+    blocks the chart; state.db absence likewise yields no configured models.
+    """
+    try:
+        db_path = _state_db_path()
+        from hermes_cli.config_backend import read_config_doc_readonly
+        config = read_config_doc_readonly(db_path.with_name("config.yaml"))
+    except Exception:
+        return []
+    return lb.collect_configured_models(config)
+
+
 @router.get("/leaderboards")
 def get_leaderboards(refresh: int = 0) -> dict[str, Any]:
     """Cost x leaderboard-score point cloud data (contract-frozen shape).
@@ -262,7 +277,9 @@ def get_leaderboards(refresh: int = 0) -> dict[str, Any]:
     returns the stale cache with ``stale:true`` instead of erroring.
     """
     local_models = _local_models_for_leaderboards()
+    configured_models = _configured_models_for_leaderboards()
     try:
-        return lb.build_response(local_models, refresh=bool(refresh))
+        return lb.build_response(local_models, refresh=bool(refresh),
+                                 configured_models=configured_models)
     except lb.LeaderboardsUnavailable as exc:
         raise HTTPException(status_code=503, detail="leaderboard data unavailable") from exc

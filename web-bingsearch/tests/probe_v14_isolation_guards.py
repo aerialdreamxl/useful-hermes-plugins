@@ -196,8 +196,8 @@ check("allow_empty=True keeps success True + empty web",
 
 print()
 print("=== [6] regression: search path still works through the shared runner ===")
-check("runHtmlSearchBounded with empty hook -> []",
-      mode.runHtmlSearchBounded("x") == [])
+check("runHtmlSearchBounded with empty hook -> ([], diag)",
+      mode.runHtmlSearchBounded("x")[0] == [])
 mods2 = load("s")
 mods2._testHook = "gil"
 mods2._pluginCtx = FakeCtx({"subprocess_isolation": True, "search_timeout_secs": 2})
@@ -295,7 +295,10 @@ modk._spawnSearchWorker = lambda env: FakeProc(_json.dumps({
 resp = modk.BingCrawlerWebSearchProvider().search("x", limit=5)
 print("   zero-hit resp=%r" % (resp,))
 check("debug plumbed from child envelope", (resp.get("debug") or {}).get("tiers_tried") == 2)
-check("debug carries final_url", "cn.bing.com" in ((resp.get("debug") or {}).get("final_url") or ""))
+# v1.6: debug 只带数值遥测，不再回显最终 URL/查询原文
+check("debug carries numeric telemetry only",
+      set((resp.get("debug") or {})) <= set(("tiers_tried", "final_html_bytes")),
+      resp.get("debug"))
 
 modk._spawnSearchWorker = lambda env: FakeProc(_json.dumps({
     "ok": True,

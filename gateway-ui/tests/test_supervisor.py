@@ -120,19 +120,22 @@ write_lease(real_pid, s2b.spawn_token, 1519.0)  # 租约随 tick 续租（模拟
 s2b.step(1520.0)  # 远超 WEDGE_S，若误判卡死这里会杀+重拉
 ck("trampoline: healthy worker NOT wedged after 19s", len(spawned2b) == 1
    and not spawned2b[0].terminated)
-# 真实 pid 死了（蹦床还活着）→ 心跳失败 → 卡死处置
+# 真实 pid 死了（蹦床还活着）→ 心跳失败 → 卡死处置（结算后走退避再重拉）
 ALIVE_PIDS.discard(real_pid)
 write_lease(real_pid, s2b.spawn_token, 1532.5)
 s2b.spawned_at = 1500.0
 s2b.step(1533.0)
-ck("trampoline: real pid dead -> wedged kill+respawn", len(spawned2b) == 2)
+ck("trampoline: real pid dead -> wedged kill", spawned2b[0].terminated)
+s2b.step(1539.0)
+ck("trampoline: respawn after backoff", len(spawned2b) == 2)
 
 # ============ 3. token 不匹配 ≠ 健康（旧 worker 幽灵心跳）============
 write_lease(s.worker.pid, "stale-token", now + 2)
 s.spawned_at = now - 100  # 超出宽限期
 s.step(now + 2)
 ck("token mismatch -> wedged kill", spawned[0].terminated)
-ck("token mismatch -> respawn", len(spawned) == 2)
+s.step(now + 8)   # 退避 6s 从结算时刻(now+2)起算
+ck("token mismatch -> respawn after backoff", len(spawned) == 2)
 
 # ============ 4. A4：进程活但租约陈旧 >12s = 卡死 → kill+重拉 ============
 s2, spawned2 = make_sup()
@@ -142,7 +145,8 @@ s2.step(2005.0)   # 租约 5s 陈旧，宽限期内 → 等
 ck("grace period: no kill yet", len(spawned2) == 1 and not spawned2[0].terminated)
 s2.step(2013.0)   # 租约 13s 陈旧 > WEDGE_S → 卡死处置
 ck("A4: wedged worker killed", spawned2[0].terminated)
-ck("A4: wedged worker respawned", len(spawned2) == 2)
+s2.step(2019.0)   # 卡死结算后走退避（6s）到点重拉
+ck("A4: wedged worker respawned after backoff", len(spawned2) == 2)
 
 # ============ 5. worker 进程死亡 → 重拉 ============
 s3, spawned3 = make_sup()
@@ -150,7 +154,8 @@ s3.step(3000.0)
 spawned3[0]._alive = False
 spawned3[0].returncode = 1
 s3.step(3001.0)
-ck("dead worker respawned", len(spawned3) == 2)
+s3.step(3007.0)   # 早退=unhealthy 结算 → 退避 6s 到点重拉（根除秒级重启风暴）
+ck("dead worker respawned after backoff", len(spawned3) == 2)
 
 # ============ 6. A3：新鲜租约+活 pid（无论宿主）→ 不 spawn ============
 cleanup()

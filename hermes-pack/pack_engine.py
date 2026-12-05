@@ -14,10 +14,13 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import stat
 import sys
+import tempfile
 import time
 import zipfile
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -190,7 +193,9 @@ SENSITIVE_DIRS = ("memories/", "environments/")
 # 单词边界匹配，避免 keyboard/monkey 这类假阳性；这是告警清单，不是排除规则。
 SENSITIVE_WORD_RE = re.compile(
     r"(^|[^a-z0-9])(key|keys|token|tokens|secret|secrets|password|passwd|credential|credentials|apikey|api_key)([^a-z0-9]|$)")
-DB_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm")
+DB_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+SQLITE_HEADER = b"SQLite format 3\x00"
+SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 
 
 def sensitive_rels(rels):
@@ -207,9 +212,10 @@ def sensitive_rels(rels):
     return mem_env, keyword, dbs
 
 
-def report_sensitive(rels, will_pack: bool):
+def report_sensitive(rels, will_pack: bool, sqlite_rels=()):
     """打印具体敏感收录项（预演/打包共用），零命中时一个字不多说。"""
     mem_env, keyword, dbs = sensitive_rels(rels)
+    dbs = sorted(set(dbs) | set(sqlite_rels))
     if not (mem_env or keyword or dbs):
         return
     tag = "即将进包" if will_pack else "将被收录"
@@ -224,17 +230,77 @@ def report_sensitive(rels, will_pack: bool):
         if len(hits) > 30:
             print(f"      ...+{len(hits) - 30}")
     if dbs:
-        print(f"[hermes-pack] 检测到 {len(dbs)} 个 SQLite 库随包进 zip（示例 {sorted(dbs)[0]}）。")
-        print("[hermes-pack]   涉活跃数据库时，优先用宿主 `hermes backup` 的一致性快照（热拷 WAL 可能撕裂）；本工具仅提示，不改行为。")
+        print(f"[hermes-pack] 计划收录 {len(dbs)} 个 SQLite 一致性快照（示例 {dbs[0]}；不另存 WAL/SHM/journal）。")
+
+
+def _is_sqlite(path: Path) -> bool:
+    if path.name.lower().endswith(DB_SUFFIXES):
+        return True
+    with path.open("rb") as source:
+        return source.read(len(SQLITE_HEADER)) == SQLITE_HEADER
+
+
+def _sqlite_sidecar(path: Path) -> bool:
+    for suffix in SIDECAR_SUFFIXES:
+        if path.name.lower().endswith(suffix):
+            db = path.with_name(path.name[:-len(suffix)])
+            if db.name.lower().endswith(DB_SUFFIXES):
+                return True  # 常见后缀的孤儿旁车也绝不进包
+            try:
+                return not _is_link_or_junction(db) and stat.S_ISREG(db.lstat().st_mode) and _is_sqlite(db)
+            except FileNotFoundError:
+                return False
+    return False
+
+
+def _snapshot_db(src: Path, dst: Path) -> None:
+    """SQLite 在线备份：只读源库（含已提交的 WAL），输出独立主库，禁止原样热拷。"""
+    with src.open("rb") as fh:
+        if fh.read(len(SQLITE_HEADER)) != SQLITE_HEADER:
+            raise sqlite3.DatabaseError("not a SQLite database (missing header)")
+    deadline = time.monotonic() + 10
+
+    def progress(status, _remaining, _total):
+        if status & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError("SQLite source stayed locked")
+
+    with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True, timeout=0)) as source, \
+            closing(sqlite3.connect(dst)) as target:
+        source.backup(target, progress=progress, sleep=0.05)
+        if target.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+            raise sqlite3.DatabaseError("could not make a standalone snapshot")
+        result = target.execute("PRAGMA quick_check").fetchone()
+        if result != ("ok",):
+            raise sqlite3.DatabaseError(f"snapshot quick_check failed: {result}")
+
+
+def _write_entry(zf, path, rel):
+    """读到半途失败时，丢掉 ZipFile.write 已经封口的残缺条目。"""
+    offset = zf.start_dir
+    count = len(zf.filelist)
+    try:
+        zf.write(path, rel)
+    except OSError:
+        if len(zf.filelist) > count:
+            del zf.filelist[count:]
+            zf.NameToInfo.pop(rel, None)
+        zf.fp.seek(offset)
+        zf.fp.truncate()
+        zf.start_dir = offset
+        raise
 
 
 def collect(home: Path, bl: Blacklist, out_path: Path):
-    """遍历 home，黑名单剪枝。返回 (files, skipped_dirs, total_bytes, unreadable)。
-    unreadable：扫描期 lstat 就读不到的相对路径（缺项，影响退出码）。"""
+    """遍历 home，黑名单剪枝。返回收录文件、跳过路径、字节、缺项、SQLite 主库和旁车数。"""
     files, skipped, unreadable = [], [], []
+    databases = set()
+    sidecars = 0
     total = 0
     out_resolved = out_path.resolve() if out_path else None
-    for dirpath, dirnames, filenames in os.walk(home, topdown=True, followlinks=False):
+    def scan_error(exc):
+        unreadable.append(_rel(Path(exc.filename), home))
+
+    for dirpath, dirnames, filenames in os.walk(home, topdown=True, followlinks=False, onerror=scan_error):
         d = Path(dirpath)
         keep_dirs = []
         for name in dirnames:
@@ -267,13 +333,21 @@ def collect(home: Path, bl: Blacklist, out_path: Path):
                 if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
                     skipped.append(rel + " (链接,跳过)")
                     continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if _sqlite_sidecar(f):  # 旁车绝不单独进包: 主库以一致性快照收录, WAL 已在快照内
+                    sidecars += 1
+                    skipped.append(rel + " (SQLite 旁车, 快照内已含)")
+                    continue
+                if _is_sqlite(f):
+                    databases.add(rel)
                 total += st.st_size
                 files.append(f)
             except OSError:
                 # 扫描期就读不到：这是缺项，不能只进 skipped 计数——要影响退出码
                 unreadable.append(rel)
                 skipped.append(rel + " (stat 失败)")
-    return files, skipped, total, unreadable
+    return files, skipped, total, unreadable, databases, sidecars
 
 
 def package_main(args) -> int:
@@ -311,6 +385,7 @@ def package_main(args) -> int:
         print("[hermes-pack] 警告：--include-secrets 已生效，.env / config.yaml / auth.json / OAuth-JWT / token-session 凭据 / *.db 将明文进包，传播前请自行评估。")
     else:
         print("[hermes-pack] 密钥/配置/记忆库（.env、config.yaml、auth.json、OAuth-JWT、token-session 凭据、credential*.json、*.db）已排除；确需打包加 --include-secrets。")
+    print("[hermes-pack] 此 ZIP 是按规则的部分导出，不是整机备份。默认不包含 state.db、profiles/、缓存媒体（含会话附件）等；--include-secrets 不恢复目录排除。")
 
     out_path = Path(args.output).expanduser()
     if not out_path.is_absolute():
@@ -320,20 +395,23 @@ def package_main(args) -> int:
 
     running, why = gateway_running(home)
     if running and not args.force and not args.dry_run:
-        print(f"[hermes-pack] 中止：{why} 正在运行——热拷 SQLite 会撕裂。")
-        print("             请先停 gateway/桌面端，或加 --force 自担风险。")
+        print(f"[hermes-pack] 中止：{why} 正在运行，普通文件或不同库之间可能不同步。")
+        print("             请先停 gateway/桌面端，或用 --force 允许在运行中导出。")
         return 3
     if running and (args.force or args.dry_run):
-        print(f"[hermes-pack] 注意：{why} 在跑{'（--force，WAL 一致性风险自负）' if args.force and not args.dry_run else '（dry-run 只读，安全）'}。")
+        print(f"[hermes-pack] 注意：{why} 在跑{'（--force，不保证跨库和普通文件的一致性）' if args.force and not args.dry_run else '（dry-run 只读）'}。")
     elif why:
         print(f"[hermes-pack] 提示：{why}，忽略。")
 
     t0 = time.time()
-    files, skipped, total_bytes, unreadable = collect(home, bl, out_path if not args.dry_run else None)
+    files, skipped, total_bytes, unreadable, databases, sidecars = collect(home, bl, out_path)
     scan_s = time.time() - t0
 
     print(f"[hermes-pack] home   = {home}")
     print(f"[hermes-pack] 收录   = {len(files)} 个文件 / {total_bytes/1073741824:.2f} GB（打包前原始大小）")
+    if sidecars:
+        print(f"[hermes-pack] {sidecars} 个 SQLite 旁车（-wal/-shm/-journal）不单列进包——"
+              "主库将以一致性快照收录, 已提交内容都在快照内。")
     dirs_skipped = sorted(s for s in skipped if s.endswith("/") and " " not in s.rstrip("/"))
     if dirs_skipped:
         print(f"[hermes-pack] 黑名单剪掉 {len(dirs_skipped)} 个目录:")
@@ -344,7 +422,7 @@ def package_main(args) -> int:
 
     if args.dry_run:
         # 预演要给具体收录项清单，不只计数（审计 2026-11-29）：先敏感告警，再全量清单。
-        report_sensitive((_rel(f, home) for f in files), will_pack=False)
+        report_sensitive((_rel(f, home) for f in files), will_pack=False, sqlite_rels=databases)
         rels = sorted(_rel(f, home) for f in files)
         print(f"[hermes-pack] 预演收录清单（{len(rels)} 项）:")
         for r in rels[:200]:
@@ -352,6 +430,9 @@ def package_main(args) -> int:
         if len(rels) > 200:
             print(f"    ...+{len(rels) - 200} 项未列出")
         print("[hermes-pack] dry-run 结束，未写任何文件。")
+        if unreadable:
+            print(f"[hermes-pack] 扫描失败 {len(unreadable)} 项（示例 {unreadable[0]}），退出码 4。")
+            return 4
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,7 +449,7 @@ def package_main(args) -> int:
         return 2
     mode = zipfile.ZIP_STORED if args.store else zipfile.ZIP_DEFLATED
     # 敏感命中告警：默认黑名单不排除 memories/、environments/，这里把具体进包项列出来（审计 2026-11-29）
-    report_sensitive((_rel(f, home) for f in files), will_pack=True)
+    report_sensitive((_rel(f, home) for f in files), will_pack=True, sqlite_rels=databases)
     written = 0
     vanished = 0
     written_rels = []  # 清单只记真正写进 zip 的条目，不是预定集合（审计 2026-11-29）
@@ -376,6 +457,8 @@ def package_main(args) -> int:
     t1 = time.time()
     with reserved, zipfile.ZipFile(reserved, "w", mode, allowZip64=True, compresslevel=6 if mode == zipfile.ZIP_DEFLATED else None) as zf:
         for f in files:
+            rel = _rel(f, home)
+            is_db = rel in databases
             try:
                 st = os.lstat(f)
                 if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
@@ -384,21 +467,19 @@ def package_main(args) -> int:
                     if vanished <= 10:
                         print(f"  [跳过] {f.name}: 链接（写入前复查）")
                     continue
-                zf.write(f, _rel(f, home))
-            except (FileNotFoundError, zipfile.BadZipFile) as exc:
-                # 扫描与写入之间文件消失/被重写（临时件轮换、SQLite checkpoint）。
-                # 个别文件蒸发不构成损坏——计数继续，别拖垮整包。但缺项要进清单与退出码。
+                is_db = is_db or _is_sqlite(f)  # 写入前也复查，不能退回热拷
+                if is_db:
+                    with tempfile.TemporaryDirectory(prefix=".hermes-pack-", dir=out_path.parent) as tmp:
+                        snap = Path(tmp) / "snapshot.db"
+                        _snapshot_db(f, snap)
+                        _write_entry(zf, snap, rel)
+                else:
+                    _write_entry(zf, f, rel)
+            except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
                 vanished += 1
-                missing_rels.append(_rel(f, home))
-                if vanished <= 10:
-                    print(f"  [跳过] {f.name}: {type(exc).__name__}（竞态蒸发）")
-                continue
-            except OSError as exc:
-                # 占用/权限/尺寸中途变化：同样计数跳过，不拖垮整包
-                vanished += 1
-                missing_rels.append(_rel(f, home))
-                if vanished <= 10:
-                    print(f"  [跳过] {f.name}: {exc}")
+                missing_rels.append(rel)
+                if is_db or vanished <= 10:
+                    print(f"  [缺项] {rel}: {'SQLite 快照失败：' if is_db else ''}{exc}")
                 continue
             written += 1
             written_rels.append(_rel(f, home))
@@ -424,16 +505,15 @@ def package_main(args) -> int:
         print(f"[hermes-pack] 扫描期读失败 {len(unreadable)} 项（清单 missing_sample 前 20 条）：")
         for r in unreadable[:10]:
             print(f"  [缺项] {r}")
-    if vanished:
-        print(f"[hermes-pack] 竞态跳过 {vanished} 个文件（gateway 在跑时属预期；正式打包请先停服务）")
+
     zip_bytes = out_path.stat().st_size
     dur = time.time() - t1
     ratio = zip_bytes / max(1, total_bytes) * 100
-    print(f"[hermes-pack] [OK] {out_path}")
+    print(f"[hermes-pack] {'[缺项]' if missing_rels or unreadable else '[OK]'} {out_path}")
     print(f"[hermes-pack]   {written+1} 条目 / {zip_bytes/1073741824:.2f} GB（压缩率 {ratio:.0f}%），扫描 {scan_s:.0f}s + 写入 {dur:.0f}s")
-    print(f"[hermes-pack]   恢复端：解压到目标机 HERMES_HOME 后先跑 environment-migration-remap（.env/config.yaml 绝对路径重映射），再启动 Hermes。")
     if missing_rels or unreadable:
         # 缺项不再静默成功（审计 2026-11-29）：包是完整的，但内容有洞，退出码 4 让脚本能裁定。
         print(f"[hermes-pack] 注意：{len(missing_rels) + len(unreadable)} 个收录项未进包（见上），退出码 4。")
         return 4
+    print("[hermes-pack]   恢复前先核对包内清单，补齐缺少的会话库、profiles、附件和配置；不要直接覆盖正在使用的 HERMES_HOME。")
     return 0

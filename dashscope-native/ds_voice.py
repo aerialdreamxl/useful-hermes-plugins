@@ -124,7 +124,8 @@ def make_client_factory(get_setting: SettingGetter) -> ClientFactory:
         env_name = str(
             get_setting("key_env", DEFAULTS["key_env"]) or ""
         )
-        api_key = os.environ.get(env_name, "")
+        # 2026-11-30：key 走宿主 profile 作用域，不再裸读进程 env。
+        api_key = ds_settings.scoped_secret(env_name)
         if not api_key:
             raise _guided_key_error(env_name)
         return dashscope.Client(
@@ -169,7 +170,10 @@ class DashScopeTTS(TTSProvider):
         if importlib.util.find_spec("dashscope") is None:
             return False
         env_name = str(self._get("key_env", DEFAULTS["key_env"]) or "")
-        return bool(env_name and os.environ.get(env_name))
+        try:
+            return bool(env_name and ds_settings.scoped_secret(env_name))
+        except Exception:
+            return False
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [
@@ -338,7 +342,10 @@ class DashScopeSTT(TranscriptionProvider):
         if importlib.util.find_spec("dashscope") is None:
             return False
         env_name = str(self._get("key_env", DEFAULTS["key_env"]) or "")
-        return bool(env_name and os.environ.get(env_name))
+        try:
+            return bool(env_name and ds_settings.scoped_secret(env_name))
+        except Exception:
+            return False
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [{"id": "qwen3-asr-flash", "display": "Qwen3-ASR-Flash (file)"}]

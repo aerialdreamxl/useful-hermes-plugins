@@ -5,7 +5,7 @@
   衍生状态；查询时直读 state.db（mode=ro + query_only）现算。
 * 注册 `hermes pricing-plus`（CLI 子命令）与 `/pricing-plus`（会话内 slash）。
 * native_report: USD--本币价 ÷ multiply 换算成美元回报 Hermes；
-                 raw--原始币种数值直接回报（列名仍 *_cost_usd，语义自便）；
+                 raw--兼容旧配置，保留本币报表，不向美元列写入原币金额；
                  disable--不回报，只做独立查询。
 * multiply: 几个该币种计 1 美金；0 = 独立体系（如魔粒），永不回报、不入美元总额。
 * calculates: token（input/output/cache 每百万token价）| calls（每次调用价）| free。
@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import os
 import sqlite3
 import time
+from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -72,12 +74,15 @@ def load_config(force: bool = False) -> Optional[dict]:
             # safe_load/safe_dump 兼容层，回退到它，行为不变。
             import hermes_yaml as yaml
         with open(path, encoding="utf-8-sig") as f:
-            data = yaml.safe_load(f) or {}
-        if not isinstance(data, dict):
-            raise ValueError("top-level YAML is not a mapping")
+            data = yaml.safe_load(f)
     except Exception as exc:
         logger.warning("better-pricing: config read failed %s: %s", path, exc)
-        return _cfg_cache["data"]
+        return _cfg_cache["data"] if _cfg_cache["path"] == str(path) else None
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        logger.warning("better-pricing: config read failed %s: top-level YAML is not a mapping", path)
+        return None
     issues = _validate_config(data)
     for msg in issues:
         logger.warning("better-pricing: 价目表结构 %s: %s", path, msg)
@@ -85,77 +90,105 @@ def load_config(force: bool = False) -> Optional[dict]:
     return data
 
 
-# 价目表条目字段完整性（2026-11-29 审计）：坏条目只告警不崩——报表照出、该条目按
-# 无价目/缺省值处理，绝不因为一行写歪就让整个计费台罢工。
 _VALID_CALCULATES = ("token", "calls", "free")
+_TOKEN_RATE_FIELDS = ("input", "output", "cache", "cache_read", "cache_write")
+_RAW_WARNING = ("native_report=raw：报表照常按本币出账，但原币金额不再回报 Hermes 的 "
+                "*_cost_usd 列（需要折美元回报请选 USD）。")
+
+
+def _as_mapping(v: Any) -> Mapping:
+    return v if isinstance(v, Mapping) else {}
+
+
+def _calculate_mode(entry: Mapping) -> str:
+    raw = entry.get("calculates")
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    return value if value in _VALID_CALCULATES else "token"
+
+
+def _report_mode(cfg: Mapping) -> str:
+    """归一化的报账档位；不认识的值按文档口径回落 USD。"""
+    raw = cfg.get("native_report")
+    value = raw.strip().lower() if isinstance(raw, str) else ""
+    return value if value in ("usd", "raw", "disable") else "usd"
+
+
+def _as_rate(v: Any) -> Optional[float]:
+    """有限、非负单价/汇率；接受数字字符串，不把 bool 或坏值当成 0。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str, Decimal)):
+        return None
+    try:
+        n = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if math.isfinite(n) and n >= 0 else None
+
+
+def _parse_price(calc: str, price: Any) -> Optional[Dict[str, float]]:
+    """校验与两路计费共用；缺字段可用缺省值，显式坏字段使整条模型价失效。"""
+    if calc == "free":
+        return {}
+    if not isinstance(price, Mapping):
+        rate = _as_rate(price) if calc == "calls" else None
+        return {"call": rate} if rate is not None else None
+    fields = ("call", "input") if calc == "calls" else _TOKEN_RATE_FIELDS
+    rates: Dict[str, float] = {}
+    for field in fields:
+        if field in price:
+            rate = _as_rate(price[field])
+            if rate is None:
+                return None
+            rates[field] = rate
+    return rates or None
 
 
 def _validate_config(data: dict) -> List[str]:
     """逐条检查 price_list 字段结构；返回人话问题清单（空 = 结构没问题）。"""
     issues: List[str] = []
-    mode = str(data.get("native_report") or "USD").lower()
-    if mode not in ("usd", "raw", "disable"):
+    raw_mode = data.get("native_report")
+    norm_mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    if norm_mode == "raw":
+        issues.append(_RAW_WARNING)
+    elif norm_mode not in ("usd", "disable"):
         issues.append("native_report={} 不认识（可用 USD | raw | disable），按 USD 处理".format(
-            data.get("native_report")))
+            raw_mode))
     plist = data.get("price_list")
     if plist is None:
         return issues
-    if not isinstance(plist, dict):
-        return ["price_list 不是 mapping，整表按无价目处理"]
+    if not isinstance(plist, Mapping):
+        return issues + ["price_list 不是 mapping，整表按无价目处理"]
     for key, entry in plist.items():
-        if not isinstance(entry, dict):
+        if not isinstance(entry, Mapping):
             issues.append("条目 {} 不是 mapping（{}），跳过".format(key, type(entry).__name__))
             continue
-        if entry.get("calculates") is None:
+        declared = entry.get("calculates")
+        if declared is None:
             issues.append("条目 {} 未写 calculates（默认按 token）".format(key))
-        elif str(entry.get("calculates")).lower() not in _VALID_CALCULATES:
+        elif not isinstance(declared, str) or declared.strip().lower() not in _VALID_CALCULATES:
             issues.append("条目 {} calculates={} 不认识（可用 token | calls | free），按 token 处理".format(
                 key, entry.get("calculates")))
-        calc = str(entry.get("calculates") or "token").lower()
+        calc = _calculate_mode(entry)
         if calc != "free":
             if entry.get("multiply") is None:
                 issues.append("条目 {} 缺 multiply（不折美元、不计入等值）".format(key))
-            elif not _is_numeric(entry.get("multiply")):
-                issues.append("条目 {} multiply={} 不是数值（按 0 处理）".format(key, entry.get("multiply")))
+            elif _as_rate(entry.get("multiply")) is None:
+                issues.append("条目 {} multiply={} 不是有限非负数（不折美元、不计入等值）".format(
+                    key, entry.get("multiply")))
             if entry.get("currency") in (None, ""):
                 issues.append("条目 {} 缺 currency（报表币种显示为 ?）".format(key))
         models = entry.get("models")
         if models is None:
             continue
-        if not isinstance(models, dict):
+        if not isinstance(models, Mapping):
             issues.append("条目 {} models 不是 mapping（该条目按无模型处理）".format(key))
             continue
         for m, price in models.items():
             if price is None:
                 continue  # 显式空值 = 该模型无价目，是合法状态（find_entry 已按未命中处理）
-            if calc == "token" and not isinstance(price, dict):
-                issues.append("条目 {} 模型 {} 的价不是 mapping（token 应写 {{input,output,...}}，按无价目处理）".format(key, m))
-            elif calc == "token" and isinstance(price, dict):
-                for f in ("input", "output", "cache", "cache_read", "cache_write"):
-                    if f in price and price[f] is not None and not _is_numeric(price[f]):
-                        issues.append("条目 {} 模型 {} 的 {} 单价 {} 不是数值（按 0 计）".format(key, m, f, price[f]))
-            elif calc == "calls" and not _is_numeric(price):
-                issues.append("条目 {} 模型 {} 的每次调用价 {} 不是数值（按无价目处理）".format(key, m, price))
+            if _parse_price(calc, price) is None:
+                issues.append("条目 {} 模型 {} 的 {} 单价格式或数值非法（按无价目处理）".format(key, m, calc))
     return issues
 
-
-def _is_numeric(v: Any) -> bool:
-    """能否当数值用（bool/None/文本都不算价目里的合法数值）。"""
-    if v is None or isinstance(v, bool):
-        return False
-    try:
-        float(v)
-        return True
-    except (TypeError, ValueError):
-        return False
-
-
-def _as_float(v: Any, default: float = 0.0) -> float:
-    """坏条目防御：数值字段写成非数值 → 取默认值，只告警不崩。"""
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
 
 
 def _provider_keys(billing_provider: str) -> Tuple[str, ...]:
@@ -169,12 +202,10 @@ def _provider_keys(billing_provider: str) -> Tuple[str, ...]:
     return tuple(k for k in out if k)
 
 
-def _list_price(entry: dict, model: str) -> Any:
+def _list_price(entry: Mapping, model: str) -> Any:
     """在 entry["models"] 里查该模型价：先精确、再大小写不敏感；查不到返回 None。
     models 写成非 mapping（坏条目）同样返回 None，由 _validate_config 告警，绝不崩。"""
-    models = entry.get("models")
-    if not isinstance(models, dict):
-        return None
+    models = _as_mapping(entry.get("models"))
     price = models.get(model)
     if price is None:
         price = {str(k).lower(): v for k, v in models.items()}.get((model or "").lower())
@@ -188,14 +219,15 @@ def find_entry(cfg: dict, billing_provider: str, model: str) -> Optional[dict]:
     绝不跨提供商借价，也绝不按模型名全表兜底（F17）：不同线路同名模型的记账口径
     （币种/汇率/单位）互不相通，借来的价错得比“无价目”更难发现。provider 键完全不
     命中 → 返回 None，上层走宿主默认口径（不把缺价当零，也不拿别家同名模型价）。"""
-    plist = cfg.get("price_list") or {}
+    plist = _as_mapping(_as_mapping(cfg).get("price_list"))
     for key in _provider_keys(billing_provider):
         entry = plist.get(key)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, Mapping):
             continue
-        price = _list_price(entry, model)
-        if price is None and (entry.get("calculates") or "").lower() != "free":
-            continue  # 有价目但缺这个模型：不猜价，按未命中处理
+        calc = _calculate_mode(entry)
+        price = None if calc == "free" else _list_price(entry, model)
+        if _parse_price(calc, price) is None:
+            continue  # 缺价或坏价：不猜价，按未命中处理
         return {"entry": entry, "key": key, "price": price}
     # 到这里：提供商条目存在却没列这个模型，或提供商键完全不命中（F17）。两种都是
     # 无价目——绝不按模型名去全表借价，上层（报表/回报）走宿主默认口径。
@@ -205,26 +237,32 @@ def find_entry(cfg: dict, billing_provider: str, model: str) -> Optional[dict]:
 # 单价计算（该提供商体系内的本币原价）
 # ---------------------------------------------------------------------------
 
-def native_cost(entry: dict, price: Any, counts: Dict[str, int]) -> float:
+def native_cost(entry: Mapping, price: Any, counts: Dict[str, int]) -> Optional[float]:
     """token: {input,output,cache[,cache_write]} 元/百万token；
-       calls: 数字 = 每次调用价；free: 0（缺价在上游 find_entry 已按未命中拦截）。"""
-    calc = (entry.get("calculates") or "token").lower()
+       calls: 数字 = 每次调用价；free: 0；缺价或金额溢出：None。"""
+    calc = _calculate_mode(entry)
+    rates = _parse_price(calc, price)
+    if rates is None:
+        return None
     if calc == "free":
         return 0.0
     if calc == "calls":
-        per_call = _as_float(price) if isinstance(price, (int, float)) else \
-            _as_float(price.get("call", price.get("input", 0))) if isinstance(price, dict) else 0.0
-        return per_call * int(counts.get("api_call_count", 0) or 0)
-    if not isinstance(price, dict):
-        return 0.0
-    inp = _as_float(price.get("input"))
-    out = _as_float(price.get("output"))
-    cache_r = _as_float(price.get("cache", price.get("cache_read")))
-    cache_w = _as_float(price["cache_write"]) if "cache_write" in price else cache_r
-    return (inp * int(counts.get("input_tokens", 0) or 0)
-            + out * int(counts.get("output_tokens", 0) or 0)
-            + cache_r * int(counts.get("cache_read_tokens", 0) or 0)
-            + cache_w * int(counts.get("cache_write_tokens", 0) or 0)) / 1_000_000.0
+        amount = rates.get("call", rates.get("input", 0.0)) * int(counts.get("api_call_count", 0) or 0)
+    else:
+        cache_r = rates.get("cache", rates.get("cache_read", 0.0))
+        cache_w = rates.get("cache_write", cache_r)
+        amount = (rates.get("input", 0.0) * (int(counts.get("input_tokens", 0) or 0) / 1_000_000.0)
+                  + rates.get("output", 0.0) * (int(counts.get("output_tokens", 0) or 0) / 1_000_000.0)
+                  + cache_r * (int(counts.get("cache_read_tokens", 0) or 0) / 1_000_000.0)
+                  + cache_w * (int(counts.get("cache_write_tokens", 0) or 0) / 1_000_000.0))
+    return amount if math.isfinite(amount) else None
+
+
+def _usd_equivalent(native: float, mult: Optional[float]) -> Optional[float]:
+    if not mult:
+        return None
+    amount = native / mult
+    return amount if math.isfinite(amount) else None
 
 # ---------------------------------------------------------------------------
 # 用量查询（state.db 只读）
@@ -301,6 +339,7 @@ def _fmt_money(amount: float) -> str:
 HELP_TEXT = (
     "用法: hermes pricing-plus [--days N] [--provider KEY] [--aux] [--config-check]\n"
     "  独立计费报表：读 better-pricing.yaml 价目表 × state.db 实际用量，现算现出。\n"
+    "  全程只读：不联网、不写库、不触发任何真实计费；native_report=raw 不再回报。\n"
     "  --days N        只看最近 N 天（默认全部时间）\n"
     "  --provider -p   按 billing_provider 子串过滤（如 dashscope）\n"
     "  --aux           包含辅助模型调用（压缩/vision 等）\n"
@@ -337,8 +376,9 @@ def build_report(raw_args: str = "") -> str:
 
     cfg = load_config()
     if cfg is None:
-        return ("better-pricing: 未找到 better-pricing.yaml"
-                "（$BETTER_PRICING_CONFIG → $HERMES_HOME/ → 插件目录）")
+        return ("better-pricing: 未找到或无法解析 better-pricing.yaml"
+                "（$BETTER_PRICING_CONFIG → $HERMES_HOME/ → 插件目录；顶层必须是 mapping，"
+                "解析失败见日志告警）")
     rows = [r for r in fetch_usage(days)
             if show_aux or (r["task"] or "main") == "main"]
     if provider_filter:
@@ -346,7 +386,7 @@ def build_report(raw_args: str = "") -> str:
     if not rows:
         return "better-pricing: 窗口内没有匹配的用量记录（--days N 调窗口，--aux 含辅助调用）"
 
-    report_mode = str(cfg.get("native_report") or "USD").lower()
+    report_mode = _report_mode(cfg)
     window = "全部时间" if days <= 0 else "最近 {} 天".format(
         int(days) if days == int(days) else days)
 
@@ -376,29 +416,29 @@ def build_report(raw_args: str = "") -> str:
             cost_cell = "无价目"
         else:
             entry, price = hit["entry"], hit["price"]
-            calc = (entry.get("calculates") or "token").lower()
+            calc = _calculate_mode(entry)
             currency = str(entry.get("currency") or "?")
-            mult = _as_float(entry.get("multiply"))
+            mult = _as_rate(entry.get("multiply"))
             native = native_cost(entry, price, a)
             # 自有界面：永远按配置币种显示；USD 换算只发生在向 Hermes 报账时
-            if calc != "free" and price is None:
-                # 双保险（find_entry 已不再返回这种组合）：缺该模型价 = 无价目，
-                # 不许落进 0 元分支被算成“有价”（N26）。
+            if native is None:
+                # 双保险：坏价/溢出在上游已按未命中拦截，这里兜住手改 dict 的调用方。
                 unpriced += 1
                 cost_cell = "无价目"
             elif calc == "free":
                 priced += 1
                 cost_cell = "free"
-            elif mult <= 0:
-                priced += 1
-                iso_rows.append("{}/{} ≈ {} {}".format(
-                    prov, model, _fmt_money(native), currency))
-                cost_cell = "{} {} (独立)".format(_fmt_money(native), currency)
             else:
+                usd = _usd_equivalent(native, mult)
                 priced += 1
-                currency_subtotals[currency] = currency_subtotals.get(currency, 0.0) + native
-                usd_equiv += native / mult
-                cost_cell = "{} {}".format(_fmt_money(native), currency)
+                if usd is None:
+                    iso_rows.append("{}/{} ≈ {} {}".format(
+                        prov, model, _fmt_money(native), currency))
+                    cost_cell = "{} {} (独立)".format(_fmt_money(native), currency)
+                else:
+                    currency_subtotals[currency] = currency_subtotals.get(currency, 0.0) + native
+                    usd_equiv += usd
+                    cost_cell = "{} {}".format(_fmt_money(native), currency)
         lines.append("  {:<26} {:<24} {:>6} {:>8} {:>8} {:>12}  {:>16}".format(
             prov[:26], model[:24], "{:,}".format(a["api_call_count"]),
             _compact(a["input_tokens"]), _compact(a["output_tokens"]),
@@ -412,6 +452,8 @@ def build_report(raw_args: str = "") -> str:
         lines.append("美元等值（仅用于向 Hermes 报账）: USD {}".format(_fmt_money(usd_equiv)))
     for s in iso_rows:
         lines.append("独立体系不计入总额: " + s)
+    if report_mode == "raw":
+        lines.append("注意: " + _RAW_WARNING)
     lines.append("有价 {} · 无价目 {} · 行 {}".format(priced, unpriced, len(agg)))
     return "\n".join(lines)
 
@@ -433,17 +475,15 @@ def _pricing_from_config(model: str, provider: Optional[str], usage: Any) -> Opt
     cfg = load_config()
     if cfg is None:
         return None
-    mode = str(cfg.get("native_report") or "USD").lower()
-    if mode == "disable":
+    mode = _report_mode(cfg)
+    if mode in ("disable", "raw"):
+        # disable 与 raw 都不回报：raw 曾把原币数值写进 amount_usd 列，会误导下游
+        # 美元报表；保留该配置档位（报表照常按本币出账），仅停掉这条美元回报。
         return None
     hit = find_entry(cfg, provider or "", model)
     if hit is None:
         return None
     entry, price = hit["entry"], hit["price"]
-    calc = (entry.get("calculates") or "token").lower()
-    mult = _as_float(entry.get("multiply"))
-    if calc != "free" and (price is None or mult <= 0):
-        return None  # 缺模型价 / 独立体系：不回报，走原逻辑
     counts = {
         "api_call_count": getattr(usage, "request_count", 1),
         "input_tokens": getattr(usage, "input_tokens", 0),
@@ -452,14 +492,18 @@ def _pricing_from_config(model: str, provider: Optional[str], usage: Any) -> Opt
         "cache_write_tokens": getattr(usage, "cache_write_tokens", 0),
     }
     native = native_cost(entry, price, counts)
-    if calc == "free" or mode == "raw":
+    if native is None:
+        return None
+    if _calculate_mode(entry) == "free":
         amount = Decimal(str(native))
     else:
-        amount = Decimal(str(native / mult)) if mult > 0 else None
-    if amount is None:
-        return None
+        usd = _usd_equivalent(native, _as_rate(entry.get("multiply")))
+        if usd is None:
+            return None  # 缺汇率 / 独立体系 / 溢出：不回报，走原逻辑
+        amount = Decimal(repr(usd))
     from agent.usage_pricing import CostResult, format_cost_label
     currency = str(entry.get("currency") or "")
+    mult = entry.get("multiply")
     return CostResult(
         amount_usd=amount, status="estimated", source="user_override",
         label=format_cost_label(amount),
@@ -574,16 +618,17 @@ def _cli_handler(args) -> int:
             print("better-pricing: 未找到配置文件")
             return 1
         plist = cfg.get("price_list") or {}
+        plist = _as_mapping(plist)
         print("配置 OK: {}".format(path))
         issues = _cfg_cache.get("issues") or _validate_config(cfg)
         for msg in issues:
             print("  [告警] {}".format(msg))
         print("native_report={} · 提供商 {} 个:".format(cfg.get("native_report"), len(plist)))
         for key, entry in plist.items():
-            if isinstance(entry, dict):
+            if isinstance(entry, Mapping):
                 print("  {}: calculates={} currency={} multiply={} models={}".format(
                     key, entry.get("calculates"), entry.get("currency"),
-                    entry.get("multiply"), len(entry.get("models") or {})))
+                    entry.get("multiply"), len(_as_mapping(entry.get("models")))))
         return 0
     extra: List[str] = []
     if getattr(args, "days", 0):
