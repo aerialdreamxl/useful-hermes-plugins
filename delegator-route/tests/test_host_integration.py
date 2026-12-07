@@ -65,10 +65,10 @@ def isolated_suite():
     from agent.delegation_registry import get_active_provider
     from hermes_cli import plugins as pm
     from hermes_cli import runtime_provider as rp
-    from tools import delegate_tool as dt
-    from tools import delegate_tool_routes as dr
-    from tools.delegate_tool_continue import _durable_spec
-    from tools.delegate_tool_resumable import _spec, endpoint_identity
+    from agent.subagents import spawn as dt
+    from agent.subagents import routes as dr
+    from agent.subagents.continuation import _durable_spec
+    from agent.subagents.resumable import _spec, endpoint_identity
     from tools.registry import registry
 
     class Cases(unittest.TestCase):

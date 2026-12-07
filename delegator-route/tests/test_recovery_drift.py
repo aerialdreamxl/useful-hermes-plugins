@@ -74,9 +74,9 @@ def isolated_suite(mode):
     from persistence.conversation.messages import NewMessage
     from persistence.conversation.sessions import NewSession
     from persistence_assembly import open_persistence, profile_scope
-    from tools import delegate_tool as delegate, delegate_tool_config as config, delegate_tool_dispatch as dispatch
-    from tools import delegate_tool_resumable as durable
-    from tools.delegate_tool_routes import resolve_task_routes
+    from agent.subagents import spawn as delegate, config as config, batch as dispatch
+    from agent.subagents import resumable as durable
+    from agent.subagents.routes import resolve_task_routes
     import run_agent
 
     if hasattr(DelegationProvider, 'runtime_route_plan') != (mode != 'stock'):
@@ -240,14 +240,14 @@ def isolated_suite(mode):
             if mode == 'stock':
                 self.assertTrue(self.resume().get('dispatched'))
             else:
-                with patch('tools.delegate_tool_routes.resolve_task_routes', wraps=resolve_task_routes) as resolve:
+                with patch('agent.subagents.routes.resolve_task_routes', wraps=resolve_task_routes) as resolve:
                     self.assert_refused('legacy')
                 resolve.assert_not_called()
 
         def test_resolution_exception_releases_claim_without_leaking_details(self):
             self.spawn_record()
             # The route wrapper may fail outside its per-task handling (e.g. in scope loading).
-            with patch('tools.delegate_tool_routes.resolve_task_routes', side_effect=RuntimeError(API_KEY)):
+            with patch('agent.subagents.routes.resolve_task_routes', side_effect=RuntimeError(API_KEY)):
                 if mode == 'stock':
                     with self.assertRaises(RuntimeError):
                         self.resume()

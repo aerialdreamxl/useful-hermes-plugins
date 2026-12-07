@@ -117,7 +117,7 @@ def _tui_sessions():
 
 
 def _find_agents(session_id: str):
-    """Live agent objects serving *session_id* (desktop record / CLI ref)."""
+    """Live agent objects serving *session_id* (desktop record / CLI ref / gateway runner)."""
     target = _norm_key(session_id)
     if not target:
         return []
@@ -133,6 +133,31 @@ def _find_agents(session_id: str):
             keys = {_norm_key(record.get("session_key")), _norm_key(getattr(agent, "session_id", ""))}
             if target in keys:
                 agents.append(agent)
+    # authority/serve 路径：tui_gateway.server._sessions 不再被填充（会话动词归
+    # session authority），live agent 挂在 gateway runner 的 _running_agents /
+    # _agent_cache（按 route session_key 键控）。经 _gateway_runner_ref 取 runner，
+    # 用 _resident_agent_for 解析；同时扫两个表按 agent.session_id 匹配 target。
+    try:
+        from gateway.run import _gateway_runner_ref
+        runner = _gateway_runner_ref()
+        if runner is not None:
+            resident = getattr(runner, "_resident_agent_for", None)
+            if callable(resident):
+                a = resident(target)
+                if a is not None and a not in agents:
+                    agents.append(a)
+            for table in ("_running_agents", "_agent_cache"):
+                cache = getattr(runner, table, None)
+                if not isinstance(cache, dict):
+                    continue
+                for entry in list(cache.values()):
+                    a = entry[0] if isinstance(entry, (tuple, list)) and entry else entry
+                    if a is None or a in agents:
+                        continue
+                    if _norm_key(getattr(a, "session_id", "")) == target:
+                        agents.append(a)
+    except Exception:
+        pass
     try:
         ctx = _ctx_ref[0]
         cli = getattr(getattr(ctx, "_manager", None), "_cli_ref", None) if ctx is not None else None

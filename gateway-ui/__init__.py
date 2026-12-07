@@ -16,6 +16,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import json
+import logging
 import os
 import secrets
 import sys
@@ -35,6 +36,10 @@ WORKER_PATH = _PLUGIN_DIR / "worker" / "main.py"
 BUS_DIR_NAME = os.path.join("cache", "gateway-ui")
 
 _CTX = None
+# 宿主 PluginContext 无 logger 属性（plugins_context.py 用模块级 _facade().logger，
+# 从不给实例注入）；ctx.logger 恒 AttributeError 被 suppress 吞掉 → 日志全灭。
+# 改用插件自己的模块级 logger，Bus/Supervisor/BalanceWatcher 同源。
+_LOG = logging.getLogger("hermes_cli.plugins.gateway-ui")
 _Q: "Queue[tuple]" = Queue(maxsize=4096)
 _SEQ = 0
 _SM = StateMachine()
@@ -82,8 +87,7 @@ def _version_fallback() -> str:
 
 def _log(msg: str) -> None:
     with contextlib.suppress(Exception):
-        if _CTX is not None:
-            _CTX.logger.info("gateway-ui: %s", msg)
+        _LOG.info("gateway-ui: %s", msg)
 
 
 def _vlog(msg: str) -> None:
@@ -152,10 +156,14 @@ def _clip(v, n=48):
 
 
 def _on_inbound(*, event=None, **kw):
+    # 宿主 MessageEvent 无顶层 platform/session_key/chat_id；平台枚举与 chat_id
+    # 都在 event.source 上（gateway/session.py SessionSource）。
     src = getattr(event, "source", None)
-    plat = getattr(src, "value", None) if src is not None else None
-    _put("inbound", platform=_clip(plat or getattr(event, "platform", ""), 24),
-         session_key=_clip(getattr(event, "session_key", "") or getattr(event, "chat_id", "")))
+    plat_enum = getattr(src, "platform", None) if src is not None else None
+    plat = getattr(plat_enum, "value", None) or (str(plat_enum) if plat_enum else "")
+    chat_id = getattr(src, "chat_id", "") if src is not None else ""
+    _put("inbound", platform=_clip(plat, 24),
+         session_key=_clip(chat_id))
 
 
 def _resolve_baseline_endpoint():
@@ -204,7 +212,11 @@ def _on_pre_tool(*, tool_name="", session_id="", **kw):
         _put("await_input", source="clarify", session_key=_clip(session_id))
 
 
-def _on_api_error(*, provider="", model="", status_code=None, error_type="", session_id="", **kw):
+def _on_api_error(*, provider="", model="", status_code=None, error_type="", session_id="", error=None, **kw):
+    # 宿主 api_request_error 发 error={'type':...,'message':...} 嵌套 dict，
+    # 无顶层 error_type kwarg（agent/api_request_hooks.py:196）。
+    if not error_type and isinstance(error, dict):
+        error_type = error.get("type", "")
     _put("error", provider=_clip(provider, 40), model=_clip(model, 40),
          session_key=_clip(session_id), tool=_clip(error_type, 24), ok=False,
          status=_clip(status_code, 8))
@@ -290,7 +302,7 @@ def _consumer(stop=None) -> None:
     global _SEQ, _BUS
     stop = stop if stop is not None else _STOP
     try:
-        _BUS = Bus(_home() / BUS_DIR_NAME, logger=getattr(_CTX, "logger", None))
+        _BUS = Bus(_home() / BUS_DIR_NAME, logger=_LOG)
     except Exception as exc:
         _log(f"bus dir failed, consumer dead: {exc}")
         return
@@ -602,7 +614,7 @@ def register(ctx) -> None:
     global _CTX, _SUP, _STOP, _GEN_STOP
     if not _is_gateway_host():
         with contextlib.suppress(Exception):
-            ctx.logger.info(
+            _LOG.info(
                 "gateway-ui: loaded in a non-gateway process (%s); "
                 "plugin stays inert here (bus/tray/hooks are gateway-run only)",
                 " ".join(str(a) for a in sys.argv[1:])[:100])
@@ -644,7 +656,7 @@ def register(ctx) -> None:
     # transport: gateway-ui 才激活；注册本身零副作用）。present 跑宿主 daemon 线程。
     # 旧宿主无此 API → 静默降级（审批仍走内置面）。
     approval_host.init(_home() / BUS_DIR_NAME, stop_event=_STOP,
-                       logger=getattr(ctx, "logger", None),
+                       logger=_LOG,
                        cfg_fn=lambda: cfgmod.read_approval_explicit(ctx))
     try:
         ctx.register_approval_transport("gateway-ui", approval_host.present)
@@ -658,7 +670,7 @@ def register(ctx) -> None:
         index_url_fn=lambda: _s("package_index_url"),
         approval_meta_fn=approval_host.worker_meta,
         approval_handshake_fn=approval_host.worker_handshake,
-        logger=getattr(ctx, "logger", None), vlog=_vlog, stop_event=_STOP)
+        logger=_LOG, vlog=_vlog, stop_event=_STOP)
     threading.Thread(target=_consumer, args=(_STOP,), name="gui-bus", daemon=True).start()
     threading.Thread(target=_update_checker, args=(_STOP,), name="gui-update", daemon=True).start()
     threading.Thread(target=_settings_watcher, args=(_STOP,), name="gui-settings", daemon=True).start()
@@ -672,7 +684,7 @@ def register(ctx) -> None:
             providers_dir=str(_home() / "balance-providers"),
             get_cfg=lambda: cfgmod.read_balance_explicit(_CTX),
             python_exe=sys.executable,
-            logger=getattr(ctx, "logger", None))
+            logger=_LOG)
         threading.Thread(target=_BAL.run, args=(_STOP,),
                          name="gui-balance", daemon=True).start()
     except Exception as exc:

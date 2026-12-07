@@ -31,8 +31,8 @@ logger = logging.getLogger("plugin.hermes-dsh-simulator")
 
 PREFIX = "[DSHSIM]"
 
-# Fallback SessionDB instance (constructed lazily, once per process).
-_db_ref = [None]
+# Fallback persistence handle (constructed lazily, once per process).
+_db_ref: list = [None]
 
 
 def _fallback_db():
@@ -42,9 +42,18 @@ def _fallback_db():
         from pathlib import Path
 
         from hermes_constants import get_hermes_home  # type: ignore
-        from hermes_state import SessionDB  # type: ignore
 
-        _db_ref[0] = SessionDB(Path(get_hermes_home()) / "state.db")
+        # 存储接口化后的正路：open_persistence 拿 Persistence 句柄（.sessions
+        # 读写标题）。hermes_state.SessionDB 是 v0.27.0 将移除的兼容层，且缺
+        # get_session_title，只作最后兜底。
+        try:
+            from persistence_assembly import open_persistence, profile_scope  # type: ignore
+
+            _db_ref[0] = open_persistence(profile_scope())
+        except Exception:
+            from hermes_state import SessionDB  # type: ignore
+
+            _db_ref[0] = SessionDB(Path(get_hermes_home()) / "state.db")
     except Exception as exc:
         logger.debug("dshsim label: no fallback session db (%s)", exc)
         return None
@@ -65,6 +74,12 @@ def _db_for(session_key: str):
 
 def _read_title(db, session_key: str):
     try:
+        # 宿主存储接口化后 agent._session_db 是 Persistence 句柄：标题走
+        # .sessions.get_title（persistence/conversation/sessions.py）。旧
+        # SessionDB 的 get_session_title 已不存在，保留为兜底分支。
+        sessions = getattr(db, "sessions", None)
+        if sessions is not None and hasattr(sessions, "get_title"):
+            return sessions.get_title(session_key)
         return db.get_session_title(session_key)
     except Exception:
         return None
@@ -72,7 +87,10 @@ def _read_title(db, session_key: str):
 
 def _max_title_len(db) -> int:
     try:
-        return int(getattr(db, "MAX_TITLE_LENGTH", 100) or 100)
+        val = getattr(db, "MAX_TITLE_LENGTH", None)
+        if val is None:
+            from persistence.conversation.sessions import MAX_TITLE_LENGTH as val
+        return int(val or 100)
     except Exception:
         return 100
 
@@ -80,6 +98,9 @@ def _max_title_len(db) -> int:
 def _apply(db, session_key: str, title: str) -> bool:
     """Write a title with the host's manual (user-authority) writer."""
     try:
+        sessions = getattr(db, "sessions", None)
+        if sessions is not None and hasattr(sessions, "set_title"):
+            return bool(sessions.set_title(session_key, title))
         return bool(db.set_session_title(session_key, title))
     except ValueError as exc:
         # Provenance/uniqeness/validation refusal — never break the turn over it.

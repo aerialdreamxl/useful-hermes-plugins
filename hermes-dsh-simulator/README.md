@@ -1,5 +1,7 @@
 # hermes-dsh-simulator
 
+> **⚠️ 暂时弃坑（主人 2026-12-05 裁定）**：本插件暂停维护。2026-12-05 兼容性审计已修复四条宿主更新断链（live agent 查找走 gateway runner、命令/middleware 会话身份 alias 互通、读分页解析 hint 的 `Use offset=N`、标题改走 Persistence `.sessions` 接口），114 项测试全绿；但**工具注入仍被宿主 capability 闸拦截**（`tools.override` 对 custom 插件默认 `decision=deny`，须在 config 显式授予 `granted_capabilities`，属主人亲手的高风险配置改动）。在授权落地前，`/dshsim minimal` 的工具面注入无法生效。代码与修复保留在盘，待主人决定恢复时再续。审计详见 `Wiki/raw/investigations/2026-12-05-custom-plugins-v0.23.6-compat-audit.md`。
+
 DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 
 在一个还没有消息的新会话里执行 `/dshsim minimal`（兼容别名 `simple`），该会话的**模型视角**立即与 DSH 极简模式 1:1 对齐——system prompt 与工具 schema 逐字取自 DSH 源码快照——背后**静默转发**到 Hermes 的 `terminal` / `str_replace_editor` 对应工具。默认状态下插件对会话零介入。

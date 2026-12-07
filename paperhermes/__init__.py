@@ -987,15 +987,20 @@ def _live_tool_originals() -> dict:
     不依赖上一次会话有没有收割过文件。"""
     out: dict = {}
     try:
-        import model_tools
+        # 2026-12-05：优先新家 tools.schemas（宿主声明 model_tools 兼容层 v0.27.0 移除）；
+        # 旧宿主无 tools.schemas 时回落 model_tools。两路签名一致。
+        try:
+            from tools import schemas as _tool_schemas
+        except Exception:
+            import model_tools as _tool_schemas
         # 默认工具面只是「当前平台默认选中的一小撮」（实测 CLI 进程仅 12 个），
         # 会漏掉桌面会话里的插件工具。要的是全目录：把所有已知 toolset 打开、
         # 且跳过 tool_search 折叠，才能覆盖任意会话可能发出去的每个工具。
         try:
-            avail = list(model_tools.get_available_toolsets() or {})
+            avail = list(_tool_schemas.get_available_toolsets() or {})
         except Exception:
             avail = []
-        defs = model_tools.get_tool_definitions(enabled_toolsets=avail or None,
+        defs = _tool_schemas.get_tool_definitions(enabled_toolsets=avail or None,
                                                 quiet_mode=True,
                                                 skip_tool_search_assembly=True)
     except Exception as exc:

@@ -341,6 +341,15 @@ def _kick_tui(srv, key: str, note: str) -> bool:
 
     def _run() -> None:
         rid = f"__hold_resume__{int(time.time() * 1000)}"
+        claim = None
+        # 对齐宿主 session_auto_continue kickoff（v0.23.6）：Stop 取消闸 +
+        # _notif_turn_claim 认领协议 + retirement 追踪。旧写法缺这三样：
+        # ①用户 Stop 后仍合成续跑轮；②失败路径裸清 running 可砸并发用户轮；
+        # kick 线程不被 backend retirement 追踪。
+        try:
+            from tui_gateway.session_notifications import _notif_release_claim
+        except Exception:  # noqa: BLE001
+            _notif_release_claim = None
         try:
             try:
                 srv._start_agent_build(sid, session)
@@ -351,23 +360,44 @@ def _kick_tui(srv, key: str, note: str) -> bool:
                 _flag_resume_note(key, note)
                 return
             with session["history_lock"]:
-                if session.get("running") or session.get("_finalized"):
+                if (session.get("running") or session.get("_turn_cancel_requested")
+                        or session.get("_finalized")):
                     _flag_resume_note(key, note)
                     return
                 session["running"] = True
+                session["_notif_turn_claim"] = claim = object()
                 session["last_active"] = time.time()
             slot = getattr(srv, "_ensure_active_session_slot", None)
             if callable(slot) and slot(sid, session) is not None:
-                with session["history_lock"]:
-                    session["running"] = False
+                if _notif_release_claim is not None:
+                    _notif_release_claim(session, claim)
+                else:
+                    with session["history_lock"]:
+                        if session.get("_notif_turn_claim") is claim:
+                            session["running"] = False
+                            session.pop("_notif_turn_claim", None)
                 _flag_resume_note(key, note)
                 return
             srv._run_prompt_submit(rid, sid, session, note, display_kind="auto_continue")
         except Exception as exc:  # noqa: BLE001
             logger.warning("%s: tui kick failed: %s", PLUGIN_ID, exc)
+            if _notif_release_claim is not None:
+                _notif_release_claim(session, claim)
+            elif claim is not None:
+                with session["history_lock"]:
+                    if session.get("_notif_turn_claim") is claim:
+                        session["running"] = False
+                        session.pop("_notif_turn_claim", None)
             _flag_resume_note(key, note)
 
-    threading.Thread(target=_run, name="session-hold-resume", daemon=True).start()
+    # retirement 追踪：宿主 _start_session_work 先 acquire 再 spawn，worker  unwind
+    # 后 release；热重载/退役期不漏。旧宿主无此接缝时回落裸线程。
+    starter = getattr(srv, "_start_session_work", None)
+    if callable(starter):
+        if starter(_run, name="session-hold-resume", session=session) is None:
+            return False
+    else:
+        threading.Thread(target=_run, name="session-hold-resume", daemon=True).start()
     return True
 
 

@@ -87,6 +87,10 @@ class Supervisor:
         self.approval_handshake_fn = approval_handshake_fn or (lambda: "")
         self.worker = None
         self.spawn_token = None
+        # 审批 IPC 端点/握手每轮 register 换新；活 worker 只在 spawn 时读一次
+        # meta/stdin。记录 spawn 时的端点+token，step() 发现漂移即杀 worker 触发
+        # 重拉（重拉重读 meta+stdin 新 token），否则热重载后弹窗决定永久送不达。
+        self._spawn_approval_sig = None
         self.fails = 0
         self.spawned_at = 0.0
         self._retry_at = 0.0
@@ -131,6 +135,16 @@ class Supervisor:
         return Path(found)
 
     # ------------------------------------------------------------ meta ----
+    def _approval_sig(self):
+        """当前审批 IPC 端点+握手 token 的指纹（漂移检测用）。"""
+        try:
+            block = self.approval_meta_fn() or {}
+            ep = str(block.get("approval_endpoint") or "")
+            tok = str(self.approval_handshake_fn() or "")
+            return (ep, tok)
+        except Exception:
+            return None
+
     def _write_meta(self) -> Path:
         import sys
         self.bus_dir.mkdir(parents=True, exist_ok=True)
@@ -251,6 +265,16 @@ class Supervisor:
                 self._kill_worker()
                 self._record_failure(now, f"worker pid={pid} exited rc={rc}")
                 return
+            # 审批端点/握手漂移检测：宿主热重载换了 IPC endpoint/token，活 worker
+            # 仍持旧值（spawn 时一次性读），弹窗决定送不达。杀掉触发重拉重读。
+            sig = self._approval_sig()
+            if self._spawn_approval_sig is not None and sig != self._spawn_approval_sig:
+                pid = self.worker.pid
+                self._kill_worker()
+                self._spawn_approval_sig = None
+                self._log(f"approval IPC endpoint/token changed -> worker pid={pid} recycled")
+                self.vlog(f"supervisor: approval drift, worker {pid} recycled")
+                return
             elif self._heartbeat_ok(now):
                 if self.fails:
                     self._log(f"worker healthy after {self.fails} failures, counter reset")
@@ -276,6 +300,7 @@ class Supervisor:
             meta_path = self._write_meta()
             self.worker = self.spawn_fn(pyexe, meta_path)
             self.spawned_at = now
+            self._spawn_approval_sig = self._approval_sig()
             self._log(f"worker spawned pid={self.worker.pid} token={self.spawn_token[:8]}")
             self.vlog(f"spawn worker pid={self.worker.pid}")
         except Exception as exc:

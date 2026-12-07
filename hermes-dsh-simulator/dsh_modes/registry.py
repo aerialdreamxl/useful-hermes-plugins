@@ -10,9 +10,14 @@ re-asserts both the mode and the ``[DSHSIM]`` label per request — a backend
 restart no longer drops take-overs. ``/dshsim optout`` remains available at
 all times regardless.
 
-Modes are keyed by the same ``session_key`` that the llm_request middleware
-receives as ``session_id`` (desktop: the live session record's
-``session_key``; CLI: the CLI session id).
+Modes are keyed by the session's ``session_id`` — the SAME identity the
+llm_request middleware and pre_tool_call guard receive (``agent.session_id``).
+The ``/dshsim`` command opts into the host-fed ``session_id`` kwarg
+(``plugin_command_dispatch.invoke_plugin_command``); the legacy route-key
+ladder (``sessions.resolve_session``) is only a fallback for surfaces that
+feed no ``session_id``. Keying by the route key (``agent:...:dm:...``) while
+the middleware reads ``agent.session_id`` (``local-<sha256>``) never matched
+under the authority architecture — both sides must use ``session_id``.
 """
 
 from __future__ import annotations
@@ -24,26 +29,55 @@ MODE_MINIMAL = "minimal"
 _lock = threading.RLock()
 _modes: dict = {}
 _turn_seen: set = set()
+# route-key -> session_id alias, so a legacy/hydrate record keyed by the route
+# key still resolves to the mode the middleware looks up by session_id.
+_aliases: dict = {}
 
 
-def set_mode(session_key: str, mode: str) -> None:
+def set_mode(session_key: str, mode: str, *, alias: str = "") -> None:
     if not session_key:
         return
     with _lock:
         _modes[session_key] = mode
+        if alias and alias != session_key:
+            _aliases[alias] = session_key
 
 
 def clear_mode(session_key: str) -> bool:
-    """Returns True when a mode was previously set for this session."""
+    """Returns True when a mode was previously set for this session.
+
+    Clears the key, every alias pointing at it, and the reverse-alias targets
+    (the command registers both identities mutually, so clearing one must drop
+    the other too — otherwise get_mode still resolves through the surviving alias).
+    """
     with _lock:
-        return _modes.pop(session_key, None) is not None
+        targets = {session_key}
+        for a, t in list(_aliases.items()):
+            if a == session_key:
+                targets.add(t)
+            if t == session_key:
+                targets.add(a)
+        hit = False
+        for t in targets:
+            if _modes.pop(t, None) is not None:
+                hit = True
+        for a, t in list(_aliases.items()):
+            if a in targets or t in targets:
+                _aliases.pop(a, None)
+                hit = True
+        return hit
 
 
 def get_mode(session_key: str):
     if not session_key:
         return None
     with _lock:
-        return _modes.get(session_key)
+        mode = _modes.get(session_key)
+        if mode is None:
+            target = _aliases.get(session_key)
+            if target:
+                mode = _modes.get(target)
+        return mode
 
 
 def mark_turn_seen(session_key: str) -> None:

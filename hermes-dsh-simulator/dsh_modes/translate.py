@@ -81,6 +81,7 @@ _READ_PAGE_LIMIT = 2000  # Hermes DEFAULT_READ_LIMIT
 _MAX_READ_PAGES = 200    # defensive: 200 x 2000 lines before we call a read inexact
 _GUTTER_RE = re.compile(r"^\d+\|")      # host pages render "<n>|content"
 _CLAMP_MARKER = "... [truncated]"       # host clamps an over-long line with this
+_HINT_OFFSET_RE = re.compile(r"Use offset=(\d+)")  # 宿主行分页续读坐标（hint 文本，非 next_offset 字段）
 _UNKNOWN_BINARY_RE = re.compile(r"binary file \(unknown binary", re.IGNORECASE)
 _MOJIBAKE = "\ufffd"
 _page_cycle = [0]       # rotates the internal page size (see _next_page_limit)
@@ -207,6 +208,19 @@ def _host_read_all(path: str, fwd: Forwarders, kw: dict, internal: bool = False)
         except (TypeError, ValueError):
             next_offset = 0
         if next_offset <= offset:
+            # 宿主普通行分页不写 next_offset（只有字符预算截断才写，file_tools.py
+            # _apply_char_budget）；续读坐标在 hint 的 "Use offset=N" 里。解析它，
+            # 再按已读行数兜底推进，直到覆盖 total_lines——否则首页即停、静默截断。
+            hint = str(page.get("hint") or "")
+            m = _HINT_OFFSET_RE.search(hint)
+            if m:
+                next_offset = int(m.group(1))
+            elif page.get("truncated") and page_lines:
+                next_offset = offset + len(page_lines)
+        if next_offset <= offset:
+            finished = True
+            break
+        if isinstance(total_lines, int) and next_offset > total_lines:
             finished = True
             break
         offset = next_offset

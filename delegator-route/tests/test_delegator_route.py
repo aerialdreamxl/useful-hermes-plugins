@@ -214,9 +214,9 @@ class RoleSelectorTests(RoleBackendFixture, unittest.TestCase):
 class PublishedRoleSchemaTests(RoleBackendFixture, unittest.TestCase):
     def tool_definition(self, provider):
         from unittest.mock import patch
-        from tools import delegate_tool_config, delegate_tool_routes
+        from agent.subagents import config as delegate_tool_config, routes as delegate_tool_routes
         from tools.registry import registry
-        import tools.delegate_tool  # register the actual delegate_task tool
+        import tools.delegate_task_tool  # register the actual delegate_task tool
 
         # Keep the real host schema builder and plugin methods; replace discovery/config only.
         with patch.object(delegate_tool_routes, '_active_provider', return_value=provider), patch.object(

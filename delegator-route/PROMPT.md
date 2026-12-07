@@ -414,3 +414,10 @@ plugins:
 - 根因：误读——`plugin_catalog.py` 的 `CatalogCapabilities.provides_middleware` 是插件市场目录条目的字段，不是本地 plugin.yaml 的键；`_KNOWN_MANIFEST_FIELDS`（plugins_manifest.py:32-39）无 provides_middleware/provides_commands；doctor 只对 hook/tool 两类对账（plugin_dev.py:482-491）；`register_middleware` 无 manifest 门槛（plugins_context.py:803）。
 - 对策：plugin.yaml 只补 `provides_tools`，不造键。
 - 验证：doctor 零 WARN 零 ERROR。
+
+### 2026-12-05 max_batch 核心管理器在 v0.23.6 仍未落地（现盘核对）
+
+- 现象：plugin.yaml/README 曾把 max_batch 强制执行表述为"核心 Gateway 额度管理器（阶段二）"，易被读成已存在或即将自动生效。
+- 根因：宿主 v0.23.6（HEAD a6d60eda2a）全仓 grep 无 `provider_limits`/`max_batch` 任何消费者；`agent/delegation_provider.py` 的 `DelegationProvider` 协议只有 `route_task`/`task_parameters`/`route_keys`/`settings`/`description` 等路由面，**无 limits/并发额度接口**。D10 核心管理器至今未实现，`provider_limits()` 是插件自造方法、宿主不调用。
+- 裁定（主人 2026-12-05 授权助理决定）：max_batch 维持**纯解析校验+供表**，不宣称强制限流；不在插件侧造独立包装工具强制（PROMPT §8 已排除：看不到全局执行）。要真正生效须核心侧实现 D10（宿主改动，另行报批）。文档措辞改为诚实标注"v0.23.6 宿主无此管理器，未实现"。
+- 验证：`git grep provider_limits/max_batch` 宿主零命中（除 mlops 技能文档的无关 max_batch_size）；插件 56 项测试仍全绿（校验逻辑不变）。

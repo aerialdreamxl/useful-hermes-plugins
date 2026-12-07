@@ -37,6 +37,8 @@ SECRET_EXCLUDES = [
     "/mcp-tokens/", "/vault/", "/pairing/",  # token/vault/配对凭据目录
     "/platforms/pairing/", "/whatsapp/session/", "/platforms/whatsapp/session/",
     "/matrix/store/", "/platforms/matrix/store/",
+    "/weixin/accounts/",                    # 微信 bot 凭据库（*.bot.json 含真 token，2026-12-05 现盘校准）
+    "*.bot.json", "*.bot.sync.json", "*.bot.context-tokens.json",  # 平台 bot 凭据/同步态（任意深度兜底）
     "credential*.json", "credential*.txt",  # 凭据文件
     "*.credentials.json", "*.token", "*.tokens", "*.cookie", "*.cookies",
     "*.session", "*.sessions", "*.session.json", "*.sessions.json",
@@ -64,6 +66,10 @@ DEFAULT_EXCLUDES = [
     # 运行时根级文件（锚定，避免误杀插件同名文件）
     "/gateway.pid", "/gateway.sock", "/gateway.lock", "/gateway-starts.log",
     "/gateway_state.json", "/processes.json",
+    # 2026-12-05 现盘校准：宿主新增运行时/账本文件（pid/绝对私径/聊天目录/日志盐，新机自长）
+    "/spawn-ledger.json", "/spawn-ledger.json.*", "/spawn-trees/",
+    "/gateway-connections.json", "/channel_directory.json",
+    "/log_hash_salt", "/install_id", "/bot_relay/", "/desktop-plugins/",
     "/.restart_pending.json", "/.restart_last_processed.json",
     "/.update_check", "/.update_exit_code", "/.skip_upstream_prompt",
     "/.skills_prompt_snapshot.json", "/.hermes_history",
@@ -189,7 +195,7 @@ def _is_link_or_junction(path: Path) -> bool:
 # 黑名单语义的另一面：没点名的都进包。memories/MEMORY.md、memories/USER.md
 # 这类 Markdown 记忆和 environments/ 不在默认排除内（只有 *.db 记忆库被杀）。
 # 预演/打包时把这些具体列出来给人过目——告警不改行为，只让人看见。
-SENSITIVE_DIRS = ("memories/", "environments/")
+SENSITIVE_DIRS = ("memories/", "environments/", "weixin/accounts/")
 # 单词边界匹配，避免 keyboard/monkey 这类假阳性；这是告警清单，不是排除规则。
 SENSITIVE_WORD_RE = re.compile(
     r"(^|[^a-z0-9])(key|keys|token|tokens|secret|secrets|password|passwd|credential|credentials|apikey|api_key)([^a-z0-9]|$)")

@@ -185,6 +185,17 @@ def _report_rows(con: sqlite3.Connection, names: dict[str, str]) -> dict[str, An
     ).fetchall()
 
     # Attribute to the session start day; use the message's own local hour.
+    # 口径：只数模型可见的对话行（user/assistant/tool 且 active=1），排除宿主内部
+    # 通知行（session_meta/model_switch/steer/failed_turn 等 display_kind）与
+    # compacted/rewound 存储行——否则热力图随宿主新增通知类型漂移（约 0.4%+ 虚高）。
+    # 旧 schema 缺 role/active 列时退回全量计数（不炸报告）。
+    msg_cols = {r[1] for r in con.execute("PRAGMA table_info(messages)")}
+    vis = []
+    if "role" in msg_cols:
+        vis.append("m.role IN ('user', 'assistant', 'tool')")
+    if "active" in msg_cols:
+        vis.append("COALESCE(m.active, 1) = 1")
+    vis_sql = (" AND " + " AND ".join(vis)) if vis else ""
     message_rows = con.execute(
         f"""
         SELECT date(s.started_at, 'unixepoch', '{_TZ}') AS day,
@@ -194,6 +205,7 @@ def _report_rows(con: sqlite3.Connection, names: dict[str, str]) -> dict[str, An
         JOIN sessions s ON s.id = m.session_id
         WHERE date(s.started_at, 'unixepoch', '{_TZ}') IS NOT NULL
           AND strftime('%H', m.timestamp, 'unixepoch', '{_TZ}') IS NOT NULL
+          {vis_sql}
         GROUP BY day, hour
         """
     ).fetchall()

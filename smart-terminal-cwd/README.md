@@ -107,13 +107,14 @@ key = `<prefix>/<dir名>`，如 `custom-plugins/smart-terminal-cwd`）。`ctx.ge
 （2026-09-29 实测：钉值丢失，终端回退到家目录）。`_read_settings()` 的阶梯修复：
 官方通道落空 → 用 `ctx.manifest.name`（裸名，位置无关）从 `load_config_readonly()`
 补查 entries；两路都空才是真没配置。config.yaml 无需任何改动，插件放哪都行。
-`tests/test_bare_name_fallback.py` 用真实 config 验证 4 场景（前缀键兜底 /
-扁平键直通 / 未配置 fail-open / 完整钩子钉值）。
+`tests/test_bare_name_fallback.py`（曾以真实 config 验证 4 场景：前缀键兜底 /
+扁平键直通 / 未配置 fail-open / 完整钩子钉值）**已失散**，现盘 tests/ 仅存
+test_explicit_cd.py；bare-name 兜底逻辑仍在 `_read_settings()`，回归覆盖待补。
 
 ## 测试
 
-`tests/test_drift_note.py`（同 venv 直接跑）：8 项断言覆盖漂移检测、节奏去重、
-压缩重发、钉值变更重发、路径分隔符等价、未接管会话静默。
+`tests/test_drift_note.py`（曾覆盖漂移检测、节奏去重、压缩重发、钉值变更重发、
+路径分隔符等价、未接管会话静默 8 项）**已失散**，待补。
 旧 `../stc_test.py`（表面判据/双键钉住/守卫重断言等 15 项）已失散，如找回请放
 `tests/` 下。
 `tests/test_explicit_cd.py`（v1.3.0 审计回归，stdlib unittest，无需 pytest）：

@@ -102,7 +102,7 @@ plugins:
 
 - 语义：正整数=该供应商在当前运行 Gateway 中活跃智能体（正在运行的会话+正在运行的子代理，空闲会话不计）的上限；`0` 或未配置=不加供应商级限制（全局 `delegation.max_concurrent_children` 仍生效）。小数、负数、布尔、字符串、多余字段一律配置错误。
 - 非法条目：插件按规范供应商 ID 校验，别名、大小写及首尾空格不会绕过；同一供应商写了多个设置键时报错。非法 `max_batch` 的报错不回显字段原值。顶层 `providers: null` 会保留原值并拒绝显式路由；省略 `providers` 才补 `{}`。默认路由的额度校验留给第二期。
-- **重要**：额度强制执行需要 Hermes 核心的 Gateway 级管理器（PROMPT D10，并发分期）；插件只解析、校验并暴露 `provider_limits()` 供表，当前未实现强制限流。
+- **重要**：额度强制执行需要 Hermes 核心的 Gateway 级管理器（PROMPT D10，并发分期）；插件只解析、校验并暴露 `provider_limits()` 供表，当前未实现强制限流。**2026-12-05 现盘核对（v0.23.6）**：宿主全仓无 `provider_limits`/`max_batch` 消费者，`DelegationProvider` 协议（`agent/delegation_provider.py`）只有 `route_task`/`task_parameters`/`route_keys` 等路由面、无 limits 接口——核心管理器至今未落地。故 `max_batch` 现阶段是**纯校验+供表**，配置了也不会真正限流；要生效须核心侧实现 D10（属宿主改动，需另行报批），插件侧无法独立强制（独立包装工具看不到全局执行，PROMPT §8 已排除）。
 
 ## 启用（实验版，建议先在隔离 profile 试用）
 
