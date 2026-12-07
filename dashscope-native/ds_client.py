@@ -45,6 +45,21 @@ _OPENAI_ONLY_KEYS = frozenset({
 })
 
 
+def _is_json_scalar(value: Any) -> bool:
+    """True when *value* is a JSON-serializable scalar/container (no objects/callables).
+
+    原生 parameters= 只收线上可序列化的值；宿主内部构建键（ProviderProfile 对象、
+    绑定方法等）不可序列化，必须在进 parameters 前拦掉。递归校验容器元素。
+    """
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return True
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _is_json_scalar(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_is_json_scalar(v) for v in value)
+    return False
+
+
 # ------------------------------------------------- 上游错误体净化（F21）
 # 上游 HTTP 错误体是第三方输入：逐字拼进异常会顺着 工具输出 → 模型上下文 变成
 # 二次注入面（模板标记/伪指令）。统一先净化再拼，状态码与错误类型一律保留。
@@ -348,8 +363,13 @@ class DashScopeNativeClient:
                 continue
             if key in _SDK_NAMED_ARGS:
                 call[key] = value
-            else:
+            elif _is_json_scalar(value):
                 parameters[key] = value  # native full-parameter escape hatch
+            else:
+                # 宿主内部构建键（provider_profile 对象 / max_tokens_param_fn 绑定方法
+                # 等）若漏到此处，绝不进原生 parameters=（不可序列化 → SDK TypeError /
+                # 网关 400）。只收 JSON 标量/容器，对象与可调用值一律丢弃。
+                logger.debug("dashscope-native: dropped non-JSON kwarg %r (%s)", key, type(value).__name__)
         if parameters:
             call["parameters"] = parameters
         return call

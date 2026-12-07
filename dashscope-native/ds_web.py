@@ -93,7 +93,7 @@ class DashScopeWebSearchProvider(WebSearchProvider):
 
     @property
     def name(self) -> str:
-        return "dashscope"
+        return "dashscope"  # 2026-12-06 局部回滚：aliyun-maas-models 改名仅限 LLM profile/api_mode
 
     @property
     def display_name(self) -> str:

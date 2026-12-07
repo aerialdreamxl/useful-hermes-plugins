@@ -267,7 +267,7 @@ class BailianImageGenProvider(ImageGenProvider):
 
     @property
     def name(self) -> str:
-        # v0.5 命名统一：按量 dashscope / TP dashscope-tp（原 t2i-bailian 作废）
+        # 2026-12-06 局部回滚：aliyun-maas-models 改名仅限 LLM profile/api_mode
         return ("dashscope-tp" if self._tp else "dashscope")
 
     @property

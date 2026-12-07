@@ -46,7 +46,7 @@ from . import ds_settings
 
 logger = logging.getLogger("hermes.dashscope_native.voice_tp")
 
-PROVIDER_NAME = "dashscope-tp"
+PROVIDER_NAME = "dashscope-tp"  # 2026-12-06 局部回滚：aliyun-maas-models 改名仅限 LLM profile/api_mode
 
 # Documented constants (speech-synthesis / speech-recognition best-practices).
 DEFAULT_HOST = "https://token-plan.cn-beijing.maas.aliyuncs.com"  # v0.5: owner template host
@@ -339,7 +339,10 @@ def _resolve(
 # TTS
 # ---------------------------------------------------------------------------
 class TokenPlanTTS(TTSProvider):
-    name = PROVIDER_NAME
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
     display_name = "Qwen Token Plan (native)"
 
     def __init__(
@@ -486,7 +489,10 @@ class TokenPlanTTS(TTSProvider):
 # STT
 # ---------------------------------------------------------------------------
 class TokenPlanSTT(TranscriptionProvider):
-    name = PROVIDER_NAME
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
     display_name = "Qwen Token Plan (native)"
 
     def __init__(

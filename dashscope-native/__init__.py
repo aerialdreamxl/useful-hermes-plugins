@@ -2,7 +2,7 @@
 
 Merged from t2i-bailian (image) and web-dashscope (web MCP), per PROMPT.md
 v0.5 (owner's exp.yaml settings tree). Zero core patches. Planes:
-  chat  : register_transport("dashscope") + ProviderProfile.create_client()
+  chat  : register_transport("aliyun-maas-models") + ProviderProfile.create_client()
           (S0 v3 anti-shell seam — official dashscope SDK Client body)
   voice : metered SDK lane (provider "dashscope") + Token Plan REST lane
           (provider "dashscope-tp"), tp_ prefixed per-lane param overrides
@@ -36,7 +36,7 @@ def register(ctx) -> None:
 
             ds_transport.register()
             ds_profile.register()
-            logger.info("%s: chat plane registered (api_mode/profile 'dashscope')", PLUGIN_NAME)
+            logger.info("%s: chat plane registered (api_mode/profile 'aliyun-maas-models')", PLUGIN_NAME)
         except Exception:
             logger.warning("%s: chat plane registration failed (rest unaffected)",
                            PLUGIN_NAME, exc_info=True)

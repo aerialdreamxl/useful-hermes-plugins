@@ -6,11 +6,13 @@
 
 | 面 | provider 名 | 计费 | 接缝 |
 |---|---|---|---|
-| chat 原生线 | api_mode + profile 均为 `dashscope`（`dashscope://<region>[@<workspace>]` URL） | 按量 | `register_transport` + `ProviderProfile.create_client()`（官方 dashscope SDK Client 本体） |
+| chat 原生线 | api_mode + profile 均为 `aliyun-maas-models`（`dashscope://<region>[@<workspace>]` URL） | 按量 | `register_transport` + `ProviderProfile.create_client()`（官方 dashscope SDK Client 本体） |
 | 语音 TTS/ASR 按量 | `dashscope` | 按量 | 官方 SDK `client.audio.*` |
 | 语音 TTS/ASR Token Plan | `dashscope-tp` | Token Plan | 官方 best-practices REST（httpx） |
 | 文生图 按量 / TP | `dashscope` / `dashscope-tp` | 各自 | 标准库 urllib 直发 JSON |
 | 增强搜索/抓取 | `dashscope` | 按量 | 百炼 EnhancedSearch/WebFetch MCP（标准库） |
+
+> 2026-12-06 局部回滚：只有 chat 原生线的 api_mode/profile 使用 `aliyun-maas-models`；语音、文生图、Web 继续使用 `dashscope`/`dashscope-tp`。
 
 Token Plan × 原生 chat 上游未文档化，不做（O1）。web 无 TP 变体（TP 侧无文档化 MCP 端点）。
 
@@ -111,9 +113,19 @@ wan2.7 的异步提交+轮询通道本期未做（异步通道记为 v0.5.4 备�
 2. `image_gen.provider: t2i-bailian` → `dashscope`（或 `dashscope-tp`）。
 3. 本插件旧 settings 树（voice.base/voice.api_key_env/voice.token_plan.* 等）已作废，
    可整段删除让逐键自动补齐落新树。
-4. chat 名占 `dashscope` 会覆盖 bundled alibaba 的同名 alias：今后
-   `model.provider: dashscope` 解析到**原生线**（原 OpenAI-compatible）。这是命名统一
-   裁定的直接后果（PROMPT.md §6.4），本机 `custom:dashscope-token-plan` 路由不受影响。
+4. **2026-12-06 命名范围局部回滚（主人裁定）**：只有 LLM 原生线的 api_mode/profile
+   使用 `aliyun-maas-models`。宿主静态别名表 `providers.py` 把 `dashscope` 归入 alibaba 组，
+   `normalize_provider` 先查静态 ALIASES，因此 `model.provider: dashscope` 仍解析到
+   **alibaba compatible-mode**；`model.provider: aliyun-maas-models` 才命中原生 profile。
+   语音、文生图、Web 不受这项 LLM 改名影响，以下现有配置保持不动：
+   - `web.backend: dashscope`
+   - `tts.provider: dashscope-tp`
+   - `stt.provider: dashscope-tp`
+   - `image_gen.provider: dashscope-tp`（按量计费时可自行选 `dashscope`）
+   原生线亦可经 `custom_providers` 条目显式 `api_mode: aliyun-maas-models` +
+   `dashscope://<region>[@<workspace>]` base_url 进入（base_url 前缀匹配不依赖注册名）。
+   本机 `custom:dashscope-token-plan` 路由不受影响（那是 anthropic_messages 线，与本插件无关）。
+   SDK 包名 `dashscope`、URI scheme `dashscope://`、env 键 `DASHSCOPE_*` 均不变。
 
 ## 核心补丁（非插件文件，上游升级会冲掉需重放）
 

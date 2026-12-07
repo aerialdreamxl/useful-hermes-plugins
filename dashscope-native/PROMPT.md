@@ -1,5 +1,7 @@
 # dashscope-native — 需求书（合并重构版 v0.5 规划）
 
+> **⚠️ 2026-12-06 命名范围局部回滚（主人，最新裁定）**：`aliyun-maas-models` **只用于 LLM 原生线的 api_mode 与 profile**。voice/t2i 按量仍为 `dashscope`，voice/t2i TP 仍为 `dashscope-tp`，web 仍为 `dashscope`；`web.backend`/`tts.provider`/`stt.provider`/`image_gen.provider` 保持这些现名，不向 `aliyun-maas-models*` 迁移。2026-12-05 曾把让位改名误扩到所有功能面，本次撤回越界部分。SDK 包名 `dashscope`、URI scheme `dashscope://`、env 键 `DASHSCOPE_*` 始终不变。
+
 > 本文件是 dashscope-native 的权威需求书。代码注释引用的 S0 v3 / O1 / §10 / §11 / F19 / F20
 > 条款以本文件为准（历史裁定原样继承、标注于各节）。
 >
@@ -8,7 +10,7 @@
 > （Token Plan 变体），各功能块不再持独立凭证键；
 > ②每个功能块内 `enabled` = 启用按量变体、`enabled_tp` = 启用 Token Plan 变体，二者独立开关；
 > ③注册名统一：按量面一律 `dashscope`、TP 变体一律 `dashscope-tp`（原名 dashscope-native /
-> t2i-bailian / qwen_dashscope / 旧 aliases 全部作废）；chat 面 = api_mode 与 profile 双名 `dashscope`，
+> t2i-bailian / qwen_dashscope / 旧 aliases 全部作废）；chat 面 = api_mode 与 profile 双名 `aliyun-maas-models`，
 > profile 机制不可裁剪（S0 v3 反壳缝物化官方 SDK Client 本体、dashscope:// 前缀匹配均挂 profile）；
 > ④环境变量收敛为 `DASHSCOPE_API_KEY` 与 `DASHSCOPE_TOKEN_PLAN_API_KEY` 两个（.env 已在位，
 > 后者已实测为 sk-sp- 正主）。
@@ -21,7 +23,7 @@
 
 | 功能块 | enabled（按量） | enabled_tp（Token Plan） | 注册名 |
 |---|---|---|---|
-| `model_api_mode` chat 原生线 | ✅ | ❌ 不适用（O1 继承：TP×native chat 官方未文档化，不做） | api_mode 与 profile 双名 `dashscope` |
+| `model_api_mode` chat 原生线 | ✅ | ❌ 不适用（O1 继承：TP×native chat 官方未文档化，不做） | api_mode 与 profile 双名 `aliyun-maas-models` |
 | `voice.tts` | ✅ | ✅ | `dashscope` / `dashscope-tp` |
 | `voice.stt` | ✅ | ✅ | `dashscope` / `dashscope-tp` |
 | `t2i` | ✅ | ✅ | `dashscope` / `dashscope-tp` |
@@ -78,8 +80,8 @@ plugins:
 
 - 纯 dashscope API 形态：官方 SDK Client 本体（`create_client()` 反壳缝，主人裁定不得违反）；
   kwargs 转发 + `parameters=` 透传。
-- api_mode 与 profile 双名 `dashscope`（原 `qwen_dashscope` / `dashscope-native`；config 全文无
-  旧名引用，改名零迁移）。`_resolve_api_mode` 阶梯确认手写 `api_mode: dashscope` 即命中。
+- api_mode 与 profile 双名 `aliyun-maas-models`（原 `qwen_dashscope` / `dashscope-native`）。
+  `_resolve_api_mode` 阶梯确认手写 `api_mode: aliyun-maas-models` 即命中。
 - URI 语法（ds_uri.py）不变：`dashscope://<region>[@<workspace-id>]`。
 - 顶栏 `base_url` 即 chat 的缺省路由端点（v0.2 时代该值藏在 voice.base / provider 配置里，
   v0.5 提到顶层）。
@@ -167,13 +169,14 @@ plugins:
   `web_extract` 返回纯列表（包壳即 AttributeError）、F19 外部内容围栏。端点域名改从 §5.3 派生。
 
 ### 6.3 同名不同 registry
-`dashscope` 同时出现在 profile、TTS/transcription、image_gen、web_search 四个 registry，
-`dashscope-tp` 出现在 TTS/transcription 与 image_gen——各 registry 独立命名空间，**不算冲突，不许"修复"**。
+`dashscope` 同时出现在 TTS/transcription、image_gen、web_search 三个 registry，
+`dashscope-tp` 出现在 TTS/transcription 与 image_gen；LLM profile 则使用独立的
+`aliyun-maas-models`。各 registry 是独立命名空间，同名不算冲突，也不许再把 LLM 改名扩散过来。
 
-### 6.4 chat 名占 `dashscope` 的覆盖裁定（接受项）
-- 覆盖 bundled alibaba 的 `dashscope` alias → 今后 `model.provider: dashscope` 解析到原生线
-  （原 compatible-mode）。本机 chat 走 `custom:dashscope-token-plan` 路由不受影响；
-  models_catalog_static 映射连带变化照旧接受，勿当 bug 修。
+### 6.4 chat 使用独立名的裁定（接受项）
+- 不覆盖 bundled alibaba 的 `dashscope` alias；`model.provider: dashscope` 仍归 alibaba
+  compatible-mode，LLM 原生线由 `model.provider: aliyun-maas-models` 命中。
+  本机 chat 走 `custom:dashscope-token-plan` 路由不受影响。
 - 旧 aliases（`dashscope-native`、`qwen-dashscope`、`dashscope-native-api`）不保留。
 
 ### 6.5 t2i 参考图/图像编辑（v0.5.3 需求书，主人 2026-11-17 发起，待裁定后动工）
@@ -286,7 +289,7 @@ plugins:
 
 ## 8. 验收清单
 
-- V1 注册名：profile/api_mode=`dashscope`；语音/t2i=`dashscope`+`dashscope-tp`；web=`dashscope`。
+- V1 注册名：profile/api_mode=`aliyun-maas-models`；语音/t2i=`dashscope`+`dashscope-tp`；web=`dashscope`。
 - V2 连坐禁止：模拟 SDK 缺失 → chat/语音按量降级，TP 语音/t2i/web 照常。
 - V3 开关矩阵：`enabled`/`enabled_tp` 逐键开关，只消对应变体，其余健在（含 t2i 双变体同开）。
   分车道核对：TP 车道实际使用 `tp_model`/`tp_voice`/`tp_sample_rate`；未配 tp_ 键时回落裸名值。
@@ -324,8 +327,8 @@ plugins:
   零真实网络）。
 - 2026-11-17：t2i 旧 README 的独立 Key 是为分额度；主人 v0.5 裁定收敛，分 Key 需求回归时
   改 `key_env`/`tp_key_env` 指向别的变量名即可，不恢复专用变量。
-- 2026-11-17：chat 占名 `dashscope` 覆盖 bundled alibaba alias，改变 `model.provider: dashscope`
-  解析协议（§6.4）——裁定后果不是 bug。
+- 2026-11-17（历史裁定，已被 2026-12-05/06 取代）：当时曾让 chat 占名 `dashscope` 覆盖
+  bundled alibaba alias；现行为见 §6.4，LLM 原生线使用 `aliyun-maas-models`。
 - 2026-11-17：主人"只注册 api_mode 不注册 model provider"的实质是命名面统一；profile 机制
   不可删（create_client 反壳缝挂其上）。
 - 2026-11-17：`/compatible-mode/v1/models` 两变体实测可直拉 id 清单，但无 display/价目字段；

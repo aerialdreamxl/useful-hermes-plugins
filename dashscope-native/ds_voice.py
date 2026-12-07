@@ -30,7 +30,7 @@ from agent.transcription_provider import TranscriptionProvider
 
 logger = logging.getLogger("hermes.dashscope_native.voice")
 
-PROVIDER_NAME = "dashscope"
+PROVIDER_NAME = "dashscope"  # 2026-12-06 局部回滚：aliyun-maas-models 改名仅限 LLM profile/api_mode
 MIN_SDK = (2, 0, 4)
 
 # ---------------------------------------------------------------------------
@@ -155,7 +155,10 @@ def _is_qwen_family(model: str) -> bool:
 # TTS
 # ---------------------------------------------------------------------------
 class DashScopeTTS(TTSProvider):
-    name = PROVIDER_NAME
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
     display_name = "DashScope (Bailian native)"
 
     def __init__(
@@ -329,7 +332,10 @@ class DashScopeTTS(TTSProvider):
 # STT
 # ---------------------------------------------------------------------------
 class DashScopeSTT(TranscriptionProvider):
-    name = PROVIDER_NAME
+    @property
+    def name(self) -> str:
+        return PROVIDER_NAME
+
     display_name = "DashScope (Bailian native)"
 
     def __init__(

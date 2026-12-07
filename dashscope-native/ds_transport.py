@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("hermes.dashscope_native.transport")
 
-API_MODE = "dashscope"  # v0.5 命名统一（PROMPT.md §3.1）：原 qwen_dashscope，config 无旧名引用，零迁移
+API_MODE = "aliyun-maas-models"  # 2026-12-05 主人裁定：随 provider 改名让位 dashscope（原 qwen_dashscope→dashscope→此名）
 
 
 def _chat_transport():
@@ -44,7 +44,18 @@ class DashScopeNativeTransport:
         return tools
 
     def build_kwargs(self, **kwargs: Any) -> Dict[str, Any]:
-        return kwargs
+        # 宿主 _build_chat_completions_kwargs 喂的是内部构建上下文（provider_profile /
+        # max_tokens_param_fn / reasoning_config / request_overrides / session_id /
+        # cache_scope_id / base_url / supports_reasoning ... 含对象与绑定方法），不是
+        # 干净的 OpenAI wire kwargs。恒等返回会把这些不可 JSON 序列化的内部键泄漏进
+        # 原生 parameters=（SDK TypeError / 网关 400）。委托核心 chat_completions
+        # transport 重建干净 wire dict（它消化内部键、产出 model/messages/tools/
+        # temperature/timeout/extra_body），原生翻译仍由 DashScopeNativeClient  facade
+        # 在 create() 时做。与 response 侧委托同一模式。
+        t = _chat_transport()
+        if t is None:
+            return kwargs
+        return t.build_kwargs(**kwargs)
 
     def preflight_kwargs(self, api_kwargs: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
         return api_kwargs

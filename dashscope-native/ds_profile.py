@@ -20,25 +20,25 @@ from . import ds_settings
 
 logger = logging.getLogger("hermes.dashscope_native.profile")
 
-PROFILE_NAME = "dashscope"  # v0.5 命名统一（PROMPT.md 裁定②/§6.4）：旧名与旧 aliases 作废
+PROFILE_NAME = "aliyun-maas-models"  # 2026-12-05 主人裁定：dashscope 被宿主静态 alibaba 别名组先占，改名让位
 
 
 class DashScopeNativeProfile(ProviderProfile):
-    api_mode = "dashscope"
+    api_mode = "aliyun-maas-models"
 
     def __init__(self):
         # ProviderProfile is a dataclass: un-annotated class attrs do NOT become
         # field defaults — pass everything explicitly (same as advanced plugin).
         super().__init__(
             name=PROFILE_NAME,
-            aliases=(PROFILE_NAME,),  # v0.5：旧 aliases 不保留（§6.4）
+            aliases=(PROFILE_NAME,),  # 2026-12-05：仅自身，不占 dashscope（宿主 alibaba 别名）
             display_name="[NATIVE] Alibaba Bailian — DashScope native (metered key)",
             description=(
                 "Official dashscope SDK, native wire. base_url = "
                 "dashscope://<region>[@<workspace-id>] (metered/pay-as-you-go key; "
                 "Token Plan × native is undocumented — out of scope per O1)."
             ),
-            api_mode="dashscope",
+            api_mode="aliyun-maas-models",
             env_vars=("DASHSCOPE_API_KEY",),
             base_url=SCHEME,  # prefix sentinel for _profile_for_base_url
             supports_streaming=True,

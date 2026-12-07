@@ -1,6 +1,6 @@
 name: dashscope-native
 version: 0.5.0
-description: "All Bailian (DashScope) planes in one plugin: native-wire chat (api_mode/profile 'dashscope', official dashscope SDK), voice TTS/STT metered ('dashscope') + Token Plan ('dashscope-tp') with tp_ per-lane overrides, image generation metered/TP ('dashscope'/'dashscope-tp', merged from t2i-bailian), EnhancedSearch/WebFetch MCP web ('dashscope', merged from web-dashscope). Shared base_url/key_env + tp_base_url/tp_key_env settings tree. Zero core patches."
+description: "All Bailian (DashScope) planes in one plugin: native-wire chat (api_mode/profile 'aliyun-maas-models', official dashscope SDK), voice TTS/STT metered ('dashscope') + Token Plan ('dashscope-tp') with tp_ per-lane overrides, image generation metered/TP ('dashscope'/'dashscope-tp', merged from t2i-bailian), EnhancedSearch/WebFetch MCP web ('dashscope', merged from web-dashscope). Shared base_url/key_env + tp_base_url/tp_key_env settings tree. Zero core patches. 2026-12-06: the aliyun-maas-models rename is scoped to the native LLM transport/profile only; other registries retain their dashscope names."
 author: "Feather (翎羽)"
 kind: standalone
 provides_web_providers: true

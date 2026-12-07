@@ -110,18 +110,18 @@ def main():
     # real transport registry
     from agent.transports import registered_api_modes
     modes = registered_api_modes()
-    check("V1 api_mode 'dashscope' registered", "dashscope" in modes, str(modes))
+    check("V1 api_mode 'aliyun-maas-models' registered", "aliyun-maas-models" in modes, str(modes))
     check("V8 old api_mode gone", "qwen_dashscope" not in modes)
 
     # real provider registry chain
     from providers import get_provider_profile
-    prof = get_provider_profile("dashscope")
-    check("V1 profile 'dashscope' resolves", prof is not None and prof.name == "dashscope",
+    prof = get_provider_profile("aliyun-maas-models")
+    check("V1 profile 'aliyun-maas-models' resolves", prof is not None and prof.name == "aliyun-maas-models",
           str(prof))
-    check("V1 profile api_mode", prof is not None and prof.api_mode == "dashscope")
+    check("V1 profile api_mode", prof is not None and prof.api_mode == "aliyun-maas-models")
     for old in ("dashscope-native", "dashscope-native-api"):
         check(f"V8 old alias {old} not ours", (get_provider_profile(old) is None
-              or getattr(get_provider_profile(old), "api_mode", None) != "dashscope"))
+              or getattr(get_provider_profile(old), "api_mode", None) != "aliyun-maas-models"))
 
     # -- V4: seeding -------------------------------------------------------
     check("V4 seed wrote all default keys", set(ctx.writes) == set(ds_settings.DEFAULTS),
