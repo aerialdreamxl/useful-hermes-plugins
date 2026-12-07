@@ -1,8 +1,8 @@
-"""``bilibili`` group — anonymous, login-free Bilibili reads.
+"""``bilibili`` group — public reads plus explicitly configured account reads.
 
-Every tool here must work without cookies (口径 B): search / metadata / comments
-/ danmaku / CC subtitle / anonymous-capped download / user & space reads.
-Anything that needs a login cookie lives in ``bilibili_unsafe``.
+Search / metadata / comments / danmaku / CC subtitle / anonymous-capped download
+work without cookies. ``bilibili.cookie_json_path`` enables personalized feed
+and account-only read tools; write tools remain in ``bilibili_unsafe``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 
-from ..common import config
+from ..common import auth, config
 from ..common.util import (clean_title, dur_text, err, get_bytes, get_json,
                            get_text, ok, resolve_bvid, safe_output_path,
                            wbi_sign)
@@ -450,6 +450,41 @@ def _hot(args: dict) -> str:
     return ok({"page": pn, "count": len(rows), "hot": rows})
 
 
+def _recommend(args: dict) -> str:
+    ps = min(30, max(1, int(args.get("size") or 10)))
+    fresh_idx = max(1, int(args.get("fresh_idx") or 1))
+    headers = {}
+    source = "homepage_web_anonymous"
+    if auth.cookie_json_path():
+        cred = auth.load_cred()
+        if not cred:
+            _cred, message = auth.require_cred()
+            return err(message)
+        headers = auth.headers(cred)
+        source = "homepage_web_account"
+    d = get_json("https://api.bilibili.com/x/web-interface/index/top/feed/rcmd"
+                 "?ps=%d&fresh_idx=%d" % (ps, fresh_idx), headers=headers)
+    if d.get("code") != 0:
+        return err("recommend code %s: %s" % (d.get("code"), d.get("message")))
+    rows = []
+    for v in (d.get("data") or {}).get("item") or []:
+        if v.get("goto") != "av" or not v.get("bvid"):
+            continue
+        reason = v.get("rcmd_reason")
+        if isinstance(reason, dict):
+            reason = reason.get("content") or reason.get("reason")
+        rows.append({"bvid": v.get("bvid"), "aid": v.get("id"), "cid": v.get("cid"),
+                     "title": _uf(clean_title(v.get("title"))),
+                     "owner": (v.get("owner") or {}).get("name"),
+                     "stat": {k: (v.get("stat") or {}).get(k)
+                              for k in ("view", "like", "danmaku")},
+                     "duration": v.get("duration"), "pubdate": v.get("pubdate"),
+                     "is_followed": v.get("is_followed"), "rcmd_reason": reason})
+    _mark_first(rows, "title")
+    return ok({"fresh_idx": fresh_idx, "count": len(rows),
+               "source": source, "recommendations": rows})
+
+
 def _related(args: dict) -> str:
     bvid, _aid, title, _cid, _ = resolve_bvid(args)
     d = get_json("https://api.bilibili.com/x/web-interface/archive/related?bvid=%s"
@@ -483,6 +518,21 @@ def _collection(args: dict) -> str:
     _mark_first(rows, "title")
     return ok({"mid": mid, "season_id": season_id, "count": len(rows),
                "archives": rows})
+
+
+def _account_history(args: dict) -> str:
+    from . import bilibili_unsafe as account
+    return account._history(args)
+
+
+def _account_subtitle_ai(args: dict) -> str:
+    from . import bilibili_unsafe as account
+    return account._subtitle_ai(args)
+
+
+def _account_dynamic(args: dict) -> str:
+    from . import bilibili_unsafe as account
+    return account._dynamic(args)
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +602,11 @@ _TOOLS = [
         "size": {"type": "integer", "description": "per page, max 50"},
     }, [],
      "Bilibili popular/hot list."),
+    ("bili_recommend", _recommend, {
+        "size": {"type": "integer", "description": "number of videos, 1-30, default 10"},
+        "fresh_idx": {"type": "integer", "description": "refresh batch number; increase it for another feed"},
+    }, [],
+     "Bilibili homepage recommendations. Anonymous by default; when bilibili.cookie_json_path is configured, returns the account-personalized feed. Increase fresh_idx for another batch."),
     ("bili_related", _related, {**_BVID_ARG}, [],
      "Related videos for a bvid (topic expansion)."),
     ("bili_collection", _collection, {
@@ -561,6 +616,19 @@ _TOOLS = [
         "size": {"type": "integer", "description": "per page, max 50"},
     }, ["mid", "season_id"],
      "List a collection/season's videos (合集/系列)."),
+    ("bili_dynamic", _account_dynamic, {
+        "mid": {"type": "integer", "description": "UP mid"},
+        "offset": {"type": "string", "description": "pagination offset from the previous response"},
+        "limit": {"type": "integer", "description": "max items, default 20"},
+    }, ["mid"],
+     "Read an UP's space dynamics with the configured account cookie. Read-only; requires cookie_json_path or an existing QR credential."),
+    ("bili_history", _account_history, {
+        "page": {"type": "integer", "description": "page, default 1"},
+        "size": {"type": "integer", "description": "per page, max 30"},
+    }, [],
+     "Read my Bilibili watch history with the configured account cookie. Read-only."),
+    ("bili_subtitle_ai", _account_subtitle_ai, {**_BVID_ARG}, [],
+     "Read subtitles including AI subtitles with the configured account cookie. Read-only, timestamped."),
 ]
 
 

@@ -43,8 +43,8 @@
 | 编号 | 决策 | 结果 |
 |---|---|---|
 | D1 | 形态 | 单体 agent-side 插件，`kind: standalone`，一个 `register(ctx)` 注册 N 个 toolset |
-| D2 | B 站拆分口径 | **口径 B**：匿名（免登录）可达 → `bilibili`；需要登录 cookie / 写操作 → `bilibili_unsafe` |
-| D3 | B 站工具归属 | 见 §5.1 / §5.2；高清下载、AI 字幕、赞币藏、私信、评论/弹幕发布、收藏夹、历史、稍后再看进 unsafe |
+| D2 | B 站拆分口径 | 2026-12-06 修订为「普通=公开读取 + 可选账号纯读取；unsafe=扫码/高清/账号写入」。匿名可达能力仍可无 Cookie 使用 |
+| D3 | B 站工具归属 | 2026-12-06 修订：普通组含匿名读取与三个账号纯读取（动态/历史/AI 字幕）；unsafe 留扫码、高清及写操作。Cookie 路径与 unsafe 开关分离 |
 | D4 | 新工具组 | `multimedia-utils`、`desktop-utils`、`android-utils` 准许制作；`remotes`、`androiduse` 二期 |
 | D5 | 合并原则 | 同一底层能力的多动作合并成一个工具（action 参数），不拆微工具 |
 | D6 | 其他想法 | image/pdf/docx/xlsx/yt-dlp/qr/系统监控等一律走 Python + Skill，不进工具面 |
@@ -82,7 +82,7 @@ aerialdreams-toolsets/
 
 ## 5. 工具面（v1）
 
-### 5.1 `bilibili`（公开，匿名）
+### 5.1 `bilibili`（公开读取 + 可选账号只读）
 
 | 工具 | 状态 | 说明 |
 |---|---|---|
@@ -95,10 +95,13 @@ aerialdreams-toolsets/
 | `bili_user_info` | 新增 | UP 资料卡（昵称/粉丝/简介/作品数） |
 | `bili_user_videos` | 新增 | 按 UP 拉作品列表（分页/排序） |
 | `bili_hot` | 新增 | 热门榜/分区排行 |
+| `bili_recommend` | 新增 | 默认匿名主页推荐；配置 `bilibili.cookie_json_path` 后为账号个性化推荐；`fresh_idx` 换一批 |
 | `bili_comment_replies` | 新增 | 楼中楼（某评论下回复） |
 | `bili_related` | 新增 | 相关推荐视频 |
 | `bili_collection` | 新增 | 合集/系列视频列表 |
-| `bili_dynamic` | 新增 P2 | UP 动态；实现时验证免登录可达，不可达则移入 unsafe |
+| `bili_dynamic` | 换组 | UP 动态；账号 Cookie 只读 |
+| `bili_history` | 换组 | 播放历史；账号 Cookie 只读 |
+| `bili_subtitle_ai` | 换组 | 登录后 AI 字幕；账号 Cookie 只读 |
 
 ### 5.2 `bilibili_unsafe`（需要登录）
 
@@ -112,8 +115,6 @@ aerialdreams-toolsets/
 | `bili_danmaku_post` | 迁入 | 弹幕发送 |
 | `bili_fav` | 新增 | `action=folders/list/add/remove`（收藏夹合并） |
 | `bili_watch_later` | 新增 | `action=list/add/remove`（稍后再看） |
-| `bili_history` | 新增 | 播放历史 |
-| `bili_subtitle_ai` | 新增 | 登录后 AI 字幕 |
 | `bili_follow` | 新增 P2 | 关注/取关 |
 
 ### 5.3 `multimedia-utils`
@@ -152,14 +153,14 @@ aerialdreams-toolsets/
 
 | toolset | 默认 | 闸门 |
 |---|---|---|
-| `bilibili` | 注册 | settings 可关 |
-| `bilibili_unsafe` | **默认关**（settings 显式开） | 开关真正进 `_SETTING_KEYS` 读取链 |
+| `bilibili` | 注册 | `group_bilibili_enabled` 可关；`bilibili.cookie_json_path` 只提供账号只读能力 |
+| `bilibili_unsafe` | **默认关**（`bilibili.unsafe_enabled` 显式开） | 嵌套开关进 `_SETTING_KEYS`；填写 Cookie 不会自动注册 unsafe |
 | `multimedia-utils` | 注册 | settings 可关；ffmpeg 缺失时工具自报错，组不关 |
 | `desktop-utils` | 注册 | settings 可关；显式调用才动作 |
 | `android-utils` | **默认关**（settings 显式开） | 组默认关是第一道闸门；v0.7 起设备写逐个走宿主真实人审（confirm 已废除，模型自设参数不算人审；无人审接口/旁路=拒绝） |
 | `remotes` | 注册（二期上线后） | settings 可关 |
 
-上下文成本：全注册约 32 个工具（bilibili 13 + unsafe 12 + multimedia 3 + desktop 2 + android 2）。如工具面过大，可在 config `tools.tool_search.defer` 里把低频工具延迟加载（用户的配置动作，插件不代劳）。
+上下文成本：全注册约 33 个工具（bilibili 16 + unsafe 10 + multimedia 3 + desktop 2 + android 2）；默认注册 21 个（普通 B 站 16 + multimedia 3 + desktop 2）。如工具面过大，可在 config `tools.tool_search.defer` 里把低频工具延迟加载（用户的配置动作，插件不代劳）。
 
 ## 7. 依赖与运行时事实（实测）
 
@@ -240,7 +241,10 @@ aerialdreams-toolsets/
 - **Omni 音频 URL 的 format**：不能写死 `wav`，按 URL 路径扩展名推断；本地压缩后按产物扩展名推断。
 - **嵌套部署的 doctor 键**：`custom-plugins/aerialdreams-toolsets` 的 doctor 必须传带前缀的 id（裸名会报 not found），但 `plugins.enable` 仍用裸名。settings 读取已加裸名/前缀双键兜底。
 - **Omni 压缩/截断实测**：23.9MB 720p 视频压到目标内并正常分析；把 `omni_max_file_mb` 调到 0.05 时触发截断分支，返回 `note="已截断到约 3.1 秒（0.05MB 上限）"`，未抽帧。
-- **未覆盖**：登录态写操作（赞币藏/私信/评论/弹幕/关注/历史/收藏夹）无账号，仅按官方参数改好代码，未做真机写请求；`bili_collection` 已用 season 2046621 实测通过；`remotes`/`androiduse` 属二期未实现。
+- **覆盖边界**：账号登录与主页推荐已用导出 Cookie 实测；赞币藏/私信/评论/弹幕/关注等写操作仍未做真机写请求，收藏夹与历史读取未逐条实测。`bili_collection` 已用 season 2046621 实测通过；`remotes`/`androiduse` 属二期未实现。
+- **主页推荐匿名实测（2026-12-06）**：`x/web-interface/index/top/feed/rcmd` 与 wbi 路径都能在零 Cookie、未签名时返回视频；实现采用较短的非 wbi 路径。`ps=1/12/30` 均按数返回，两个 `fresh_idx` 各取 12 条时零重复。非 `goto=av` 卡片须过滤；匿名结果不等于登录账号的个性化首页。
+- **账号配置与换组（2026-12-06）**：新增 `bilibili.cookie_json_path`（只读 Cookie-Editor/list/mapping/cookie-string，显式路径失效不回落）和 `bilibili.unsafe_enabled`（默认 false，唯一 unsafe 注册开关）。动态/历史/AI 字幕移入普通组，普通/unsafe=16/10，默认注册 21。真实导出文件登录与账号推荐调用通过；37 个离线测试全绿。
+- **Cookie 相对路径（2026-12-07）**：`cookie_json_path` 先展开环境变量与 `~`，绝对路径原样使用，相对路径以 `HERMES_HOME` 为基准，不再依赖进程工作目录。新增相对路径加载与绝对路径回归测试，38 个离线测试通过。
 ---
 
 ## 脱敏记录（公开版，2026-11-10）

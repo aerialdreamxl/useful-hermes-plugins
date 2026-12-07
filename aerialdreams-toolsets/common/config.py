@@ -35,7 +35,18 @@ def plugin_id() -> str:
 
 def set_settings(values: dict) -> None:
     global _settings
-    _settings = dict(values or {})
+    expanded = {}
+    for key, value in (values or {}).items():
+        parts = str(key).split(".")
+        cur = expanded
+        for part in parts[:-1]:
+            node = cur.get(part)
+            if not isinstance(node, dict):
+                node = {}
+                cur[part] = node
+            cur = node
+        cur[parts[-1]] = value
+    _settings = expanded
 
 
 _ALIASES = {

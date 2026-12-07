@@ -1,6 +1,6 @@
 name: aerialdreams-toolsets
 version: "0.1.0"
-description: "AerialdreamXL personal toolset: bilibili (anonymous reads) + bilibili_unsafe (login/write) + multimedia-utils (ffmpeg / DashScope ASR / Qwen-Omni) + desktop-utils (clipboard/screenshot) + android-utils (adb/fastboot)."
+description: "AerialdreamXL personal toolset: bilibili (public + optional account reads) + bilibili_unsafe (opt-in login/write) + multimedia-utils (ffmpeg / DashScope ASR / Qwen-Omni) + desktop-utils (clipboard/screenshot) + android-utils (adb/fastboot)."
 author: "AerialdreamXL & Feather"
 kind: standalone
 provides_tools:
@@ -14,6 +14,7 @@ provides_tools:
   - bili_user_info
   - bili_user_videos
   - bili_hot
+  - bili_recommend
   - bili_related
   - bili_collection
   - bili_dynamic
@@ -38,16 +39,29 @@ provides_tools:
   - androidfb
 provides_hooks: []
 config_schema:
+  bilibili:
+    type: dict
+    label: B 站账号与 unsafe 配置
+    description: cookie_json_path 指向浏览器导出的 Cookie JSON；unsafe_enabled 单独控制 bilibili_unsafe 组，默认关闭。
+    default:
+      cookie_json_path: ""
+      unsafe_enabled: false
+    properties:
+      cookie_json_path:
+        type: str
+        label: 导出 Cookie JSON 路径
+        description: 支持 Cookie-Editor 列表、{cookies:[...]}、Cookie 名值对象；只读加载，不回写。相对路径以 HERMES_HOME 为基准，绝对路径原样使用。留空时普通组推荐保持匿名。
+        default: ""
+      unsafe_enabled:
+        type: bool
+        label: 启用 bilibili_unsafe 组
+        description: 控制扫码、高清下载与账号写入工具；填写 Cookie 不会自动开启。
+        default: false
   group_bilibili_enabled:
     type: bool
     label: 注册 bilibili 组
-    description: 匿名 B 站读取（搜索/详情/评论/弹幕/字幕/下载/UP/热榜/相关/合集）
+    description: B 站读取（匿名公开读取 + 可选 Cookie 的个性化推荐/空间动态/历史/AI 字幕）
     default: true
-  group_bilibili_unsafe_enabled:
-    type: bool
-    label: 注册 bilibili_unsafe 组
-    description: 需要登录的 B 站工具（扫码登录/高清/赞币藏/私信/评论弹幕写入/收藏夹/历史/AI字幕/关注）
-    default: false
   group_multimedia_enabled:
     type: bool
     label: 注册 multimedia-utils 组

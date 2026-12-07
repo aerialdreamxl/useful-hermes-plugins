@@ -62,7 +62,8 @@ def _ck() -> tuple:
 
 
 def _need_login() -> str:
-    return err("未登录：先调用 bili_login 生成二维码，扫码后 bili_login_check 确认")
+    _cred, message = auth.require_cred()
+    return err(message)
 
 
 def _action(args: dict, allowed: tuple, default: str = "") -> str:
@@ -109,7 +110,10 @@ def _account_post(action: str, cred: dict, url: str, form: dict, headers: dict):
 @_guarded
 def _login(args: dict) -> str:
     if auth.load_cred():
-        return ok({"status": "already_logged_in", "credential_file": auth.cred_path()})
+        return ok({"status": "already_logged_in", "credential_file": auth.active_cred_path()})
+    if auth.cookie_json_path():
+        _cred, message = auth.require_cred()
+        return err(message + "；如需改用扫码，请先清空 bilibili.cookie_json_path")
     try:
         d = get_json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate"
                      "?source=main-fe-header")
@@ -693,24 +697,11 @@ _TOOLS = [
         "aid": {"type": "integer"},
     }, ["action"],
      "稍后再看：list/add/remove。"),
-    ("bili_history", _history, {
-        "page": {"type": "integer", "description": "page, default 1"},
-        "size": {"type": "integer", "description": "per page, max 30"},
-    }, [],
-     "我的播放历史（登录后）。"),
-    ("bili_subtitle_ai", _subtitle_ai, {**_BVID_ARG}, [],
-     "登录后读取字幕（含 AI 字幕），带时间戳。"),
     ("bili_follow", _follow, {
         "mid": {"type": "integer", "description": "UP mid"},
         "action": {"type": "string", "enum": ["follow", "unfollow"]},
     }, ["mid"],
      "关注/取关 UP 主（写操作）。"),
-    ("bili_dynamic", _dynamic, {
-        "mid": {"type": "integer", "description": "UP mid"},
-        "offset": {"type": "string", "description": "分页 offset（上次返回的 offset，空=第一页）"},
-        "limit": {"type": "integer", "description": "最多条数，默认 20"},
-    }, ["mid"],
-     "【需登录】读取 UP 空间动态（文字/图文），需登录 cookie + buvid3；返回 offset 供翻页。"),
 ]
 
 
