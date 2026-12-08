@@ -151,9 +151,55 @@ class BilibiliAuthConfigTest(unittest.TestCase):
             root.register(first)
             self.assertEqual(first.settings["bilibili"],
                              {"cookie_json_path": "", "unsafe_enabled": False})
-            second = PluginCtx(dict(base, bilibili={"cookie_json_path": "", "unsafe_enabled": False}))
+            self.assertIs(first.settings["group_remotes_enabled"], False)
+            self.assertIs(first.settings["group_xiaohongshu_enabled"], False)
+            self.assertIs(first.settings["group_commerce_enabled"], True)
+            self.assertEqual(first.settings["commerce"],
+                             {"jd_enabled": True, "taobao_enabled": False,
+                              "goofish_enabled": False, "liandong_enabled": True})
+            self.assertEqual(first.settings["asr_wait_seconds"], 300)
+            saved = {key for key, _value in first.set_calls}
+            self.assertIn("group_remotes_enabled", saved)
+            self.assertIn("asr_wait_seconds", saved)
+            self.assertIn("xiaohongshu.cookie_json_path", saved)
+            self.assertIn("commerce.liandong_enabled", saved)
+
+            complete = dict(base, **root._SETTING_DEFAULTS)
+            complete["bilibili"] = {"cookie_json_path": "", "unsafe_enabled": False}
+            complete["xiaohongshu"] = {"cookie_json_path": ""}
+            complete["commerce"] = {
+                key.split(".", 1)[1]: value for key, value in root._SETTING_DEFAULTS.items()
+                if key.startswith("commerce.")}
+            for key in ("bilibili.cookie_json_path", "bilibili.unsafe_enabled",
+                        "xiaohongshu.cookie_json_path", "commerce.jd_enabled",
+                        "commerce.taobao_enabled", "commerce.goofish_enabled",
+                        "commerce.liandong_enabled"):
+                complete.pop(key, None)
+            second = PluginCtx(complete)
             root.register(second)
-        self.assertEqual(second.set_calls, [])
+            self.assertEqual(second.set_calls, [])
+
+            explicit = dict(complete, group_commerce_enabled=False, asr_wait_seconds=0)
+            third = PluginCtx(explicit)
+            root.register(third)
+            self.assertIs(third.settings["group_commerce_enabled"], False)
+            self.assertEqual(third.settings["asr_wait_seconds"], 0)
+            self.assertEqual(third.set_calls, [])
+
+    def test_new_modules_share_group_gates(self):
+        settings = {"group_bilibili_enabled": False, "group_bilibili_unsafe_enabled": False,
+                    "bilibili": {"unsafe_enabled": False}, "group_multimedia_enabled": False,
+                    "group_desktop_enabled": True, "group_android_enabled": True,
+                    "group_remotes_enabled": False, "group_xiaohongshu_enabled": False,
+                    "group_commerce_enabled": True}
+        loaded = []
+        module = SimpleNamespace(register=lambda _ctx: None)
+        with patch.object(root, "_config_fallback", side_effect=lambda key, default=None: default), \
+                patch.object(root.importlib, "import_module",
+                             side_effect=lambda name, package: loaded.append(name) or module):
+            root.register(PluginCtx(settings))
+        self.assertTrue({".groups.desktop_record", ".groups.android_use", ".groups.commerce"} <= set(loaded))
+        self.assertFalse({".groups.remotes", ".groups.xiaohongshu"} & set(loaded))
 
 
 if __name__ == "__main__":

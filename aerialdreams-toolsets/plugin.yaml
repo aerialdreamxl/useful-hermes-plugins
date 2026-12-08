@@ -1,6 +1,6 @@
 name: aerialdreams-toolsets
-version: "0.1.0"
-description: "AerialdreamXL personal toolset: bilibili (public + optional account reads) + bilibili_unsafe (opt-in login/write) + multimedia-utils (ffmpeg / DashScope ASR / Qwen-Omni) + desktop-utils (clipboard/screenshot) + android-utils (adb/fastboot)."
+version: "0.3.0"
+description: "AerialdreamXL personal toolset: bilibili + multimedia + desktop (including screen_record) + android (including androiduse) + opt-in remotes/xiaohongshu + read-only commerce per platform (JD shop homepage, 链动小铺 storefront; Taobao/Goofish placeholders)."
 author: "AerialdreamXL & Feather"
 kind: standalone
 provides_tools:
@@ -35,8 +35,17 @@ provides_tools:
   - dashscope_qwenomni_analysis
   - clipboard
   - screenshot
+  - screen_record
   - androidadb
   - androidfb
+  - androiduse
+  - remote_shell
+  - remote_files
+  - xhs
+  - jd_shop
+  - liandong_shop
+  - taobao_shop
+  - goofish_search
 provides_hooks: []
 config_schema:
   bilibili:
@@ -70,13 +79,70 @@ config_schema:
   group_desktop_enabled:
     type: bool
     label: 注册 desktop-utils 组
-    description: 剪贴板读写 / 截屏
+    description: 剪贴板读写 / 截屏 / 按需限时录屏
     default: true
   group_android_enabled:
     type: bool
     label: 注册 android-utils 组
-    description: adb / fastboot
+    description: adb / fastboot / androiduse；高风险，默认关闭
     default: false
+  group_remotes_enabled:
+    type: bool
+    label: 注册 remotes 组
+    description: 串口 remote_shell 与 SFTP remote_files；写操作逐次人审，默认关闭
+    default: false
+  group_xiaohongshu_enabled:
+    type: bool
+    label: 注册 xiaohongshu 组
+    description: 只读 me/search/detail；需要小号 Cookie，默认关闭
+    default: false
+  xiaohongshu:
+    type: dict
+    label: 小红书账号配置
+    description: cookie_json_path 指向浏览器导出的 Cookie JSON；只读加载，不回写。
+    default:
+      cookie_json_path: ""
+    properties:
+      cookie_json_path:
+        type: str
+        label: 导出 Cookie JSON 路径
+        description: 相对路径以 HERMES_HOME 为基准，绝对路径原样使用；需 a1/webId/web_session。显式路径失效时报错，不回落其他来源。
+        default: ""
+  group_commerce_enabled:
+    type: bool
+    label: 注册 commerce-read 组（总闸）
+    description: 电商读取组的总开关；组内每个平台另有 commerce.<平台>_enabled 子开关，总闸关闭时子开关全部无效。
+    default: true
+  commerce:
+    type: dict
+    label: 电商各平台读取
+    description: 每个平台一个只读工具；京东与链动小铺默认注册，淘宝与闲鱼目前是只返回「尚未实现」的占位，默认不注册。
+    default:
+      jd_enabled: true
+      taobao_enabled: false
+      goofish_enabled: false
+      liandong_enabled: true
+    properties:
+      jd_enabled:
+        type: bool
+        label: 京东店铺首页
+        description: 注册 jd_shop：按已知店铺 ID 匿名读取店名和首页可见商品链接。
+        default: true
+      taobao_enabled:
+        type: bool
+        label: 淘宝/天猫占位
+        description: 注册 taobao_shop 占位工具；当前只返回未实现的原因与接入前提，不发送请求。
+        default: false
+      goofish_enabled:
+        type: bool
+        label: 闲鱼占位
+        description: 注册 goofish_search 占位工具；当前只返回未实现的原因与接入前提，不发送请求。
+        default: false
+      liandong_enabled:
+        type: bool
+        label: 链动小铺公开店铺
+        description: 注册 liandong_shop：按店铺 token 匿名读取店铺档案、分类和一页在售商品；调用间隔至少 1 秒，被限流后冷却 30 分钟。
+        default: true
   multimedia_api_key_env:
     type: str
     label: DashScope API Key 环境变量名

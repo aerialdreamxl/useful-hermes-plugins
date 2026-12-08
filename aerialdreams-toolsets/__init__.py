@@ -1,10 +1,11 @@
 """aerialdreams-toolsets — AerialdreamXL's multi-toolset Hermes plugin.
 
-One package, five toolsets: bilibili (public + optional account reads),
+One package, eight toolsets: bilibili (public + optional account reads),
 bilibili_unsafe (opt-in account/write), multimedia (ffmpeg/ASR/Omni),
-desktop (clipboard/screenshot), android (adb/fastboot). bilibili / multimedia /
-desktop register by default; bilibili_unsafe is controlled by
-bilibili.unsafe_enabled (default off) and android is independently opt-in.
+desktop (clipboard/screenshot/screen_record), android (adb/fastboot/androiduse),
+remotes (serial/SFTP), xiaohongshu (opt-in account reads),
+commerce-read (one read-only tool per commerce platform).
+Low-risk groups register by default; unsafe/android/remotes/xiaohongshu are opt-in.
 """
 
 from __future__ import annotations
@@ -17,11 +18,18 @@ from .common import config
 
 logger = logging.getLogger(__name__)
 
-_GROUPS = ["bilibili", "bilibili_unsafe", "multimedia", "desktop", "android"]
+_GROUPS = [
+    "bilibili", "bilibili_unsafe", "multimedia", "desktop", "desktop_record",
+    "android", "android_use", "remotes", "xiaohongshu", "commerce",
+]
 
 _SETTING_KEYS = [
     "group_bilibili_enabled", "bilibili.cookie_json_path", "bilibili.unsafe_enabled",
     "group_multimedia_enabled", "group_desktop_enabled", "group_android_enabled",
+    "group_remotes_enabled", "group_xiaohongshu_enabled", "xiaohongshu.cookie_json_path",
+    "group_commerce_enabled",
+    "commerce.jd_enabled", "commerce.taobao_enabled", "commerce.goofish_enabled",
+    "commerce.liandong_enabled",
     "multimedia_api_key_env", "multimedia_base_url",
     "asr_sync_model", "asr_async_model", "asr_wait_seconds",
     "asr_poll_interval", "asr_watch_max_seconds", "asr_result_hosts",
@@ -29,29 +37,57 @@ _SETTING_KEYS = [
 ]
 
 _SETTING_DEFAULTS = {
+    "group_bilibili_enabled": True,
     "bilibili.cookie_json_path": "",
     "bilibili.unsafe_enabled": False,
+    "group_multimedia_enabled": True,
+    "group_desktop_enabled": True,
+    "group_android_enabled": False,
+    "group_remotes_enabled": False,
+    "group_xiaohongshu_enabled": False,
+    "xiaohongshu.cookie_json_path": "",
+    "group_commerce_enabled": True,
+    "commerce.jd_enabled": True,
+    "commerce.taobao_enabled": False,
+    "commerce.goofish_enabled": False,
+    "commerce.liandong_enabled": True,
+    "multimedia_api_key_env": "DASHSCOPE_API_KEY",
+    "multimedia_base_url": "https://dashscope.aliyuncs.com",
+    "asr_sync_model": "qwen3-asr-flash",
+    "asr_async_model": "qwen-audio-3.1-asr-flash-filetrans",
+    "asr_wait_seconds": 300,
+    "asr_poll_interval": 5,
+    "asr_watch_max_seconds": 7200,
+    "asr_result_hosts": "aliyuncs.com",
+    "omni_model": "qwen3.8-omni-flash",
+    "omni_max_file_mb": 7.4,
 }
 
 _SECTION = (
     "## aerialdreams-toolsets\n"
-    "Personal toolbox, five toolsets:\n"
-    "- `bilibili`: Bilibili reads (search/info/comments/danmaku/subtitle/download/user/space/hot/recommend/related/collection); optional cookie_json_path enables account-personalized feed, space dynamics, history and AI subtitles.\n"
-    "- `bilibili_unsafe`: opt-in via `bilibili.unsafe_enabled` (default false): QR login, HD download, like/coin/fav, DM, comment/danmaku write, favorites, watch-later and follow. "
-    "They act AS THE USER: only run them on an explicit user instruction, and show the exact text/action before posting. "
-    "Account writes are host-approval gated (see 门槛声明).\n"
-    "- `multimedia-utils`: ffmpeg (probe/convert/trim/mux/extract_audio/extract_frames/thumbnail/burn_subtitle/gif), "
-    "dashscope_asr (sync short audio; async filetrans with timestamps and a steer-back when done), "
-    "dashscope_qwenomni_analysis (audio/video + custom prompt -> Qwen-Omni analysis; >10MB is compressed then trimmed).\n"
-    "- `desktop-utils`: clipboard read/write, screenshot (full/region/window).\n"
-    "- `android-utils`: adb (devices/shell/push/pull/logcat/screenshot/install/uninstall/props/am/pm), fastboot (devices/flash/reboot/oem).\n"
-    "- 门槛声明: 账号写与设备写逐个走宿主真实人工审批（对最终目标参数逐次确认）；"
-    "confirm 这类模型自设参数已废除、不算人类确认；宿主无人审接口或审批未通过时拒绝执行，宿主不代审批；"
-    "匿名和常规合法读取不受影响。\n"
+    "Personal toolbox, eight toolsets:\n"
+    "- `bilibili`: Bilibili public reads plus optional account reads; cookie_json_path enables personalized feed/dynamics/history/AI subtitles.\n"
+    "- `bilibili_unsafe`: opt-in QR login, HD download and account writes; explicit user instruction and host approval are required.\n"
+    "- `multimedia-utils`: ffmpeg, DashScope ASR (sync/async) and Qwen-Omni analysis.\n"
+    "- `desktop-utils`: clipboard, screenshot and explicit bounded screen_record; recording has a hard duration limit and scratch-only output.\n"
+    "- `android-utils`: opt-in adb/fastboot plus androiduse tap/swipe/text/key/dump; every device write needs explicit serial and per-call approval.\n"
+    "- `remotes`: opt-in serial remote_shell and SFTP remote_files; serial/remote writes require per-call approval.\n"
+    "- `xiaohongshu`: opt-in read-only me/search/detail with exported cookies; no comments or writes.\n"
+    "- `commerce-read`: one read-only tool per platform behind its own commerce.<platform>_enabled switch; jd_shop (public JD shop homepage) and liandong_shop (public 链动小铺 storefront by shop token) are on by default; taobao_shop and goofish_search are placeholders that are off by default.\n"
+    "- 门槛声明: 账号写、设备写、串口写与远程写逐个走宿主真实人工审批；confirm 这类模型自设参数已废除、不算人类确认；"
+    "宿主无人审接口或审批未通过时拒绝执行，宿主不代审批；匿名和常规合法读取不受影响。\n"
 )
 
-# 高风险组默认关：schema 的 default 只进面板，没写过 settings 时靠这里兜底。
-_GROUP_DEFAULTS = {"bilibili_unsafe": False, "android": False}
+# 高风险组默认关；共享组模块沿用所属组的开关。
+_GROUP_DEFAULTS = {
+    "bilibili_unsafe": False, "android": False, "android_use": False,
+    "remotes": False, "xiaohongshu": False,
+}
+_GROUP_SETTING = {
+    "bilibili_unsafe": "bilibili.unsafe_enabled",
+    "desktop_record": "group_desktop_enabled",
+    "android_use": "group_android_enabled",
+}
 
 
 def _config_fallback(key: str, default=None):
@@ -106,7 +142,7 @@ def register(ctx) -> None:
 
     for name in _GROUPS:
         default = _GROUP_DEFAULTS.get(name, True)
-        setting = "bilibili.unsafe_enabled" if name == "bilibili_unsafe" else "group_%s_enabled" % name
+        setting = _GROUP_SETTING.get(name, "group_%s_enabled" % name)
         raw_enabled = config.cfg(setting, default)
         enabled = raw_enabled.strip().lower() in ("1", "true", "yes", "on") \
             if isinstance(raw_enabled, str) else bool(raw_enabled)
