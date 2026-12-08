@@ -124,7 +124,55 @@ def _render_default_path(raw, sid, surface):
     return _resolve_path(rendered), True
 
 
-def _can_create_template_dir(path):
+def _template_root(raw):
+    """The explicitly configured root of a dynamic template.
+
+    Auto-creation is authorized only under a root the configuration names outright:
+    the literal absolute prefix before the first template token, or an environment
+    variable holding an absolute path as the first component. ``~``/relative templates
+    resolve against the launch cwd, which is not an explicit grant, so they cannot
+    authorize creation. Returns None when no such root exists.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    raw = raw.strip()
+    if raw.startswith("~"):
+        return None
+    head = re.split(r"[\\/]", raw, maxsplit=1)[0]
+    token = _PATH_TOKEN.fullmatch(head)
+    if token:
+        name = token[1] or token[3] or token[4] or token[5]
+        if not name or token[2] or token[6]:
+            return None  # aliases / Windows %VAR% / stray braces never anchor a root
+        head = (os.environ.get(name) or "").strip()
+    else:
+        # Literal prefix up to the first template token ("D:\data\{SESSION_ID}" -> "D:\data").
+        head = re.split(r"\{|\$(?=[A-Za-z_])|%", raw, maxsplit=1)[0].rstrip("\\/")
+    if not head:
+        return None
+    if os.name == "nt" and re.fullmatch(r"[A-Za-z]:", head):
+        head += "\\"  # bare drive letter is drive-relative; the root is "D:\"
+    path = Path(head)
+    # Absolute anchor only: a POSIX root ("/") or a Windows drive root ("D:/", "D:\",
+    # UNC "//server/share"). Bare "D:" is drive-relative, not an explicit location.
+    if not path.is_absolute():
+        return None
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _can_create_template_dir(path, root=None):
+    if root is None:
+        return False  # no explicitly configured root -> no authorization to create
+    try:
+        if not path.is_relative_to(root):
+            return False  # rendered target escaped the authorized root (e.g. via "..")
+    except (OSError, RuntimeError, ValueError):
+        return False
+    # Check EVERY component of the final path (env-substituted names included), not just
+    # the literal template text: protected system / Backup / Recovery trees stay untouched.
     if any("backup" in part.casefold() or "recovery" in part.casefold() for part in path.parts):
         return False
     if os.name == "nt":
@@ -149,17 +197,21 @@ def _read_settings(ctx):
     return settings if isinstance(settings, Mapping) else {}
 
 
-def _surface_default_dir(ctx, surface, sid):
+def _configured_raw(ctx, surface):
+    """The raw configured path string for a surface (before rendering), or None."""
     if not surface:
-        return None, False
+        return None
     settings = _read_settings(ctx)
     osv = settings.get("os")
     overrides = osv.get(sys.platform) if isinstance(osv, Mapping) else None
     general = settings.get("default_dirs")
     if isinstance(overrides, Mapping) and surface in overrides:
-        raw = overrides[surface]  # explicit empty disables this OS/surface
-    else:
-        raw = general.get(surface) if isinstance(general, Mapping) else None
+        return overrides[surface]  # explicit empty disables this OS/surface
+    return general.get(surface) if isinstance(general, Mapping) else None
+
+
+def _surface_default_dir(ctx, surface, sid):
+    raw = _configured_raw(ctx, surface)
     path, dynamic = _render_default_path(raw, sid, surface)
     if path is None and isinstance(raw, str) and raw.strip():
         logger.debug("%s: configured directory unavailable for %s", PLUGIN_ID, surface)
@@ -343,7 +395,18 @@ class _Plugin:
         self.states.move_to_end(ident)
         self.routes[ident[1]] = ident
         if len(self.states) > _LIMIT:
-            self._retire(next(iter(self.states)))
+            self._evict(next(iter(self.states)))
+
+    def _evict(self, ident):
+        """LRU cache drop, NOT a session boundary: no tombstone, no host-record cleanup.
+
+        The evicted session is still alive; its next turn re-derives the surface default
+        and a manual switch still works. Retiring here would permanently reject a valid
+        session (and could wipe host cwd records) purely because the cache filled up.
+        """
+        self.states.pop(ident, None)
+        if self.routes.get(ident[1]) == ident:
+            self.routes.pop(ident[1], None)
 
     def _snapshot(self, session):
         with self.lock:
@@ -441,14 +504,23 @@ class _Plugin:
                 if not target or not Path(target).is_dir():
                     return
             else:
-                path, dynamic = _surface_default_dir(self.ctx, _surface(session.platform), session.raw_sid)
+                raw = _configured_raw(self.ctx, _surface(session.platform))
+                path, dynamic = _render_default_path(raw, session.raw_sid, _surface(session.platform))
                 if path is None:
                     return
                 target, mode = str(path), "自动"
                 if dynamic and not path.is_dir():
-                    if not _can_create_template_dir(path) or not self._may_create(session, snapshot, target, deadline):
+                    # Creation needs an explicitly configured absolute root, containment of the
+                    # rendered target and the protected-path check; anything unverifiable refuses.
+                    root = _template_root(raw) if isinstance(raw, str) else None
+                    if not _can_create_template_dir(path, root) or not self._may_create(session, snapshot, target, deadline):
                         return
-                    path.mkdir(parents=True, exist_ok=True)
+                    try:
+                        path.mkdir(parents=True, exist_ok=True)
+                    except OSError:
+                        return  # creation failed (file target, permissions): skip, never delete
+                    if not path.is_dir():
+                        return
             self._write(session, snapshot, target, mode, deadline)
         except _Rejected:
             return
