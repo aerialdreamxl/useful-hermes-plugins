@@ -30,6 +30,9 @@
 - **快照 TTL 有后台清扫**：`frozen/*.json` 默认 24 小时过期，`load()` 读盘前与插件 `register()` 时各扫一次（5 分钟节流，`saved_at` 与文件 mtime 双判，任一新鲜就保留，读不出的残件一并清掉）。以前只有"被 load 到才顺带删"，长期不 `/unhold` 的快照会无限期堆盘。
 - **挂起记录有老化界限（统一过期机，`freeze.is_expired`）**：armed 从未触发超 8 小时即过期；`held`（park/tool-block）超 24 小时视为过期——同会话返回时**不再重挂、不再拦工具、不再驱动回放**，并在状态读写点安全清理（含其快照；本进程仍有 parked 线程的键除外）。缺可用快照时 `/unhold` 明确降级为续跑回合并如实说明，绝不假称逐字恢复。
 - **回放是"消息回放"，不是"原请求逐字恢复"**：快照只存 messages/input 行，模型、工具集等请求参数按当前会话重建；跨重启的文案与实现一致（诚实措辞）。
+- **回注按完整会话标识绑定（审计修复 B1）**：park 时把宿主给的耐久 `session_id`（`agent.session_id`，middleware ctx 的 `session_id=` 传参）记进条目（`bound_session_id`）；回放认领只认**完整标识相等**——当前请求的耐久 id 与绑定不符、或宿主没给耐久信号时，宁缺毋滥拒绝回注，绝不把冻结上下文塞进别的会话。不再靠路由键尾段模糊匹配。
+- **删会话连带清 hold 快照（审计修复 B2）**：订阅宿主 `on_session_delete` 钩子（VALID_HOOKS 闭集已含，提交后派发），`delete`/`prune` 时按完整标识清掉该会话的 hold 状态与冻结快照（`archive` 可恢复，不清）；防孤儿快照重放旧对话。删除发生时进程没在跑（钩子派不到）的，`register()` 加载时惰性扫孤儿兜底：状态里已无对应条目的快照一律丢弃（活动 parked 键除外）。
+- **回放按暂停代次（审计修复 B3）**：每个回放剧集记下所属暂停的 `armed_at`（代次标识）；重新 `/hold`（新代次）会丢弃旧快照与旧剧集，旧结案会话的上下文窗口不得被新暂停复用。
 
 ## 为什么叫 hold 不叫 pause
 
@@ -39,6 +42,7 @@
 
 - `tests/test_hold_state.py`：44 项离线断言（隔离 HERMES_HOME）：v1 tool-block 全链路 + park 武装/唤醒/中断/降级 + 快照重启存活 + 回放帧1整换/帧N纯追加/用户插话让位/最终回答收尾/缺快照干净退出 + 复停（re-park）。全过。
 - `tests/test_hold_expiry.py`：16 项离线断言（审计 2026-11-29，park 取消同步修订 2026-11-30；隔离临时 HERMES_HOME，绝不触碰线上 state.json）：armed 过期、held/park 老化过期（不再重挂/回放/拦工具、清理有反馈）、缺快照诚实降级、新鲜记录不误伤、CLI 续跑目标错配拒绝、重挂时间戳卫生、park 快照写入期间的 /unhold 唤醒不丢（Event 握手，不靠 sleep）、旧一代 park 的快照失败不降级新挂起。跑法：本目录 `python -m unittest discover -s tests`。
-- `hermes plugins doctor session-hold`：OK、0 WARN；注册面确认 `hooks=[pre_tool_call, pre_llm_call, post_api_request] middleware=[llm_execution, llm_request] commands=[hold, unhold]`。
+- `tests/test_hold_binding.py`：10 项离线断言（审计修复 B1/B2/B3，隔离临时 HERMES_HOME）：回注完整会话标识绑定（跨会话/无耐久信号拒绝、匹配放行）、删会话连带清状态与快照（delete/prune 清、archive 不清、按 bound_session_id 清路由键条目）、惰性孤儿清扫（register 丢孤儿、不误清活动件）、回放代次（重挂丢旧快照、新代次不复用旧剧集）。跑法：`python -B tests/test_hold_binding.py`。
+- `hermes plugins doctor session-hold`：OK、0 WARN；注册面确认 `hooks=[pre_tool_call, pre_llm_call, post_api_request, on_session_delete] middleware=[llm_execution, llm_request] commands=[hold, unhold]`。
 - **生效条件**：插件代码在进程启动时导入——v2 上线需重启 Hermes 后端（桌面端退出重开），然后**新会话**里 `/hold` 才带 park 能力。
 - 待真实链路验证：桌面端跑多步任务 → `/hold` → 杀进程重启 → `/unhold` → 观察是否无缝续跑（日志关键词 `parked at the API boundary` / `replayed frozen context`，在 `Data\logs\agent.log`）。

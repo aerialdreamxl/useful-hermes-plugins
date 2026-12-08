@@ -298,6 +298,27 @@ class SnapshotStore:
         except Exception:  # noqa: BLE001
             pass
 
+    def snapshot_keys(self) -> List[str]:
+        """枚举 frozen/ 里所有快照的 key（读每个文件的 key 字段）。供惰性孤儿清扫:
+        状态里没有对应条目的快照 = 会话已删/已结案但钩子没清到, 加载时兜底丢弃。
+        读不出 key 的残件不在此列（由 sweep 按残件清）。Never raises."""
+        out: List[str] = []
+        try:
+            frozen = self._base_getter() / "frozen"
+            if not frozen.is_dir():
+                return out
+            for path in list(frozen.glob("*.json")):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    k = data.get("key") if isinstance(data, dict) else None
+                    if isinstance(k, str) and k:
+                        out.append(k)
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
     def sweep(self, now: Optional[float] = None, force: bool = False) -> int:
         """Reap expired debris from the whole frozen dir (returns the count).
 
@@ -429,6 +450,7 @@ def make_park_middleware(state: Dict[str, dict], lock: threading.RLock,
                          keys_fn: Callable[[dict], Tuple[str, ...]],
                          park_ttl_secs: float = DEFAULT_PARK_TTL_SECS,
                          log_fn: Callable[[str], None] = lambda m: None,
+                         session_id_fn: Callable[[dict], str] = lambda ctx: "",
                          ) -> Callable[..., Any]:
     """The park seam: block the turn thread at the request boundary.
 
@@ -460,6 +482,11 @@ def make_park_middleware(state: Dict[str, dict], lock: threading.RLock,
             if fresh:
                 e.update(phase="held", held_at=time.time())
             e["parked_at"] = time.time()
+            # 绑定完整耐久会话 id（B1）: 回放/删除清理都按它做完整标识相等,
+            # 不再靠路由键尾段模糊认领。宿主没给信号时留空（回放宁缺毋滥）。
+            sid = str(session_id_fn(ctx) or "")
+            if sid:
+                e["bound_session_id"] = sid
             persist()
             return key, e, fresh, ev
 
@@ -553,6 +580,7 @@ def make_request_replay_middleware(state: Dict[str, dict], lock: threading.RLock
                                    keys_fn: Callable[[dict], Tuple[str, ...]],
                                    persist: Callable[[], None] = lambda: None,
                                    log_fn: Callable[[str], None] = lambda m: None,
+                                   session_id_fn: Callable[[dict], str] = lambda ctx: "",
                                    ) -> Callable[..., Any]:
     """The replay seam. While an entry is HELD with replay == "pending" (set
     by /unhold after a restart), this session's outgoing requests become pure
@@ -593,6 +621,14 @@ def make_request_replay_middleware(state: Dict[str, dict], lock: threading.RLock
                 key = next((k for k in keys
                             if state.get(k) and state[k].get("phase") == "held"
                             and state[k].get("replay") == "pending"), None)
+                # B1: 认领回注必须完整会话标识相等。条目在 park 时绑定了耐久
+                # session_id（bound_session_id）; 当前请求的耐久 id 与之不符, 或
+                # 宿主根本没给耐久信号 → 宁缺毋滥, 绝不把冻结上下文回注进别的会话。
+                if key is not None:
+                    bound = str(state[key].get("bound_session_id") or "")
+                    cur = str(session_id_fn(ctx) or "")
+                    if bound and cur != bound:
+                        key = None
             if key is None:
                 return _strip_our_kick()
             if int(episodes.get(key, {}).get("count", 0)) >= REPLAY_FRAME_CAP:
@@ -624,6 +660,13 @@ def make_request_replay_middleware(state: Dict[str, dict], lock: threading.RLock
                 return _end("wire-shape changed")
             frozen: List[Any] = snap["messages"]
             ep = episodes.get(key)
+            # B3: 回放按暂停代次。每个剧集记下它所属暂停的 armed_at（代次标识）;
+            # 条目被重新武装（新代次）后, 旧剧集不得复用其上下文窗口——就地丢弃,
+            # 从帧1重新开始。旧结案会话的残留剧集同样在这里被新代次顶掉。
+            gen = _as_ts(state.get(key, {}).get("armed_at"))
+            if ep is not None and _as_ts(ep.get("gen")) != gen:
+                episodes.pop(key, None)
+                ep = None
 
             if ep is None:
                 # ---- frame 1. The live tail row is this turn's prompt: a
@@ -638,7 +681,7 @@ def make_request_replay_middleware(state: Dict[str, dict], lock: threading.RLock
                 patched = copy.deepcopy(request)
                 patched[field] = replay_msgs
                 patched = _stamp_replay(patched)
-                episodes[key] = {"count": 1, "l1": len(live)}
+                episodes[key] = {"count": 1, "l1": len(live), "gen": gen}
                 log_fn(f"replayed frozen context (frame 1{', +user message' if keep_tail else ''})"
                        f" into session {key}")
                 return {"request": patched}

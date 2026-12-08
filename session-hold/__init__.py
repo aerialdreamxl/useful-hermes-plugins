@@ -214,6 +214,13 @@ def _mw_keys(ctx: dict) -> Tuple[str, ...]:
                       str((ctx or {}).get("session_id") or ""))
 
 
+def _ctx_session_id(ctx: dict) -> str:
+    """宿主在 middleware/钩子 ctx 里给的耐久会话 id（agent.session_id, 见
+    turn_api_call.py / turn_api_request.py 的 session_id= 传参）——这是完整会话
+    标识, 不是路由键尾段。查不到返回 ""（调用方宁缺毋滥）。"""
+    return str((ctx or {}).get("session_id") or "")
+
+
 def _mw_log(msg: str) -> None:
     logger.info("%s: %s", PLUGIN_ID, msg)
 
@@ -450,6 +457,39 @@ def _make_post_api_request() -> Callable[..., None]:
             logger.debug("%s: post_api_request failed open: %s", PLUGIN_ID, exc)
     return _post_api_request
 
+
+def _on_session_delete(session_id: str = "", reason: str = "", deleted_ids=None,
+                       **_: Any) -> None:
+    """删会话连带清它的 hold 状态与冻结快照（防孤儿快照重放旧对话）。
+    宿主 VALID_HOOKS 含 on_session_delete（hermes_cli/plugins.py 闭集, 提交后派发）,
+    直接订阅即可, 无需改宿主。只认 delete/prune（archive 可恢复, 不清）。
+    匹配口径=完整标识相等: 状态键本身, 或条目绑定的耐久会话 id（bound_session_id）。
+    本进程仍有 parked 线程的键跳过（其生命周期归 park 循环, 强清会砸阻塞中的回合）。"""
+    try:
+        if reason not in ("delete", "prune"):
+            return
+        ids = {str(x) for x in (deleted_ids or [session_id]) if x}
+        if session_id:
+            ids.add(str(session_id))
+        if not ids:
+            return
+        with _lock:
+            _load()
+            changed = False
+            for k in list(_state):
+                e = _state.get(k) or {}
+                bound = str(e.get("bound_session_id") or "")
+                if k in ids or (bound and bound in ids):
+                    if _freeze.PARKS.has_parked(k):
+                        continue  # 活动 parked 键归 park 循环管, 不在这里强清
+                    _state.pop(k, None)
+                    _SNAPSTORE.discard(k)
+                    changed = True
+            if changed:
+                _persist_locked()
+    except Exception as exc:  # noqa: BLE001 - housekeeping never breaks a delete
+        logger.debug("%s: on_session_delete cleanup failed open: %s", PLUGIN_ID, exc)
+
 # ------------------------------------------------------------ commands
 
 def _status_line(key: str) -> str:
@@ -476,7 +516,11 @@ def _arm_locked(key: str, kind: str) -> None:
     # Re-arming replaces the state dict: its identity is the park generation.
     e = _state.get(key, {})
     _freeze.PARKS.release(key, e)
-    stale = {"resume_note", "held_at", "parked_at", "replay", "last_tool", "park_expired"}
+    # 新代次不继承旧快照: 旧结案/旧暂停的冻结上下文不得被新暂停复用（B3）。
+    # park 循环自己会在落新快照前 rearm, 这里先清掉磁盘上的旧代次件。
+    _SNAPSTORE.discard(key)
+    stale = {"resume_note", "held_at", "parked_at", "replay", "last_tool", "park_expired",
+             "bound_session_id"}
     _state[key] = {k: v for k, v in e.items() if k not in stale}
     _state[key].update(phase="armed", armed_at=time.time(), armed_kind=kind, mode="park")
     _persist_locked()
@@ -612,6 +656,9 @@ def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", _make_pre_tool_call())
     ctx.register_hook("pre_llm_call", _make_pre_llm_call())
     ctx.register_hook("post_api_request", _make_post_api_request())
+    # 删会话连带清 hold 快照（B2）: 宿主 VALID_HOOKS 闭集已含 on_session_delete,
+    # 提交后派发（session_retention.emit_session_deleted）, 直接订阅, 不改宿主。
+    ctx.register_hook("on_session_delete", _on_session_delete)
     _freeze.set_agent_finder(_find_agent)
     # load()-time TTL housekeeping: expired orphans in frozen/ (a snapshot
     # whose session never came back) are reaped here, throttled per process;
@@ -621,15 +668,23 @@ def register(ctx) -> None:
         _load()
         if _freeze.reap_expired(_state, _SNAPSTORE):
             _persist_locked()
+        # B2 惰性兜底: on_session_delete 钩子是主清理路, 但删除发生时本进程可能
+        # 没在跑（钩子派不到）。加载时扫一遍 frozen/, 状态里已无对应条目的快照
+        # = 孤儿（会话已删/已结案）, 丢弃防重放旧对话。活动 parked 键除外。
+        for k in _SNAPSTORE.snapshot_keys():
+            if k not in _state and not _freeze.PARKS.has_parked(k):
+                _SNAPSTORE.discard(k)
     _SNAPSTORE.sweep()
     ctx.register_middleware(
         "llm_execution",
         _freeze.make_park_middleware(_state, _lock, _SNAPSTORE, _park_persist,
-                                     _mw_keys, log_fn=_mw_log))
+                                     _mw_keys, log_fn=_mw_log,
+                                     session_id_fn=_ctx_session_id))
     ctx.register_middleware(
         "llm_request",
         _freeze.make_request_replay_middleware(_state, _lock, _SNAPSTORE,
-                                               _mw_keys, _park_persist, log_fn=_mw_log))
+                                               _mw_keys, _park_persist, log_fn=_mw_log,
+                                               session_id_fn=_ctx_session_id))
     ctx.register_command("hold", _make_hold_command(),
                          description="Pause this session at the next API call, invisibly to "
                                      "the model (survives restarts); '/hold off' disarms, "
