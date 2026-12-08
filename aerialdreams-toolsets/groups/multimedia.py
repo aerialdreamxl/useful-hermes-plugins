@@ -433,6 +433,7 @@ def _upload_temp(path: str, model: str) -> str:
 
 _TASKS: dict = {}
 _TASK_TS: dict = {}
+_TASK_OWNER: dict = {}   # task_id -> 提交时的完整 session key（归属绑定，跨会话拒查）
 _TASKS_MAX = 64          # 最多留 64 条结果（每条含转写全文，不能只增不减）
 _TASKS_TTL = 7 * 86400   # 超过 7 天的旧结果顺手清掉
 _TASKS_LOCK = threading.Lock()
@@ -445,6 +446,7 @@ def _tasks_prune() -> None:
     for tid in [t for t, ts in _TASK_TS.items() if now - ts > _TASKS_TTL]:
         _TASK_TS.pop(tid, None)
         _TASKS.pop(tid, None)
+        _TASK_OWNER.pop(tid, None)
     if len(_TASKS) <= _TASKS_MAX:
         return
     for tid in sorted(_TASK_TS, key=lambda t: _TASK_TS.get(t, 0.0)):
@@ -452,13 +454,20 @@ def _tasks_prune() -> None:
             break
         _TASK_TS.pop(tid, None)
         _TASKS.pop(tid, None)
+        _TASK_OWNER.pop(tid, None)
 
 
-def _tasks_put(task_id: str, res: dict) -> None:
-    """落一条任务结果：带写入时间戳，顺手剪枝（防转写全文把进程内存撑爆）。"""
+def _tasks_put(task_id: str, res: dict, owner: str = "") -> None:
+    """落一条任务结果：带写入时间戳与归属会话，顺手剪枝。
+
+    owner 是提交/轮询时的完整 session key；只有非空才覆盖既有归属，
+    后台线程不带 owner 更新结果时不会把别人的任务认领走。
+    """
     with _TASKS_LOCK:
         _TASKS[task_id] = res
         _TASK_TS[task_id] = time.time()
+        if owner:
+            _TASK_OWNER[task_id] = owner
         _tasks_prune()
 
 
@@ -467,6 +476,12 @@ def _tasks_get(task_id: str):
     with _TASKS_LOCK:
         _tasks_prune()
         return _TASKS.get(task_id)
+
+
+def _tasks_owner(task_id: str) -> str:
+    """任务归属的完整 session key（未登记返回空串）。"""
+    with _TASKS_LOCK:
+        return _TASK_OWNER.get(task_id, "")
 
 
 def _session_key() -> str:
@@ -480,12 +495,16 @@ def _session_key() -> str:
     return os.environ.get("HERMES_SESSION_KEY", "")
 
 
-def _norm(key: str) -> str:
-    return (key or "").split(":")[-1].strip()
-
-
 def _live_agent(session_key: str):
-    target = _norm(session_key)
+    """按完整 session 标识相等认领 agent。
+
+    旧缺陷：按冒号尾段匹配——两个会话只要尾段（常是 user id）相同，
+    就会把 A 的转写完成注入 B 的 agent。现在要求候选标识与完整 key
+    逐字相等（去首尾空白），绝不按尾段认领。
+    """
+    target = (session_key or "").strip()
+    if not target:
+        return None
     try:
         srv = sys.modules.get("tui_gateway.server")
         if srv is not None:
@@ -495,9 +514,9 @@ def _live_agent(session_key: str):
                 agent = sess.get("agent")
                 if not agent:
                     continue
-                keys = {str(sid), str(sess.get("session_key") or ""),
-                        str(getattr(agent, "session_id", "") or "")}
-                if target and any(_norm(k) == target for k in keys if k):
+                keys = (str(sid), str(sess.get("session_key") or ""),
+                        str(getattr(agent, "session_id", "") or ""))
+                if any(k.strip() == target for k in keys if k):
                     return agent
     except Exception:
         pass
@@ -625,7 +644,8 @@ def _watch_task(task_id: str, session_key: str, label: str) -> None:
         except Exception:
             res = {"status": "poll_error"}
         if res.get("status") == "done":
-            _tasks_put(task_id, res)
+            # 归属随结果落表：后台重注入只认提交时的完整 session key
+            _tasks_put(task_id, res, owner=session_key)
             text = res.get("text") or ""
             out = os.path.join(config.scratch_dir("asr"), "asr_%s.txt" % task_id)
             try:
@@ -640,34 +660,43 @@ def _watch_task(task_id: str, session_key: str, label: str) -> None:
                 _steer(session_key, note)
             return
         if res.get("status") == "failed":
-            _tasks_put(task_id, res)
+            _tasks_put(task_id, res, owner=session_key)
             with _STEER_LOCK:
                 _steer(session_key, "【ASR 失败】任务 %s：%s" % (task_id, res.get("error")))
             return
         time.sleep(interval)
         interval = min(interval * 2.0, 30.0)  # 指数退避 5→10→20→30s 封顶
-    _tasks_put(task_id, {"status": "timeout", "task_id": task_id})
+    _tasks_put(task_id, {"status": "timeout", "task_id": task_id}, owner=session_key)
 
 
 def _asr(args: dict) -> str:
     action = (args.get("action") or "transcribe").strip().lower()
-    if action == "status":
+    if action in ("status", "result"):
         tid = args.get("task_id") or ""
         if not tid:
-            return err("status 需要 'task_id'")
-        try:
-            res = _asr_result(tid)
-        except Exception as e:
-            return err("poll: %s" % e)
-        _tasks_put(tid, res)
-        return ok({"task_id": tid, "status": res.get("status"),
-                   "text": res.get("text") if res.get("status") == "done" else "",
-                   "error": res.get("error", "")})
-    if action == "result":
-        tid = args.get("task_id") or ""
-        if not tid:
-            return err("result 需要 'task_id'")
-        res = _tasks_get(tid) or _asr_result(tid)
+            return err("%s 需要 'task_id'" % action)
+        # 归属校验：任务绑定提交时的完整 session key，跨会话查询直接拒绝，
+        # 不轮询、不返回任何内容（裸 task_id 不再能查任意会话的结果）。
+        owner = _tasks_owner(tid)
+        current = _session_key()
+        if owner and owner != current:
+            return err("task_id 不属于当前会话，拒绝查询（任务结果按提交会话隔离）")
+        if action == "status":
+            try:
+                res = _asr_result(tid)
+            except Exception as e:
+                return err("poll: %s" % e)
+            _tasks_put(tid, res, owner=current)
+            return ok({"task_id": tid, "status": res.get("status"),
+                       "text": res.get("text") if res.get("status") == "done" else "",
+                       "error": res.get("error", "")})
+        res = _tasks_get(tid)
+        if res is None:
+            try:
+                res = _asr_result(tid)
+            except Exception as e:
+                return err("poll: %s" % e)
+            _tasks_put(tid, res, owner=current)
         if res.get("status") != "done":
             return ok({"task_id": tid, "status": res.get("status", "unknown"),
                        "text": "", "error": res.get("error", ""),
@@ -700,19 +729,20 @@ def _asr(args: dict) -> str:
         sub = _asr_submit(src, language, bool(args.get("diarization")))
         session_key = _session_key()
         label = os.path.basename(src) if local else src[:80]
-        _tasks_put(sub["task_id"], {"status": "pending", "task_id": sub["task_id"]})
+        _tasks_put(sub["task_id"], {"status": "pending", "task_id": sub["task_id"]},
+                   owner=session_key)
         deadline = time.time() + wait_seconds
         interval = max(float(config.cfg("multimedia.asr.poll_interval", 5)), 1.0)
         while time.time() < deadline:
             res = _asr_result(sub["task_id"])
             if res.get("status") == "done":
-                _tasks_put(sub["task_id"], res)
+                _tasks_put(sub["task_id"], res, owner=session_key)
                 return ok({"action": "transcribe", "mode": "async", "task_id": sub["task_id"],
                            "status": "done", "text": res.get("text"),
                            "sentences": res.get("sentences", [])[:800],
                            "model": sub["model"]})
             if res.get("status") == "failed":
-                _tasks_put(sub["task_id"], res)
+                _tasks_put(sub["task_id"], res, owner=session_key)
                 return err("ASR 失败：%s" % res.get("error"))
             time.sleep(interval)
             interval = min(interval * 2.0, 30.0)  # 指数退避 5→10→20→30s 封顶

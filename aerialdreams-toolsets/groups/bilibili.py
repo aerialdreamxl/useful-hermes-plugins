@@ -179,8 +179,37 @@ def _danmaku(args: dict) -> str:
                "danmaku": items})
 
 
+def _fetch_subtitle_json(url: str):
+    """字幕 JSON 下载闸：HTTPS + B 站域白名单 + 禁重定向 + 绝不带 Cookie。
+
+    subtitle_url 由上游 player API 下发，属不可信输入：登录 Cookie 只用于
+    api.bilibili.com 的 player 查询，绝不能跟着字幕 URL 流向任何 CDN/外域。
+    白名单口径与流媒体下载一致（common.util._BILI_DOWNLOAD_HOSTS）。
+    """
+    import json
+    import urllib.error
+    import urllib.request
+    from ..common.util import UA, _NoRedirect, validate_bili_download_url
+    url_error = validate_bili_download_url(url)
+    if url_error:
+        raise ValueError(url_error)
+    req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                               "Referer": "https://www.bilibili.com/"})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=25) as r:
+            final_error = validate_bili_download_url(r.geturl())
+            if final_error:
+                raise ValueError("字幕下载响应 URL 不在允许名单")
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            raise ValueError("字幕下载拒绝跟随重定向")
+        raise
+
+
 def _parse_sub_body(url: str) -> list:
-    body = get_json(url)
+    body = _fetch_subtitle_json(url)
     if isinstance(body, dict):
         body = body.get("body") or []
     return [{"t": round(float(line.get("from", 0)), 1),

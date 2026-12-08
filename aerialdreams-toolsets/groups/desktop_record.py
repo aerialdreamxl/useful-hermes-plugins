@@ -76,6 +76,26 @@ def _spawn(cmd: list):
                            stderr=subprocess.DEVNULL)
 
 
+def _mp4_has_moov(path: str) -> bool:
+    """MP4 完整性粗校验：非空且文件里找得到 moov box。
+
+    ffmpeg 被 kill/提前退出时往往只留下 ftyp+mdat（没有 moov），文件非空
+    但不可播放——这种产物必须标 truncated，不能冒充成品。读失败按不完整处理。
+    """
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return False
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1048576)
+                if not chunk:
+                    return False
+                if b"moov" in chunk:
+                    return True
+    except OSError:
+        return False
+
+
 def _finish(task: dict, reason: str) -> dict:
     """Mark a task finished under the lock and drop it from the table."""
     with _lock:
@@ -87,7 +107,7 @@ def _finish(task: dict, reason: str) -> dict:
         _LAST.clear()
         _LAST.update({k: task.get(k) for k in
                       ("id", "pid", "path", "fps", "seconds", "started",
-                       "ended", "reason")})
+                       "ended", "reason", "truncated")})
     return dict(_LAST)
 
 
@@ -105,6 +125,9 @@ def _reap(proc, task_id: str) -> None:
     code = proc.poll()
     if code is None:          # wait() returned but process still alive: keep it
         return
+    if code != 0:
+        # 提前退出（非 -t 到点）：非空但没有 moov 的 MP4 是半文件，标 truncated
+        task["truncated"] = not _mp4_has_moov(task.get("path") or "")
     _finish(task, "finished" if code == 0 else "exit_%s" % code)
 
 
@@ -117,20 +140,40 @@ def _status_of(task: dict) -> dict:
 
 
 def _stop_locked(task: dict) -> dict:
+    """stop 只在确认进程已退出后才报 completed；确认不了保留任务报 unknown。
+
+    旧缺陷：force-kill 后无论 kill 异常还是第二次 wait 超时都删任务报
+    running=false——进程可能还活着，文件还在写，属假 stopped。现在确认不了
+    就保留任务（下次 stop 重试），绝不冒充已停止。
+    """
     proc = task["proc"]
+    exited = False
     try:
-        if proc.poll() is None:
+        if proc.poll() is not None:
+            exited = True
+        else:
             proc.terminate()
             try:
                 proc.wait(timeout=STOP_TIMEOUT)
+                exited = proc.poll() is not None
             except subprocess.TimeoutExpired:
                 proc.kill()
                 try:
                     proc.wait(timeout=STOP_TIMEOUT)
+                    exited = proc.poll() is not None
                 except subprocess.TimeoutExpired:
-                    pass
+                    exited = False
     except Exception:
-        pass
+        # terminate/kill/wait 任一异常：退出状态不可确认，按未退出处理
+        exited = False
+    if not exited:
+        with _lock:
+            task["stop_attempted"] = time.time()
+        return {"id": task["id"], "pid": task["pid"], "path": task["path"],
+                "running": True, "status": "unknown",
+                "warning": "无法确认 ffmpeg 已退出（kill 后仍无退出回执）；任务保留，"
+                           "请稍后重试 stop；当前文件可能仍在写入，不是成品",
+                "elapsed": round(time.time() - task["started"], 1)}
     # 用户主动 stop 或 -t 到点：保留已录制内容；只有空文件（ffmpeg 没来得及写出
     # 任何帧）才视为半文件清掉，避免留下 0 字节的坏 MP4。
     try:
@@ -138,9 +181,12 @@ def _stop_locked(task: dict) -> dict:
             _remove_quietly(task["path"])
     except OSError:
         pass
+    # 非空但不完整（无 moov）的 MP4 标 truncated，不冒充成品
+    task["truncated"] = not _mp4_has_moov(task["path"])
     summary = _finish(task, "stopped")
     return {"id": summary.get("id"), "pid": summary.get("pid"),
-            "path": summary.get("path"), "running": False,
+            "path": summary.get("path"), "running": False, "status": "completed",
+            "truncated": bool(summary.get("truncated")),
             "elapsed": round((summary.get("ended") or time.time())
                             - (summary.get("started") or time.time()), 1)}
 

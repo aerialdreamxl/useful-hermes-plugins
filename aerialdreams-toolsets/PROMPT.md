@@ -1,12 +1,13 @@
 # 「AerialdreamXL 的 Hermes 工具套组」需求书
 
-版本：v0.9（2026-12-07，电商按平台拆分 + 链动小铺接入）
+版本：v0.9.1（2026-12-08，审计修复批次 F1–F4：字幕凭证隔离/录屏 stop 诚实化/ASR 会话归属/小红书同账号串行）
 状态：**已落代码；验收结果见 §12 实施实录**
 源码基线：Hermes v0.23.6（install: `D:\01-AI\Hermes-Agent\Data\hermes-agent`，本地 a6d60eda2a），机制锚点均在该树实读验证。
 
 ## 0. 变更记录
 
 - v0.9（2026-12-07 电商按平台拆分）：`commerce-read` 改为每个平台一个只读工具，各走 `commerce.<jd|taobao|goofish|liandong>_enabled` 子开关，`group_commerce_enabled` 保留为总闸。新增 `liandong_shop`（链动小铺公开店铺 info/categories/goods，默认注册）；`taobao_shop`、`goofish_search` 为只返回「尚未实现」的占位，默认不注册。工具总数 39→42，默认注册 23→24。
+- v0.9.1（2026-12-08 审计修复批次 F1–F4，repair 树）：①B 站字幕下载凭证隔离——匿名/账号字幕路改走 `_fetch_subtitle_json`（HTTPS + B 站域白名单 + 禁重定向 + 不带 Cookie），登录 Cookie 只留在 player API；②录屏 stop 诚实化——确认不了进程退出就保留任务报 `unknown`+警告（下次 stop 重试），非空无 moov 的 MP4 标 `truncated`，不冒充成品；③ASR 任务归属绑定完整 session key——跨会话拿裸 task_id 查询拒绝且不泄内容，重注入只认完整标识逐字相等的 agent（废除冒号尾段匹配）；④小红书同账号跨 worker 有界串行——内存锁+磁盘锁文件双层，等锁超 30 秒响亮拒绝，不同账号互不阻塞。新增 `tests/test_bilibili_subtitle_guard.py`（13 例）、`tests/test_xhs_queue.py`（5 例），`test_screen_record.py` 22→28 例、`test_asr_result_isolation.py` 20→26 例；全量 226 例离线通过（含另路 remotes 修复）。工具面与开关不变。
 - v0.1：初稿，B 站拆分 + 单一「搬家合并」路线 + 开放在裁决。
 - v0.2：B 站口径钉死为「口径 B——需要登录的才划到 unsafe」；工具面扩为四组；其余想法改走 Python+Skill；remotes 与 androiduse 列二期。
 - v0.3：默认全注册；ASR 支持等待/异步提交/完成后 steer 回会话；multimedia-utils 增加 `dashscope_qwenomni_analysis`（Qwen-Omni 音视频分析，模型/端点/密钥可配）。
@@ -97,7 +98,7 @@ aerialdreams-toolsets/
 | `bili_video_info` | 迁入 | 视频元数据（分P/cid/stat） |
 | `bili_comments` | 迁入 | 顶层评论读取 |
 | `bili_danmaku` | 迁入 | 弹幕读取 |
-| `bili_subtitle` | 迁入 | 匿名 CC 字幕 |
+| `bili_subtitle` | 迁入 | 匿名 CC 字幕；subtitle_url 下载走独立闸（HTTPS+B 站域白名单+禁重定向+不带 Cookie，v0.9.1） |
 | `bili_download` | 迁入 | 匿名画质上限下载；新增 `audio_only` |
 | `bili_user_info` | 新增 | UP 资料卡（昵称/粉丝/简介/作品数） |
 | `bili_user_videos` | 新增 | 按 UP 拉作品列表（分页/排序） |
@@ -108,7 +109,7 @@ aerialdreams-toolsets/
 | `bili_collection` | 新增 | 合集/系列视频列表 |
 | `bili_dynamic` | 换组 | UP 动态；账号 Cookie 只读 |
 | `bili_history` | 换组 | 播放历史；账号 Cookie 只读 |
-| `bili_subtitle_ai` | 换组 | 登录后 AI 字幕；账号 Cookie 只读 |
+| `bili_subtitle_ai` | 换组 | 登录后 AI 字幕；账号 Cookie 只读；字幕下载与匿名路同闸（不带 Cookie，v0.9.1） |
 
 ### 5.2 `bilibili_unsafe`（需要登录）
 
@@ -129,7 +130,7 @@ aerialdreams-toolsets/
 | 工具 | 说明 |
 |---|---|
 | `ffmpeg` | `action=probe/convert/trim/mux/extract_audio/extract_frames/thumbnail/burn_subtitle/gif`；输入统一绝对路径（媒体扩展名 + 2GB 大小硬校验）；输出钳制在 scratch realpath 范围内且默认拒绝覆盖，`output`/`filename` 只能落在 scratch 内 |
-| `dashscope_asr` | `action=transcribe/status/result`；短音频走 `qwen3-asr-flash`（同步，本地 base64 / URL），长音频走 `qwen3-asr-flash-filetrans`（异步）；本地 `source` 限 scratch/plugin-data realpath 范围 + 媒体扩展名/MIME + 100MB 硬校验；`wait_seconds`（默认 300，上限 1800）内轮询，超时返回 task_id 并后台继续；完成时 `agent.steer()` 把结果送回原会话 |
+| `dashscope_asr` | `action=transcribe/status/result`；短音频走 `qwen3-asr-flash`（同步，本地 base64 / URL），长音频走 `qwen3-asr-flash-filetrans`（异步）；本地 `source` 限 scratch/plugin-data realpath 范围 + 媒体扩展名/MIME + 100MB 硬校验；`wait_seconds`（默认 300，上限 1800）内轮询，超时返回 task_id 并后台继续；完成时 `agent.steer()` 把结果送回原会话。任务归属绑定完整 session key（v0.9.1）：`status`/`result` 只允许归属会话查询，跨会话拿裸 task_id 拒绝且不泄内容；重注入只认完整标识逐字相等的 agent |
 | `dashscope_qwenomni_analysis` | 音视频交给可配置的 Qwen-Omni 模型分析：`source`（scratch/plugin-data 内本地路径、http(s) URL 或 ≤10MB data URI）、`prompt`（自定义，必填）、`model`（默认取 settings）；本地 base64 <10MB 直接传；超限先用 ffmpeg 压缩（降码率/分辨率）再试，仍超 10MB 则截取到约 9.9MB 的位置并把「已截断、后续未分析」告知模型；返回完整分析文本 + usage |
 
 ### 5.4 `desktop-utils`（Windows）
@@ -138,7 +139,7 @@ aerialdreams-toolsets/
 |---|---|
 | `clipboard` | `action=read/write`，文本剪贴板；PowerShell `Get-Clipboard/Set-Clipboard` |
 | `screenshot` | `target=full/region/window`；输出 PNG 到 scratch，返回路径（供 `vision_analyze`） |
-| `screen_record` | `action=start/stop/status`；ffmpeg gdigrab 全桌面按需录制，默认 10fps/60 秒、上限 30fps/300 秒，`-t` 硬超时；输出 MP4 到 scratch，单任务、拒绝覆盖、后台回收 |
+| `screen_record` | `action=start/stop/status`；ffmpeg gdigrab 全桌面按需录制，默认 10fps/60 秒、上限 30fps/300 秒，`-t` 硬超时；输出 MP4 到 scratch，单任务、拒绝覆盖、后台回收。stop 只报确认过的状态（v0.9.1）：确认不了退出保留任务报 unknown+警告（下次 stop 重试），非空无 moov 的 MP4 标 truncated |
 
 隐私约束：工具只在显式调用时动作，不后台抓取；截图与录屏默认只存 scratch，不做常驻锁窗陪看。
 
@@ -163,7 +164,7 @@ aerialdreams-toolsets/
 
 | 工具 | 说明 |
 |---|---|
-| `xhs` | `action=me/search/detail`，只读；`xiaohongshu.cookie_json_path` 仿 B 站导出文件配置；xhshow/httpx 在独立 PM side-env，Cookie 仅经 stdin；跨调用 4–9 秒随机间隔，page≤2、page_size≤20；detail 必须带 `xsec_token`；不提供评论、创作者主页或写操作 |
+| `xhs` | `action=me/search/detail`，只读；`xiaohongshu.cookie_json_path` 仿 B 站导出文件配置；xhshow/httpx 在独立 PM side-env，Cookie 仅经 stdin；跨调用 4–9 秒随机间隔，page≤2、page_size≤20；detail 必须带 `xsec_token`；不提供评论、创作者主页或写操作。同账号跨 worker 有界串行（v0.9.1）：内存锁+磁盘锁文件双层，等锁超 30 秒响亮拒绝，不同账号互不阻塞 |
 
 ### 5.8 `commerce-read`
 
@@ -290,6 +291,14 @@ aerialdreams-toolsets/
 - **测试运行方式**：离线测试必须用 Hermes 自己的运行环境并带上 Hermes 源码目录；便携版 Python 缺 `ruamel`，不带源码目录则找不到 `tools`/`agent` 包，两种情况都会成批报导入错误，与插件代码无关。
 - **电商按平台拆分与链动小铺接入（2026-12-07，v0.9）**：`commerce-read` 改为逐平台开关，新增 `liandong_shop`，淘宝/闲鱼为占位。真机对一家在营店铺跑通 `info`（店名、累计销量 187774、保证金 100、各货架数量、开店时间）、`categories`（`card` 类型 12 个分类）和 `goods`（一个分类共 16 件、取一页 3 件）；对不存在的 token 返回「店铺链接不存在」。实现时对照店铺前端代码确认了两个之前记录里没有的必填项：分类与商品列表都要带货架类型 `goods_type`（取值 `card/article/resource/equity`），`goods` 的分类 ID 传 -1 得到空列表。全量离线测试 185 例通过，`hermes plugins validate` 通过。
 - **限流冷却只在本进程内生效**：Hermes 重启后冷却计时清零；冷却期间换用浏览器等其他方式访问同一站点仍可能加重封禁。
+
+### 审计修复坑账（2026-12-08，v0.9.1，F1–F4，repair 树）
+
+- **字幕 URL 是不可信输入（F1）**：`subtitle_url` 由上游 player API 下发，旧实现把带登录 Cookie 的请求头直接用于该 URL 的下载——上游返回意外目标即 Cookie 外泄。修法：下载一律不带 Cookie，HTTPS + 与流媒体下载同一份 host 白名单（`common/util.py::_BILI_DOWNLOAD_HOSTS`，不凭记忆发明域名），`_NoRedirect` 禁跟随 + 最终 URL 复核。坑：白名单校验函数 `validate_bili_download_url` 已存在于 common/util.py，复用它而不是另写一套；匿名路 `_parse_sub_body` 与账号路 `_subtitle_ai` 必须同改，只改一处会留半个洞。
+- **stop 的「确认退出」与「删任务」必须同真同假（F2）**：旧实现 force-kill 后无论 kill 异常还是第二次 wait 超时都删任务报 running=false，属假 stopped。修法：`exited` 标志只在 poll() 拿到非 None 退出码时置真；确认不了就保留任务、报 `status:"unknown"`+`running:true`+警告，下次 stop 重试。坑：①基线测试 `test_stop_kills_after_bounded_wait` 原断言 `_TASKS=={}` 编码的正是这个 bug 契约，修复后必须同步改断言（保留任务+unknown），其余 21 条基线契约不动；②MP4 完整性粗校验用「文件里找 moov box」，测试夹具别用 `b"partial-no-moov"` 这种字面含 "moov" 的字节串（会假阳性），用真实 ftyp 头+填充；③FakeProc 的 terminate/kill 会立刻置 returncode，模拟「kill 后仍不退出」必须同时覆写 kill 不置 returncode，否则测不到 unknown 分支。
+- **session key 尾段匹配是串台洞（F3）**：key 形如 `<ns>:<platform>:<chat_type>:...:<user>`，尾段常是 user id；两个会话尾段相同，旧 `_norm` 尾段匹配就把 A 的转写完成 steer 进 B 的 agent，裸 task_id 还能跨会话查任意结果。修法：任务表加 `_TASK_OWNER`（task_id→完整 key），提交/轮询/后台落表都绑归属；`status`/`result` 先验归属，跨会话直接 err、不轮询不泄内容；`_live_agent` 改完整标识逐字相等。坑：①`_tasks_put` 的 owner 参数只在非空时覆盖既有归属，后台线程不带 owner 更新结果不会把别人的任务认领走；②`_watch_task` 的 done/failed/timeout 三处落表都要带 owner，漏一处该任务就变「无主」可被任意会话查；③测试里 patch `_TASKS`/`_TASK_TS` 时必须连 `_TASK_OWNER` 一起 patch，否则归属表跨用例残留。
+- **同账号并发风暴要用双层锁（F4）**：旧实现每次子进程调用各自读 Cookie、各自 sleep，同账号多个 worker 同时打平台。修法：组层按账号指纹（web_session+a1 的 sha256 前 16 位）上进程内 threading.Lock + plugin-data 磁盘锁文件（O_EXCL 原子创建）双层锁，等锁超 LOCK_TIMEOUT=30s 响亮拒绝；worker 结束/异常都在 finally 释放，崩溃残留锁超 180s 按陈旧回收。坑：①锁必须在 `_validate`/`load_cookies` 之后才抢——参数错误/缺 Cookie 不该占锁；②磁盘锁文件只写 pid+时间戳，绝不写 Cookie；③worker 以 -I 独立进程运行、一次调用一个进程，进程内节流账本跨调用天然清零，别在 worker 里造「跨调用 sleep 账本」去和假 sleep 测试夹具较劲（本次实测：`_rate_wait` 的 4–9s 随机间隔契约由组层串行保证即可，worker 侧保留原 `_rate_wait` 不动，另加 `_cookie_fingerprint` 助手供按键复用）；④不同账号必须互不阻塞，测试用「第二个账号的 worker 能否立刻启动」断言，别用墙钟等待时长（会被第一个账号的占位时长污染）。
+- **离线测试运行器**：每轮新建空 HOME（HERMES_HOME/HOME/USERPROFILE/TMP/TEMP/TMPDIR 同指），PYTHONUTF8=1，PYTHONPATH=宿主源码;树根，audit hook 禁一切非 loopback socket；解释器用 PM venv 的 python.exe 一律 -B。RED 必须在 before 冻结副本上真实跑红再改源码，GREEN 后全量 discover 复核（含另路已改的 test_remotes.py）。
 ---
 
 ## 脱敏记录（公开版，2026-11-10）

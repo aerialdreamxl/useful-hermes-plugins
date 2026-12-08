@@ -51,6 +51,20 @@ def _rate_wait() -> float:
     return seconds
 
 
+def _cookie_fingerprint(cookies: dict) -> str:
+    """账号指纹（sha256 前 16 位）：只用作节流账本键，绝不落 Cookie 原文。
+
+    同账号的「跨 worker 有界串行 + 等锁超时响亮拒绝」由组层的内存锁 + 磁盘锁
+    双层承担（groups/xiaohongshu.py::_acquire_account，stdlib、无新依赖）。
+    worker 以 -I 独立进程运行、一次调用一个进程，进程内不再重复造跨进程状态；
+    这里只保留账号指纹助手，供节流/诊断按键复用，每次调用仍走 _rate_wait 的
+    4–9 秒随机间隔。
+    """
+    import hashlib
+    material = "%s|%s" % (cookies.get("web_session", ""), cookies.get("a1", ""))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
 def _search_notes(payload: dict, xhs) -> tuple:
     keyword = str(payload.get("keyword") or "").strip()
     if not keyword:

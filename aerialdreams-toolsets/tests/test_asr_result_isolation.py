@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from email.message import Message
+from types import SimpleNamespace
 from unittest import mock
 
 # 插件目录带连字符，只能走 importlib（父目录进 sys.path）
@@ -275,6 +276,102 @@ class ConfirmWordingTest(unittest.TestCase):
 
     def test_section_under_max_chars(self):
         self.assertLessEqual(len(pkg._SECTION), 2400)
+
+
+class SessionOwnershipTest(unittest.TestCase):
+    """审计 F3：任务归属绑定完整 session 标识；跨会话查询拒绝且不泄内容。"""
+
+    KEY_A = "default:telegram:group:-100123:456"
+    KEY_B = "default:telegram:group:-100999:456"   # 尾段相同，前缀不同
+
+    def setUp(self):
+        self._old_settings = dict(mm.config._settings)
+        mm.config.set_settings({})
+        self._tasks = mock.patch.object(mm, "_TASKS", {})
+        self._ts = mock.patch.object(mm, "_TASK_TS", {})
+        self._owner = mock.patch.object(mm, "_TASK_OWNER", {})
+        self._tasks.start()
+        self._ts.start()
+        self._owner.start()
+        self.addCleanup(self._tasks.stop)
+        self.addCleanup(self._ts.stop)
+        self.addCleanup(self._owner.stop)
+
+    def tearDown(self):
+        mm.config.set_settings(self._old_settings)
+
+    def _as_session(self, key):
+        return mock.patch.object(mm, "_session_key", return_value=key)
+
+    def test_same_tail_different_prefix_not_claimed_by_live_agent(self):
+        agent_a = SimpleNamespace(session_id="456", steer=mock.Mock())
+        srv = SimpleNamespace(_sessions={
+            "sA": {"agent": agent_a, "session_key": self.KEY_A},
+        })
+        with mock.patch.dict(sys.modules, {"tui_gateway.server": srv}):
+            # 尾段都是 456：旧实现按尾段匹配会把 B 的完成注入 A 的 agent
+            self.assertIs(mm._live_agent(self.KEY_B), None)
+            self.assertIs(mm._live_agent(self.KEY_A), agent_a)
+
+    def test_result_cross_session_refused_without_content(self):
+        mm._tasks_put("t-owned", {"status": "done", "task_id": "t-owned",
+                                  "text": "机密转写内容"}, owner=self.KEY_A)
+        with self._as_session(self.KEY_B), \
+                mock.patch.object(mm, "_asr_poll") as poll:
+            res = json.loads(mm._asr({"action": "result", "task_id": "t-owned"}))
+        self.assertFalse(res["ok"])
+        self.assertNotIn("机密转写内容", json.dumps(res, ensure_ascii=False))
+        poll.assert_not_called()
+
+    def test_status_cross_session_refused_without_polling(self):
+        mm._tasks_put("t-owned", {"status": "done", "task_id": "t-owned",
+                                  "text": "机密转写内容"}, owner=self.KEY_A)
+        with self._as_session(self.KEY_B), \
+                mock.patch.object(mm, "_asr_poll") as poll:
+            res = json.loads(mm._asr({"action": "status", "task_id": "t-owned"}))
+        self.assertFalse(res["ok"])
+        self.assertNotIn("机密转写内容", json.dumps(res, ensure_ascii=False))
+        poll.assert_not_called()
+
+    def test_owner_session_can_read_result(self):
+        mm._tasks_put("t-owned", {"status": "done", "task_id": "t-owned",
+                                  "text": "自己的转写"}, owner=self.KEY_A)
+        with self._as_session(self.KEY_A):
+            res = json.loads(mm._asr({"action": "result", "task_id": "t-owned"}))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["text"], "自己的转写")
+
+    def test_watch_task_binds_owner_and_steers_only_full_match(self):
+        agent_a = SimpleNamespace(session_id="456", steer=mock.Mock())
+        srv = SimpleNamespace(_sessions={
+            "sA": {"agent": agent_a, "session_key": self.KEY_A},
+        })
+        done = {"status": "done", "task_id": "t-watch", "text": "全文",
+                "sentences": []}
+        with mock.patch.object(mm, "_asr_result", return_value=done), \
+                mock.patch.dict(sys.modules, {"tui_gateway.server": srv}), \
+                mock.patch.object(mm.time, "sleep"):
+            mm._watch_task("t-watch", self.KEY_B, "audio")
+        agent_a.steer.assert_not_called()
+        # 任务结果仍落表，但归属是 B
+        with self._as_session(self.KEY_A), \
+                mock.patch.object(mm, "_asr_poll") as poll:
+            res = json.loads(mm._asr({"action": "result", "task_id": "t-watch"}))
+        self.assertFalse(res["ok"])
+        poll.assert_not_called()
+
+    def test_watch_task_steers_exact_owner(self):
+        agent_b = SimpleNamespace(session_id="456", steer=mock.Mock())
+        srv = SimpleNamespace(_sessions={
+            "sB": {"agent": agent_b, "session_key": self.KEY_B},
+        })
+        done = {"status": "done", "task_id": "t-watch2", "text": "全文",
+                "sentences": []}
+        with mock.patch.object(mm, "_asr_result", return_value=done), \
+                mock.patch.dict(sys.modules, {"tui_gateway.server": srv}), \
+                mock.patch.object(mm.time, "sleep"):
+            mm._watch_task("t-watch2", self.KEY_B, "audio")
+        agent_b.steer.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -559,7 +559,10 @@ def _subtitle_ai(args: dict) -> str:
         row = {"lan": s.get("lan"), "name": s.get("lan_doc"), "ai": s.get("ai_type"),
                "lines": []}
         try:
-            body = get_json(url, headers=h)
+            # 字幕下载走独立闸：不带登录 Cookie、白名单域、禁重定向
+            # （Cookie 只用于上面的 player API 查询，绝不随 subtitle_url 外流）
+            from .bilibili import _fetch_subtitle_json
+            body = _fetch_subtitle_json(url)
             if isinstance(body, dict):
                 body = body.get("body") or []
             row["lines"] = [{"t": round(float(x.get("from", 0)), 1),

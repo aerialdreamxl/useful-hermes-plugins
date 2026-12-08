@@ -8,9 +8,12 @@ Cookie, validates arguments and shapes the JSON answer.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import threading
+import time
 from typing import Optional
 
 from ..common import config
@@ -29,6 +32,100 @@ _BAD_CHARS = ("\r", "\n", ";", " ", "\t")
 _DOMAIN = "xiaohongshu.com"
 _TITLE_LIMIT = 200
 _DESC_LIMIT = 2000
+
+# ---------------------------------------------------------------------------
+# 同账号跨 worker 有界串行（内存 + 磁盘双层节流，stdlib，无新依赖）
+# 内存层：进程内按账号互斥；磁盘层：plugin-data 下按账号指纹的锁文件，
+# 跨进程（多个 Hermes 实例/worker）同样串行。锁超时响亮拒绝，不静默排队。
+# ---------------------------------------------------------------------------
+LOCK_TIMEOUT = 30.0      # 等锁上限（秒）：超过即拒绝，绝不无限排队
+_LOCK_POLL = 0.2         # 抢锁轮询间隔
+_LOCK_STALE = 180.0      # 锁文件超过此时长视为陈旧（worker 硬超时 90s + 余量）
+_MEM_LOCKS: dict = {}    # account_id -> threading.Lock
+_MEM_GUARD = threading.Lock()
+
+
+def _account_id(cookies: dict) -> str:
+    """账号指纹：web_session+a1 的 sha256 前 16 位（不落 Cookie 原文）。"""
+    material = "%s|%s" % (cookies.get("web_session", ""), cookies.get("a1", ""))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _mem_lock(account_id: str):
+    with _MEM_GUARD:
+        lock = _MEM_LOCKS.get(account_id)
+        if lock is None:
+            lock = threading.Lock()
+            _MEM_LOCKS[account_id] = lock
+        return lock
+
+
+def _lock_path(account_id: str) -> str:
+    return os.path.join(config.plugin_data_dir(), "xhs_lock_%s.json" % account_id)
+
+
+def _read_lock(path: str):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _take_file_lock(path: str) -> bool:
+    """O_EXCL 原子创建锁文件；已存在时只回收陈旧锁（持有者可能已崩溃）。"""
+    payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        info = _read_lock(path)
+        ts = float((info or {}).get("ts") or 0)
+        if info is not None and time.time() - ts <= _LOCK_STALE:
+            return False
+        try:
+            os.remove(path)   # 陈旧锁：清理后重试一次原子创建
+        except OSError:
+            return False
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except OSError:
+            return False
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+    except OSError:
+        return False
+    return True
+
+
+def _acquire_account(cookies: dict) -> tuple:
+    """同账号双层抢锁；超时返回 (None, 错误文案)，绝不静默排队过久。"""
+    account_id = _account_id(cookies)
+    deadline = time.time() + LOCK_TIMEOUT
+    mem = _mem_lock(account_id)
+    if not mem.acquire(timeout=max(0.0, deadline - time.time())):
+        return None, ("同账号已有小红书请求在进行，等锁超过 %.0f 秒，拒绝本次调用；"
+                      "请稍后重试（同账号跨 worker 串行）" % LOCK_TIMEOUT)
+    path = _lock_path(account_id)
+    while not _take_file_lock(path):
+        if time.time() >= deadline:
+            mem.release()
+            return None, ("同账号已有小红书请求在进行（跨进程锁），等锁超过 %.0f 秒，"
+                          "拒绝本次调用；请稍后重试（同账号跨 worker 串行）" % LOCK_TIMEOUT)
+        time.sleep(_LOCK_POLL)
+    return (mem, path), ""
+
+
+def _release_account(held) -> None:
+    mem, path = held
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    mem.release()
 
 
 def cookie_json_path() -> str:
@@ -200,13 +297,20 @@ def handler(args: dict, **kwargs) -> str:
     cookies, error = load_cookies()
     if error:
         return err(error)
-    interpreter = sideenv.environment_interpreter(SIDENV, REQUIREMENTS, allow_install=True)
-    if not interpreter:
-        return err("隔离环境 %s 不可用（需 %s；自动创建失败）" % (SIDENV, ", ".join(REQUIREMENTS)))
+    # 同账号跨 worker 有界串行：抢不到锁（超时）响亮拒绝，不并发起 worker
+    held, error = _acquire_account(cookies)
+    if error:
+        return err(error)
     try:
-        result = sideenv.run_worker(interpreter, WORKER, dict(payload, cookies=cookies), timeout=90)
-    except Exception as e:
-        return err("side-env worker 失败：%s" % _redact(str(e), cookies))
+        interpreter = sideenv.environment_interpreter(SIDENV, REQUIREMENTS, allow_install=True)
+        if not interpreter:
+            return err("隔离环境 %s 不可用（需 %s；自动创建失败）" % (SIDENV, ", ".join(REQUIREMENTS)))
+        try:
+            result = sideenv.run_worker(interpreter, WORKER, dict(payload, cookies=cookies), timeout=90)
+        except Exception as e:
+            return err("side-env worker 失败：%s" % _redact(str(e), cookies))
+    finally:
+        _release_account(held)
     if not isinstance(result, dict) or not result.get("ok"):
         message = _redact(str((result or {}).get("error") if isinstance(result, dict)
                               else "worker 无返回") or "worker 无返回", cookies)

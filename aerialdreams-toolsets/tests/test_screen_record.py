@@ -280,7 +280,11 @@ class StopStatus(Base):
         bounded = [w for w in real.waits if w is not None]
         self.assertEqual(bounded, [rec.STOP_TIMEOUT, rec.STOP_TIMEOUT])  # terminate 后 kill 再 wait
         self.assertEqual(real.killed, 1)
-        self.assertEqual(rec._TASKS, {})
+        # F2 修复后的契约：kill 后仍无退出回执＝确认不了退出，任务必须保留
+        # （旧契约是照删任务报 stopped，属假状态；见 StopHonesty 套件）
+        self.assertEqual(len(rec._TASKS), 1)
+        self.assertEqual(s.get("status"), "unknown")
+        self.assertTrue(s.get("running"))
 
 
 class Recycle(Base):
@@ -369,6 +373,103 @@ class Injection(Base):
         self.assertNotIn("shell", self.popen_calls[0].kwargs)
         self.assertTrue(all(isinstance(c, str) for c in cmd))
         self.assertIn("stdin", self.popen_calls[0].kwargs)
+
+
+class StopHonesty(Base):
+    """审计 F2：确认不了进程退出就不得报 stopped；非空但不完整的 MP4 标 truncated。"""
+
+    def _stuck_proc(self):
+        real = self.proc
+        real.terminate = lambda: None
+
+        def stuck(timeout=None):
+            real.waits.append(timeout)
+            raise rec.subprocess.TimeoutExpired("ffmpeg", timeout)
+
+        real.wait = stuck
+        real.kill = lambda: setattr(real, "killed", real.killed + 1)  # kill 后仍不退出
+        return real
+
+    def test_unconfirmable_kill_keeps_task_and_reports_unknown(self):
+        self.start_ok()
+        self._stuck_proc()
+        s = self.call(action="stop")
+        self.assertTrue(s["ok"])
+        self.assertNotEqual(s.get("status"), "completed")
+        self.assertTrue(s.get("status") == "unknown" or s.get("running") is True, s)
+        self.assertTrue(s.get("warning"), "确认不了退出必须带警告")
+        self.assertEqual(len(rec._TASKS), 1, "确认不了退出不得删任务")
+
+    def test_stop_retry_after_unconfirmable_then_success(self):
+        r = self.start_ok()
+        # 先落一个非空无 moov 的半文件（stop 前就在盘上，避免与回收线程竞态）
+        with open(r["path"], "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"x" * 64)
+        real = self._stuck_proc()
+        s1 = self.call(action="stop")
+        self.assertNotEqual(s1.get("status"), "completed")
+        # 第二次 stop：wait 这次返回退出码，但 poll 在 wait 之后才反映出退出
+        # （模拟真实 Popen：退出回执只在 wait 里回收），确保走的是 stop 确认路径
+        def wait_then_exit(timeout=None):
+            real.waits.append(timeout)
+            real.returncode = -9
+            return -9
+        real.wait = wait_then_exit
+        s2 = self.call(action="stop")
+        self.assertTrue(s2["ok"])
+        self.assertEqual(s2.get("status"), "completed")
+        self.assertFalse(s2["running"])
+        self.assertEqual(rec._TASKS, {})
+        self.assertTrue(os.path.exists(r["path"]))
+        self.assertTrue(s2.get("truncated"), "非空但无 moov 的 MP4 必须标 truncated")
+
+    def test_kill_exception_keeps_task(self):
+        self.start_ok()
+        real = self.proc
+        real.terminate = lambda: None
+
+        def stuck(timeout=None):
+            real.waits.append(timeout)
+            raise rec.subprocess.TimeoutExpired("ffmpeg", timeout)
+
+        real.wait = stuck
+
+        def boom():
+            raise OSError("kill failed")
+
+        real.kill = boom
+        s = self.call(action="stop")
+        self.assertTrue(s["ok"])
+        self.assertNotEqual(s.get("status"), "completed")
+        self.assertEqual(len(rec._TASKS), 1, "kill 异常不得删任务")
+
+    def test_confirmed_stop_marks_truncated_when_no_moov(self):
+        r = self.start_ok()
+        with open(r["path"], "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"x" * 64)  # 有 ftyp 无 moov
+        s = self.call(action="stop")
+        self.assertTrue(s["ok"])
+        self.assertEqual(s.get("status"), "completed")
+        self.assertTrue(s.get("truncated"))
+        self.assertTrue(os.path.exists(r["path"]))
+
+    def test_confirmed_stop_with_moov_is_not_truncated(self):
+        r = self.start_ok()
+        with open(r["path"], "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00\x00\x00\x10moov" + b"x" * 64)
+        s = self.call(action="stop")
+        self.assertTrue(s["ok"])
+        self.assertEqual(s.get("status"), "completed")
+        self.assertFalse(s.get("truncated"))
+
+    def test_reaper_marks_truncated_on_nonzero_exit(self):
+        r = self.start_ok(seconds=1)
+        with open(r["path"], "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"y" * 32)
+        self.proc.returncode = 1
+        rec._reap(self.proc, list(rec._TASKS)[0])
+        self.assertEqual(rec._TASKS, {})
+        self.assertTrue(rec._LAST.get("truncated"), "提前退出且无 moov 必须标 truncated")
 
 
 if __name__ == "__main__":

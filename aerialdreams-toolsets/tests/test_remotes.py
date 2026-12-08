@@ -2,6 +2,7 @@
 import importlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -38,6 +39,30 @@ class SerialTest(unittest.TestCase):
 
     def _call(self, **args):
         return json.loads(self.ctx.tools["remote_shell"](args))
+
+    def test_missing_or_noninteger_baud_rejected_before_approval_or_worker(self):
+        self.run_worker.return_value = {"ok": True}
+        with patch.object(remotes, "require_write_approval") as approve:
+            for action in ("read", "write"):
+                for params in ({}, {"baud": None}, {"baud": "9600"}, {"baud": 9600.5}):
+                    with self.subTest(action=action, params=params):
+                        out = self._call(action=action, port="COM3", command="AT", **params)
+                        self.assertFalse(out["ok"])
+                        self.assertIn("baud", out["error"])
+        approve.assert_not_called()
+        self.env_interpreter.assert_not_called()
+        self.run_worker.assert_not_called()
+
+    def test_invalid_ascii_rejected_before_approval_or_worker(self):
+        self.run_worker.return_value = {"ok": True}
+        with patch.object(remotes, "require_write_approval") as approve:
+            for command in ("AT\u00e9", "AT\n", "\tAT", "AT\x00", "AT\x7f"):
+                with self.subTest(command=command):
+                    out = self._call(action="write", port="COM3", baud=9600, command=command)
+                    self.assertFalse(out["ok"])
+                    self.assertIn("ASCII", out["error"])
+        approve.assert_not_called()
+        self.run_worker.assert_not_called()
 
     def test_invalid_action_never_touches_worker(self):
         for action in ("wriet", "exec", "connect", "close", "", None, 123, ["write"]):
@@ -158,7 +183,10 @@ class SerialTest(unittest.TestCase):
             out = self._call(action="write", port="COM3", baud=115200, command="  AT+CSQ  ")
         self.assertTrue(out["ok"])
         self.assertEqual(approve.call_args.kwargs["text"], "AT+CSQ")
-        self.assertEqual(self.run_worker.call_args.args[2]["command"], "AT+CSQ")
+        payload = self.run_worker.call_args.args[2]
+        self.assertEqual(payload["command"], "AT+CSQ")
+        self.assertEqual({k: approve.call_args.kwargs.get(k) for k in ("terminator", "timeout", "max_bytes")},
+                         {"terminator": "\r", "timeout": payload["timeout"], "max_bytes": payload["max_bytes"]})
         self.assertEqual(self.run_worker.call_args.kwargs["timeout"], 35)
 
     def test_write_multiline_or_option_command_rejected(self):
@@ -187,6 +215,7 @@ class SerialWorkerTest(unittest.TestCase):
             closed = 0
             written = b""
             in_waiting = 0
+            reset = 0
             def __init__(self, port=None, baudrate=None, timeout=None, write_timeout=None):
                 self.baudrate = baudrate
                 self.in_waiting = in_waiting
@@ -195,7 +224,7 @@ class SerialWorkerTest(unittest.TestCase):
             def close(self):
                 FakeSer.closed += 1
             def reset_input_buffer(self):
-                pass
+                FakeSer.reset += 1
             def write(self, data):
                 FakeSer.written = data
                 return len(data)
@@ -227,6 +256,24 @@ class SerialWorkerTest(unittest.TestCase):
         self.assertEqual(fake.Serial.opened, 1)
         self.assertEqual(fake.Serial.closed, 1)
         self.assertEqual(fake.Serial.written, b"AT\r")
+        self.assertEqual(fake.Serial.reset, 1)
+
+    def test_read_does_not_reset_or_write(self):
+        fake = self._fake([b"pending"])
+        out = self._run({"op": "read", "port": "COM7", "baud": 9600, "max_bytes": 7}, fake)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["data"], "pending")
+        self.assertEqual(fake.Serial.reset, 0)
+        self.assertEqual(fake.Serial.written, b"")
+
+    def test_worker_rejects_invalid_command_or_baud_before_opening(self):
+        fake = self._fake([b"OK"])
+        base = {"op": "write", "port": "COM7", "baud": 9600, "command": "AT"}
+        for override in ({"command": "AT\u00e9"}, {"command": "AT\x7f"},
+                         {"command": "AT\t"}, {"baud": 9600.5}, {"baud": "9600"}):
+            with self.subTest(override=override):
+                self.assertFalse(self._run({**base, **override}, fake)["ok"])
+        self.assertEqual(fake.Serial.opened, 0)
 
     def test_response_is_truncated_at_max_bytes(self):
         fake = self._fake([b"A" * 4096], in_waiting=65536, endless=True)
@@ -293,6 +340,85 @@ class RemoteFilesTest(unittest.TestCase):
 
     def _stdin(self):
         return self.run.call_args.kwargs["input"]
+
+    def test_real_run_plumbs_batch_through_stdin_to_fake_popen(self):
+        self.run_patch.stop()
+        with patch.object(subprocess, "Popen") as popen:
+            child = popen.return_value.__enter__.return_value
+            child.communicate.return_value = (b"fixture", b"")
+            child.poll.return_value = 0
+            child.args = [self.fake_sftp]
+            out = self._call(action="list", target="fixture@example.invalid", remote="/notes")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+        child.communicate.assert_called_once_with(b"ls -l /notes\n", timeout=45)
+
+    def test_sftp_literal_remote_space_is_preserved_and_quoted(self):
+        for action, prefix in (("list", "ls -l"), ("mkdir", "mkdir"), ("rm", "rm")):
+            with self.subTest(action=action), patch.object(remotes, "require_write_approval") as approve:
+                out = self._call(action=action, target="fixture@example.invalid", remote="notes folder/item ")
+                self.assertTrue(out["ok"], out)
+                expected = (prefix + ' "notes folder/item "\n').encode()
+                self.assertEqual(self._stdin(), expected)
+                if action == "list":
+                    approve.assert_not_called()
+                else:
+                    self.assertEqual(approve.call_args.kwargs["batch"].encode(), expected)
+                    self.assertEqual(approve.call_args.kwargs["argv"], self._argv())
+
+    def test_transfer_paths_with_spaces_remain_one_operand_each(self):
+        local = Path(self.scratch, "local notes.txt")
+        remote = "/notes/meeting notes.txt"
+        literal_local = '"%s"' % local.resolve().as_posix()
+        out = self._call(action="get", target="fixture@example.invalid", remote=remote, local=str(local))
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self._stdin(), ('get "%s" %s\n' % (remote, literal_local)).encode())
+        local.write_bytes(b"fixture")
+        with patch.object(remotes, "require_write_approval") as approve:
+            out = self._call(action="put", target="fixture@example.invalid", remote=remote, local=str(local))
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self._stdin(), ('put %s "%s"\n' % (literal_local, remote)).encode())
+        self.assertEqual(approve.call_args.kwargs["batch"].encode(), self._stdin())
+
+    def test_unsupported_and_missing_remote_paths_rejected_before_approval(self):
+        with patch.object(remotes, "require_write_approval") as approve:
+            for remote in (None, "", " ", "notes*.txt", "notes?.txt", "notes[1].txt",
+                           "'notes'", '"notes"', "notes\\final.txt", "~/notes", "\u4e2d.txt",
+                           "notes\tfinal.txt", "notes\x00.txt", "notes{1,2}.txt", " -notes"):
+                with self.subTest(remote=remote):
+                    self.assertFalse(self._call(action="rm", target="fixture@example.invalid", remote=remote)["ok"])
+        approve.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_unsupported_local_path_rejected_before_mkdir_or_approval(self):
+        folder = Path(self.scratch, "new directory")
+        for name in ("notes[1].txt", "notes\x00.txt"):
+            with self.subTest(name=name):
+                out = self._call(action="get", target="fixture@example.invalid", remote="/notes", local=str(folder / name))
+                self.assertFalse(out["ok"], out)
+                self.assertFalse(folder.exists())
+        self.run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Windows local path syntax")
+    def test_windows_local_operands_reject_ads_aliases_and_devices(self):
+        folder = os.path.join(self.scratch, "new directory")
+        for name in ("notes.txt:meta", "notes.txt.", "notes.txt ", "NUL.txt"):
+            with self.subTest(name=name):
+                out = self._call(action="get", target="fixture@example.invalid", remote="/notes", local=os.path.join(folder, name))
+                self.assertFalse(out["ok"], out)
+                self.assertFalse(os.path.exists(folder))
+        self.run.assert_not_called()
+
+    def test_resolved_client_and_batch_approved_before_launch(self):
+        with patch.dict(os.environ, {"AERIALDREAMS_SFTP": "client-fixture.exe"}), \
+                patch.object(remotes.shutil, "which", return_value=self.fake_sftp), \
+                patch.object(remotes, "require_write_approval") as approve:
+            self.run.side_effect = lambda *a, **kw: (approve.assert_called_once(), self.run.return_value)[1]
+            out = self._call(action="mkdir", target="fixture@example.invalid", remote="/notes")
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(self._argv()[0], os.path.realpath(self.fake_sftp))
+        self.assertEqual(approve.call_args.kwargs["argv"], self._argv())
+        self.assertEqual(approve.call_args.kwargs["batch"].encode(), self._stdin())
 
     def test_invalid_action_never_runs_sftp(self):
         for action in ("ls", "delete", "connect", "", None, 123, ["list"]):

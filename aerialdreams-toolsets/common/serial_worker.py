@@ -10,7 +10,7 @@ Payload:
     {"op": "read",  "port", "baud", "timeout", "max_bytes"}
                                             -> {"ok": true, "port", "baud", "bytes", "data",
                                                 "truncated", "read_seconds"}
-    {"op": "write", ...same..., "command"} -> same shape plus "command"
+    {"op": "write", ...same..., "command", "terminator": "\r"} -> same shape
 
 Errors come back as ``{"ok": false, "error": "<class name>"}`` only; the
 exception text is dropped because it can embed device paths or host details.
@@ -24,6 +24,7 @@ import time
 MAX_BYTES = 64 * 1024
 MAX_TIMEOUT = 30
 MAX_COMMAND = 1024
+TERMINATOR = "\r"
 
 
 def _fail(code: str) -> dict:
@@ -54,8 +55,8 @@ def _transact(serial, payload: dict) -> dict:
     port = str(payload.get("port") or "")
     if not port or any(c in port for c in "\r\n") or port.startswith("-"):
         return _fail("InvalidPort")
-    baud = _int(payload.get("baud"), 300, 4000000, None)
-    if baud is None:
+    baud = payload.get("baud")
+    if type(baud) is not int or not 300 <= baud <= 4000000:
         return _fail("InvalidBaud")
     timeout = _int(payload.get("timeout"), 1, MAX_TIMEOUT, 5)
     if timeout is None:
@@ -64,10 +65,13 @@ def _transact(serial, payload: dict) -> dict:
     op = payload.get("op")
     command = payload.get("command") if op == "write" else None
     if op == "write":
-        if not isinstance(command, str) or not command or len(command) > MAX_COMMAND:
+        if (not isinstance(command, str) or not command.strip(" ") or len(command) > MAX_COMMAND
+                or any(not 32 <= ord(c) <= 126 for c in command)):
             return _fail("InvalidCommand")
-        if any(ord(c) < 32 and c not in "\t" for c in command):
+        terminator = payload.get("terminator", TERMINATOR)
+        if terminator != TERMINATOR:
             return _fail("InvalidCommand")
+        wire = (command + terminator).encode("ascii")
 
     try:
         ser = serial.Serial(port=None, baudrate=baud, timeout=0.2, write_timeout=timeout)
@@ -76,9 +80,9 @@ def _transact(serial, payload: dict) -> dict:
     except Exception as e:
         return _fail(type(e).__name__)
     try:
-        ser.reset_input_buffer()
-        if command is not None:
-            ser.write((command + "\r").encode("ascii", "replace"))
+        if op == "write":
+            ser.reset_input_buffer()
+            ser.write(wire)
             ser.flush()
         deadline = time.monotonic() + timeout
         buf = bytearray()
