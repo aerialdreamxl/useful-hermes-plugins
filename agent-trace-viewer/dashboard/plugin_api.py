@@ -155,6 +155,10 @@ def _ts(value: Any) -> Optional[str]:
 
 @router.get("/health")
 async def health() -> dict:
+    return await asyncio.to_thread(_health)
+
+
+def _health() -> dict:
     try:
         with closing(_connect()) as con:
             n = con.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
@@ -171,6 +175,10 @@ async def list_sessions(
     offset: int = Query(0, ge=0),
     q: str = Query("", max_length=200),
 ) -> dict:
+    return await asyncio.to_thread(_list_sessions, limit, offset, q)
+
+
+def _list_sessions(limit: int, offset: int, q: str) -> dict:
     where = ""
     params: list[Any] = []
     if q:

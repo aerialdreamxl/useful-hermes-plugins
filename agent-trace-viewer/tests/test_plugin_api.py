@@ -23,7 +23,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
+from contextvars import ContextVar
 from pathlib import Path
 from unittest import mock
 
@@ -143,6 +145,35 @@ class AuditFixTests(unittest.TestCase):
 
     def _run(self, coro):
         return asyncio.run(coro)
+
+    def test_sqlite_routes_run_off_loop_with_request_context(self):
+        scope = ContextVar("trace_fixture_context")
+        connect = plugin_api._connect
+
+        async def check(endpoint, key):
+            loop_thread = threading.get_ident()
+            observations = []
+
+            def observe_connect():
+                observations.append((threading.get_ident(), scope.get()))
+                return connect()
+
+            token = scope.set("request-profile")
+            try:
+                with mock.patch.object(plugin_api, "_connect", side_effect=observe_connect):
+                    result = await endpoint
+            finally:
+                scope.reset(token)
+            self.assertIn(key, result)
+            self.assertEqual([value for _, value in observations], ["request-profile"])
+            self.assertNotEqual(observations[0][0], loop_thread, "SQLite ran on the event loop")
+
+        for endpoint, key in (
+            (plugin_api.health, "sessions"),
+            (lambda: plugin_api.list_sessions(limit=1, offset=0, q="s1"), "sessions"),
+        ):
+            with self.subTest(endpoint=endpoint):
+                self._run(check(endpoint(), key))
 
     def _write(self, sql, params=()):
         con = sqlite3.connect(self.db)
