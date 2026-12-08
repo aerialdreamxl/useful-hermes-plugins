@@ -44,6 +44,12 @@ def _enable_minimal(*, session_id: str = "", session_key: str = "") -> str:
     primary = str(session_id or "").strip() or route_key
     if not primary:
         return "⚠️ 无法确定当前会话（%s）。请在桌面端或 CLI 的新会话里使用。" % reason
+    # 跨进程 fail-safe（audit 2026-12-08）：宿主未喂权威 session_id、解析只落在
+    # 环境继承键（surface=env）时拒绝——子进程继承的 HERMES_SESSION_KEY 可能指向
+    # 启动器的会话，盲目接管会把模式/注入打到别的会话上。
+    if not str(session_id or "").strip() and surface == "env":
+        return ("⚠️ 无法可靠确定当前会话（仅有环境继承键，可能指向启动器会话）。\n"
+                "请在桌面端或 CLI 的新会话里直接使用 /dshsim minimal。")
     ok, _why = sessions.can_enable(primary)
     if not ok and route_key and route_key != primary:
         ok, _why = sessions.can_enable(route_key)

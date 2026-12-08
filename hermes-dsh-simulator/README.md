@@ -26,6 +26,7 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 - **接管有 TTL（默认 7 天）+ 有效性标记**：清单条目按 `enabled_at`/`created`/`updated_at` 判定，过期的在加载时丢弃、`hydrate` 逐条跳过——重启不再把一周前的"换脑"状态静默还原。`optout` 采用墓碑写法（条目改为 `active: false` 再落盘），恢复路径（load/hydrate/中间件自动补登记）一律校验该标记：已退出的接管既不会被重启复活，也不会被内存侧旧记录补回；只有用户显式 `/dshsim minimal` 能重新激活同一会话键。
 - **落盘失败如实报**：`/dshsim minimal` 与 `optout` 都以持久化结果为准——写盘失败时返回 ⚠️ 警告文案（本会话即时生效/已退出，但重启不续管/可能复活），不再谎报"已登记持久化清单"；`add`/`remove` 的返回值即盘上真相，写失败必打日志。
 - **清单读写是跨进程串行的**：`dshsim-sessions.json` 的读-改-写拿进程内 RLock + OS 字节区间锁（Windows `msvcrt.locking` / POSIX `flock`，2s 死线，进程崩溃由 OS 释放），写临时名带 pid+uuid 后 `os.replace`。并发 `add`/`remove` 不再互相覆盖（实测反证：无锁路径 400 条丢 336）。
+- **跨进程退出/接管后的旧状态不盲目复用（2026-12-08 fail-safe）**：①中间件 reconcile 发现盘上记录已退出（墓碑）或过期时，本进程的旧内存 minimal 模式立即退让——清模式、摘 `[DSHSIM]` 标、撤会话注入，不再续管（`state.dead_on_disk`）；②`can_enable` 在既无桌面记录也无 CLI ref（零可靠信号）时拒绝 enable，不盲目放行；③宿主未喂权威 `session_id`、解析只落在环境继承键（`surface=env`，可能指向启动器会话）时拒绝 `/dshsim minimal`。宿主缺少可靠信号时一律 fail-safe 退让。回归见 `tests/test_crossprocess_failsafe.py`。
 - **编辑器预检不再自己读文件**：`view`/`edit`/`insert` 的字节全部经宿主 `read_file` 分页取回，宿主的读取闸（路径守卫、行截断、脱敏）无法被绕过；宿主返回截断/脱敏页时按"不精确"处理（edit 放弃本地唯一性预检改交给宿主 patch，insert 走单行锚点或明确拒绝），绝不基于残页做判断。非 UTF-8 文件（GBK/ANSI）现在明确报 `file is not valid UTF-8 text (maybe GBK/ANSI); convert it first`，不再误报"不是常规文件"。
 
 不带模式时插件对会话零介入：两枚工具以**不可见方式注册**（私有 toolset + 永假 `check_fn`），不会出现在任何会话的工具定义、`tool_search` 延迟目录、`tool_call` 桥或校验集合中；载荷侧另有一层按名的剥离兜底（四种协议形状都认）。
@@ -111,12 +112,12 @@ DSH（DeepSeek Harness）模拟器 · **极简模式先行版 v0.4.0**
 
 ## 测试
 
-在 Hermes 运行环境（或配置了 Hermes 依赖的 Python 环境）中运行：
+standalone 脚本（无 pytest），在 Hermes 运行环境或配置了 Hermes 依赖的 Python 环境中直接运行：
 
 ```bash
-# 运行单元测试（测试各协议 wire 生成、等价断言与转译逻辑）
-python tests/test_unit.py
+# 编辑器/存储/注入/持久化/目录守卫回归（假宿主单测；--host 追加真实宿主 read_file 集成）
+python -B tests/test_fixes.py
 
-# 运行集成测试
-python tests/test_integration.py
+# 跨进程 fail-safe 回归（reconcile 退让 / 零信号拒绝 / env-only 拒绝）
+python -B tests/test_crossprocess_failsafe.py
 ```

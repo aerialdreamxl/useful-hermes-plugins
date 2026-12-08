@@ -452,6 +452,32 @@ def is_taken(session_key: str) -> bool:
     return bool(key) and key in load()["sessions"]
 
 
+def dead_on_disk(session_key: str) -> bool:
+    """盘上确有该键的记录、但已失效（退出墓碑或过期/无时间戳）。
+
+    跨进程 fail-safe（audit 2026-12-08）：别的进程 optout/过期后，本进程的旧内存
+    mode 不得被盲目复用——middleware reconcile 用它判定是否退让。键在盘上不存在
+    （从未登记/已被物理删除）返回 False：那不是"已退出"的证据，不做退让。
+    直接读原始盘上记录：``_cached``/``load`` 会把过期/墓碑条目滤掉，查不到它们。
+    """
+    key = str(session_key or "").strip()
+    if not key:
+        return False
+    try:
+        path = _store_path()
+        if not path.is_file():
+            return False
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(raw, dict):
+        return False
+    entry = (raw.get("sessions") or {}).get(key)
+    if not isinstance(entry, dict):
+        return False
+    return not _revivable(entry, time.time())
+
+
 def add(session_key: str, surface: str = "", manual: bool = False) -> bool:
     """Register (idempotently) a taken-over session. Returns write success.
 

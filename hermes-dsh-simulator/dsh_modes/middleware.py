@@ -123,6 +123,21 @@ def _reconcile(session_id: str) -> None:
         mode = registry.get_mode(session_id)
         taken = state.is_taken(session_id)
         if mode == MODE_MINIMAL:
+            # 跨进程 fail-safe（audit 2026-12-08）：盘上记录已退出/过期时，本进程的
+            # 旧内存 mode 不得被盲目复用——退让（清模式、摘标签、撤注入），不续管。
+            if state.dead_on_disk(session_id):
+                registry.clear_mode(session_id)
+                titles.strip_label(session_id)
+                try:
+                    from . import inject  # local import: keep import order cycle-free
+
+                    inject.strip_session_tools(session_id)
+                except Exception:
+                    pass
+                _warn_once("yield:%s" % session_id,
+                           "dshsim: session %s takeover is dead on disk (opted-out/expired "
+                           "in another process); yielding the stale in-memory mode", session_id)
+                return
             if not taken:
                 if not state.add(session_id, surface="auto"):
                     _warn_once("autoreg:%s" % session_id,

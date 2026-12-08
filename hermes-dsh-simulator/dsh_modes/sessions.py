@@ -239,4 +239,8 @@ def can_enable(session_key: str):
         cli_has = _cli_agent_has_messages(session_key)
         if cli_has is True:
             return False, "session already has messages"
+        if cli_has is None:
+            # 跨进程 fail-safe（audit 2026-12-08）：既无桌面记录也无 CLI ref，
+            # 宿主没有可靠信号证明这是无消息新会话——宁可拒绝 enable，不盲目放行。
+            return False, "no reliable session signal (fail-safe)"
     return True, "message-less session"
