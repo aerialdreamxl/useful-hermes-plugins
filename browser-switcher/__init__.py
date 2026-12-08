@@ -53,6 +53,7 @@ def _profile_state():
     from hermes_constants import hermes_home_key
     return _profile_states.setdefault(hermes_home_key(), {
         "desired": {}, "attached": None, "owned_cdp": "", "last_fail": {},
+        "started_pids": set(),  # 本插件亲手 start 的 ShardX profile id —— 只有这些才允许 stop
     })
 
 
@@ -171,8 +172,9 @@ def _shardx_find_profile(name: str) -> Optional[dict]:
 
 
 def _shardx_start(name: str, headless: bool = True) -> dict:
-    """按名称启动 profile，返回 {profile_id, cdp}。已在 UI 打开时先 stop 再 API start
-    （UI 启动的窗口 cdp 恒 null，这是 ShardX 防反检测设计）。"""
+    """按名称启动 profile，返回 {profile_id, cdp}。已在 UI 打开的实例归属用户/其它使用方：
+    拒绝切换而不是先 stop 再 start（UI 启动的窗口 cdp 恒 null，这是 ShardX 防反检测设计；
+    掐掉它等于破坏不属于本插件的浏览器）。请先在 ShardX UI 关闭该 profile 再切换。"""
     prof = _shardx_find_profile(name)
     if prof is None:
         avail = []
@@ -186,8 +188,8 @@ def _shardx_start(name: str, headless: bool = True) -> dict:
     if not pid:
         raise RuntimeError(f"ShardX profile '{name}' 无 id 字段")
     if prof.get("running"):
-        with contextlib.suppress(Exception):
-            _shardx_call("POST", f"/profiles/{pid}/stop", {}, timeout=10.0)
+        raise RuntimeError(f"ShardX profile '{name}' 已在运行（UI 或其它使用方启动，非本插件所有）。"
+                           "请先在 ShardX UI 关闭它再切换；本插件不会停掉不属于自己的实例。")
     started = _shardx_call("POST", f"/profiles/{pid}/start", {"headless": bool(headless)}, timeout=35.0)
     # 实测（launcher 2.0.3）：start 响应的 cdp 是对象 {port, http_url, web_socket_debugger_url}；
     # 兼容老式字符串形态。优先 ws URL（playwright/browser 面直连），退化用 http 端点让上游发现。
@@ -197,6 +199,8 @@ def _shardx_start(name: str, headless: bool = True) -> dict:
     else:
         cdp = str(cdp_obj or "")
     if not cdp:
+        # start 已把实例拉起但拿不到可用 CDP：这个新实例归本插件所有，失败即清理，不留孤儿。
+        _shardx_stop(pid)
         reason = (started or {}).get("cdp_error") or "start 响应无 cdp 字段"
         raise RuntimeError(f"ShardX profile '{name}' 启动后拿不到 CDP: {reason}")
     return {"profile_id": pid, "cdp": cdp, "name": name}
@@ -329,7 +333,11 @@ def _seam_fns() -> Optional[tuple]:
 
 
 def _mount(new_cdp: Optional[str], owned_cdp: str, detaching: bool) -> str:
-    """只写宿主 profile 接口，摘除时保留外部 /browser connect 发布值。"""
+    """只写宿主 profile 接口，摘除时保留外部 /browser connect 发布值。
+
+    并发防护：reap 与 publish 之间若有别的执行者（新挂载 / 外部 connect）发布了值，
+    让位而不是覆盖；失败回滚只恢复本插件自己的发布值，绝不把别人的新挂载抹掉。
+    """
     seam = _seam_fns()
     if seam is not None:
         publish, reap, live = seam
@@ -345,12 +353,19 @@ def _mount(new_cdp: Optional[str], owned_cdp: str, detaching: bool) -> str:
                 return "skipped"  # 外部值已接管（用户 connect），不践踏
         reap()
         current = live() or None
+        if current and current != (owned_cdp or None):
+            # reap 期间别的执行者已发布新值（并发新挂载 / 外部 connect）—— 让位，不覆盖。
+            raise RuntimeError("浏览器通道刚被其它挂载或外部连接更新，本次切换中止以免覆盖。")
         publish(new_cdp or None)
         try:
             reap()
         except Exception:
-            if (live() or None) == (new_cdp or None):
-                publish(current)
+            after = live() or None
+            if after == (new_cdp or None):
+                publish(current)  # lane 还是我们刚发布的值，恢复原值
+            elif after != (current or None):
+                # 失败 reap 期间别人又发布了新值：保留它；我们的值已不在 lane 上，无需回滚。
+                logger.info("browser-switcher: rollback skipped, lane re-published by another actor")
             raise
         return "mounted"
     raise RuntimeError("宿主没有 profile live-CDP 接口，拒绝切换浏览器。")
@@ -365,11 +380,21 @@ def _apply(desired: Dict[str, Any]) -> str:
     """
     provider = desired["provider"]
     # 1) 先解析新端点（解析失败 = 进程状态原样，调用方回滚 desired）
+    fresh_pid = ""
     if provider == "default":
         new_cdp, shard_pid = "", ""
     elif provider == "shardx":
         started = _shardx_start(desired["extra"] or _shardx_default_name() or "", headless=desired.get("headless", True))
-        _check_cdp_endpoint(started["cdp"])
+        fresh_pid = started["profile_id"]
+        with _lock:
+            _profile_state()["started_pids"].add(fresh_pid)  # 亲手启动 = 本插件所有，失败可清理
+        try:
+            _check_cdp_endpoint(started["cdp"])
+        except Exception:
+            _shardx_stop(fresh_pid)  # 新实例归本插件所有，端点不合格即清理
+            with _lock:
+                _profile_state()["started_pids"].discard(fresh_pid)
+            raise
         new_cdp, shard_pid = started["cdp"], started["profile_id"]
     elif provider == "cdp":
         _check_cdp_endpoint(desired["extra"] or "")
@@ -378,29 +403,45 @@ def _apply(desired: Dict[str, Any]) -> str:
         raise RuntimeError(f"未知后端 '{provider}'")
     to_stop = ""
     with _lock:
-        old = _profile_state()["attached"]
-        # 并发：解析期间别的线程已把同一 ShardX profile 挂上 → 复用它解析出的 cdp
+        st = _profile_state()
+        old = st["attached"]
+        # 并发：解析期间别的线程已把同一 ShardX profile 挂上 → 复用它解析出的 cdp；
+        # 我们多启动的实例若无人认领，出锁后清理（只动本插件 start 过的 id）。
         if provider == "shardx" and old and old.get("provider") == "shardx" \
                 and old.get("shardx_profile_id") == shard_pid and old.get("cdp"):
             new_cdp = old["cdp"]
-        # 2) 拆旧挂载的 ShardX profile（换 default / 换 shardx profile 时）—— 网络部分出锁再做
-        if old and old.get("provider") == "shardx" and old.get("shardx_profile_id") and old["shardx_profile_id"] != shard_pid:
+        # 2) 拆旧挂载的 ShardX profile —— 只认所有权账本：本插件 start 过才允许 stop；
+        #    UI / 其它使用方的实例（含无账本的老状态）一律不碰。
+        if old and old.get("provider") == "shardx" and old.get("shardx_profile_id") \
+                and old["shardx_profile_id"] != shard_pid \
+                and old["shardx_profile_id"] in st["started_pids"]:
             to_stop = old["shardx_profile_id"]
         # 3) 装载新 env + 撕两类 daemon + 清 CDP supervisor 缓存判定（下条工具调用自然重建）
-        mounted = _mount(new_cdp or None, _profile_state()["owned_cdp"], detaching=(provider == "default"))
-        _profile_state()["owned_cdp"] = new_cdp if mounted == "mounted" else ""
+        try:
+            mounted = _mount(new_cdp or None, st["owned_cdp"], detaching=(provider == "default"))
+        except Exception:
+            if fresh_pid:
+                # 挂载失败：新实例尚未被任何 attached 认领，符合所有权 → 清理，不留孤儿。
+                claimed = bool(st["attached"] and st["attached"].get("shardx_profile_id") == fresh_pid)
+                if not claimed:
+                    _shardx_stop(fresh_pid)
+                    st["started_pids"].discard(fresh_pid)
+            raise
+        st["owned_cdp"] = new_cdp if mounted == "mounted" else ""
         if provider == "default":
-            _profile_state()["attached"] = None  # skipped 也算摘除：lane 上的外部值不归属本插件
+            st["attached"] = None  # skipped 也算摘除：lane 上的外部值不归属本插件
         else:
-            _profile_state()["attached"] = {"provider": provider, "cdp": new_cdp, "shardx_profile_id": shard_pid,
-                         "extra": desired.get("extra", ""), "headless": desired.get("headless")}
+            holders = set((old or {}).get("for_keys") or ()) if (
+                old and old.get("provider") == provider and old.get("cdp") == new_cdp) else set()
+            st["attached"] = {"provider": provider, "cdp": new_cdp, "shardx_profile_id": shard_pid,
+                              "extra": desired.get("extra", ""), "headless": desired.get("headless"),
+                              "for_keys": holders}
         logger.info("browser-switcher: attached provider=%s", provider)
+        # 停旧决定与摘除在锁内一次完成：出锁后再查会让并发重挂误判“已复用”而漏停。
+        if to_stop:
+            st["started_pids"].discard(to_stop)
     if to_stop:
-        # 锁外停工；期间别的线程若又挂回同一 profile 就跳过（别掐活着的浏览器）
-        with _lock:
-            reused = ((_profile_state()["attached"] or {}).get("shardx_profile_id") or "") == to_stop
-        if not reused:
-            _shardx_stop(to_stop)
+        _shardx_stop(to_stop)
     if provider == "default":
         return "已切回内建 Headless Chromium（default）。"
     if provider == "shardx":

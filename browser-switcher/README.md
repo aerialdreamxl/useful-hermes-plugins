@@ -65,6 +65,12 @@ harness daemon `--reload`、agent-browser daemon、CDP supervisor 全在其中�
 插件在 `tool_execution` 中包住核对、必要的重新挂载和实际执行；装载失败时停止该次调用。
 未切换的会话不借用插件为另一会话挂的端点；宿主外部连接只有在值与插件发布值一致时才视为插件所持。
 
+归属与并发边界：
+
+- ShardX 实例只停本插件亲手 start 过的（进程内所有权账本）。已在 UI 或其它使用方手里运行的 profile 拒绝切换并提示先手动关闭，绝不先 stop 再 start；无账本的老状态同样不碰。
+- start 成功但拿不到可用 CDP、端点白名单拒绝或挂载失败时，只清理本次新启动且未被认领的实例，不留孤儿，也不动别人的浏览器。
+- reap 与 publish 之间若有别的执行者（并发新挂载 / 外部 `/browser connect`）发布了值，本次切换让位中止；失败回滚只恢复本插件自己的发布值，不覆盖别人的新挂载。停旧决定与摘除在同一把锁内完成，避免出锁复查造成的漏停/误停。
+
 ## 使用限制
 
 - 宿主的 CDP 槽位仍是每 profile 一个。浏览器工具调用和插件切换在同一进程内排队，耗时调用会延迟切换。
@@ -75,10 +81,11 @@ harness daemon `--reload`、agent-browser daemon、CDP supervisor 全在其中�
 
 ```bash
 python tests/test_standalone.py
+python tests/test_ownership_concurrency.py
 ```
 
 离线自测（假端点 + 假响应 + 假 profile 接缝），不需要 ShardX、不需要真浏览器、不触网。
-43 项离线断言覆盖正常切换、重挂、未知/不匹配上下文、外部连接保留、完整执行区间的并发切换及旧宿主拒绝。
+`tests/test_standalone.py` 43 项断言覆盖正常切换、重挂、未知/不匹配上下文、外部连接保留、完整执行区间的并发切换及旧宿主拒绝；`tests/test_ownership_concurrency.py` 11 项断言覆盖归属与并发回归（UI 运行中实例拒停、并发发布让位与回滚保护、失败新实例清理、外来实例不掐）。
 
 ## 卸载
 
