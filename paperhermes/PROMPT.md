@@ -486,3 +486,10 @@ v0.4 基线由私有母版脱敏生成；v0.5 增量直接维护在这份公开�
 - `spill_search_hint` 默认 `false`。仅本轮直接可见 `search_files` 和 `read_file`、且 M6 按现有安全门成功写出原文时，才在工具结果回执加一句提示。以冻结快照为准，旧快照缺键视为 `false`；无搜索工具仍沿用分页回执，无分页工具旁路 M6。保留既有急停、旁路和清理期限。
 - 提示使用回执已经给出的**单个文件路径**，不另开权限、不执行搜索、不扫目录。命中可按行回读，无命中、结果不全或要求全文时仍分页。提示按冻结语言选择，不改请求的 system/tools、历史或原文，保留每个原预览字符。新增文本令结果不再比原文短（字符数或 UTF-8 字节数）时，仍用原回执。
 - 只交付已验证的回读路径，不自动筛选、清除或改写证据。程序化只读筛选仍由任务显式选用，终端和历史行为不变。模型召回率、真实请求 token 与缓存账仍待 A/B。
+
+## v0.5.9 增量：压缩链路授权与引句核对（2026-12-08 审计修复）
+
+- **P1 本地零网络 dry-run**：`compact-tools --dry-run` 改为纯本地预览——只用 `fold_description_keep_rules` + `schema_digest` 逐工具打印预览文本，不调用辅助模型、不写库。旧版 dry-run 仍会远端调用辅助模型（只不写盘），与"本地 dry run"语义不符；本版 dry-run 全程零网络、零 LLM 调用。回归见 `tests/test_compaction.py::TestLocalDryRun`。
+- **P2 远端生成显式授权**：不带 `--dry-run` 的 `compact-tools` 是外发工具定义、消耗 token 的动作，CLI 入口必须显式 `--yes` 才调用辅助模型；未授权一律拒绝并提示本地预览路径。底层 `_run_compact_tools` 签名不变（授权闸在 CLI 入口），`--yes` 为新增 CLI 参数。回归见 `TestRemoteAuthorization`。
+- **P3 引句可核对**：`validate_compact` 增加引号片段校验——compact 中声称来自原文的引句（直引号 `"…"`、弯引号 `“…”`/`‘…’`、中文引号 `「…」`/`『…』`）必须逐字存在于原文，否则拒绝。生成、`compact_lookup`、快照 replay 共用同一闸，伪造引句无法入库或套用。回归见 `TestQuoteVerifiability`。
+- 保持既有保护不变：meltdown/rearm 急停与恢复、freeze_store 墓碑/有效性校验、spill 私有权限与 24h 清理、逐键补齐、会话冻结契约均不回退。旧五套 standalone 套件全量通过。

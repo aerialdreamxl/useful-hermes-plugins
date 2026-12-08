@@ -38,7 +38,7 @@
 | `fold_skills_dynamic` | false | M2 增强：view 过的技能下会话保全量（依赖 fold_skills_index） | — | hints 跨会话持久（30 天 TTL） | false |
 | `fold_skills_trigger_only` | false | M7：技能行保留触发句而非仅名字（依赖 fold_skills_index） | 省量小于 M2 | 召回 A/B（三组）未过门前不建议开 | false |
 | `inject_skill_search_hint` | false | v0.5.4：折叠介入时注入一句主动搜索技能的指令（中/英按模型名选） | −113（zh）/ −325（en）chars/请求，纯支出 | 告知行变长，净益门按实际注入文本计；旧冻结快照缺该键按空串，形态不漂移 | false |
-| `use_compact_store` | false | M8：合格的辅助摘要替代工具说明 | 待重测 | 摘要不匹配或缺失时，仅符合 M1 开关和回读条件的工具才退回规则保留版 | false |
+| `use_compact_store` | false | M8：合格的辅助摘要替代工具说明 | 待重测 | 摘要不匹配或缺失时，仅符合 M1 开关和回读条件的工具才退回规则保留版；声称来自原文的引句必须逐字存在于原文，否则拒绝入库（v0.5.9） | false |
 | `harvest_tool_originals` | false | 持久化会话曾见的原始工具定义，供显式 CLI 生成摘要时补充现场目录 | — | 增加磁盘 IO，可含私有工具描述；关闭不删除旧副本 | false |
 | `keep_eager` / `keep_param_desc` | `[]` | 点名豁免（工具名 / `tool.param`） | 省量变小 | — | 清列表 |
 | `fold_first_sentence_max_chars` | 120 | 首句长度上限 | 调大省得少 | 调小信息少 | 回 120 |
@@ -79,7 +79,9 @@ $HERMES_HOME/paperhermes/spill-private/      # 本版私有外置原文（旧 sp
 - `stats` = observe.log 账本：请求数、fold 数、累计回收、中位单次、usage 回执行数。
 - `meltdown` = **本会话急停**（见行为契约）。触发方式：输入框键入 `/paperhermes meltdown`；作用范围仅本会话；不可撤销；恢复=新会话；自检日志打 `[PAPERHERMES] meltdown engaged (session=…)`。
 - `rearm` = 连续两次确认后让本会话重新定型（120 秒内）；会断一次缓存前缀，已 `meltdown` 的会话拒绝恢复。
-- CLI：`hermes paperhermes compact-tools [--dry-run] [--only a,b]` 显式向 `paperhermes_compact` 发工具定义。`--dry-run` **仍调用辅助模型**，但不替换库文件；定点刷新不删除其他条目，失败项保留旧版。新库从下次定型起生效。
+- CLI：`hermes paperhermes compact-tools [--dry-run] [--only a,b] [--yes]`。
+  - `--dry-run`：**零网络本地预览**——只用规则保留折叠 + 确定性参数摘要逐工具打印预览，不调用辅助模型、不写库（v0.5.9 起；旧版 dry-run 仍会远端调用）。
+  - 不带 `--dry-run` 的远端生成是外发工具定义、消耗 token 的动作，**必须显式 `--yes` 授权**；未加 `--yes` 一律拒绝并提示（v0.5.9）。定点刷新不删除其他条目，失败项保留旧版。新库从下次定型起生效。
 
 ## 已知局限
 

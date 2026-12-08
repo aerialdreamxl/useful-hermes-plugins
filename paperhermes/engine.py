@@ -971,6 +971,19 @@ def make_compact_entry(original_desc: str, original_schema: Any,
     }
 
 
+# 引句配对（P3，audit 2026-12-08）：compact 里声称来自原文的引句必须逐字存在于原文。
+# 直引号成对匹配；弯引号/中文引号按开闭配对。只核对引号内的片段，不碰其余文本。
+_QUOTE_STRAIGHT_RE = re.compile(r'"([^"\n]+)"')
+_QUOTE_PAIRED_RE = re.compile(r"“([^”\n]+)”|‘([^’\n]+)’|「([^」\n]+)」|『([^』\n]+)』")
+
+
+def _quoted_spans(text: str) -> list[str]:
+    spans = [m.group(1) for m in _QUOTE_STRAIGHT_RE.finditer(text)]
+    for m in _QUOTE_PAIRED_RE.finditer(text):
+        spans.append(next(g for g in m.groups() if g is not None))
+    return spans
+
+
 def validate_compact(compact_desc: str, original_desc: str) -> tuple[bool, str]:
     """非空、变短，并逐句核对检测到的规则；不做语义等价保证。"""
     c = (compact_desc or "").strip()
@@ -979,6 +992,10 @@ def validate_compact(compact_desc: str, original_desc: str) -> tuple[bool, str]:
         return False, "empty"
     if len(c) >= len(o):
         return False, "not shorter"
+    # P3：声称来自原文的引句必须在原文中逐字存在，否则拒绝入库（生成/lookup/replay 同闸）。
+    for span in _quoted_spans(c):
+        if span not in o:
+            return False, "quoted text not found verbatim in original"
     original = _sentences(o)
     rules = [s for s in original if _RULE_RE.search(s)]
     if _rule_may_wrap(original) or _detected_rules(c) != rules:

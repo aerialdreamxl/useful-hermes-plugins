@@ -1021,6 +1021,26 @@ def _live_tool_originals() -> dict:
     return out
 
 
+def _local_compact_preview(items: list, source: str) -> str:
+    """P1（audit 2026-12-08）：零网络本地 dry-run 预览。
+
+    只用规则保留折叠 + 确定性 schema 摘要，不调用辅助模型、不写盘；逐工具打印
+    预览文本，让用户在离线状态下就能核对将要入库的形态。"""
+    lines = ["paperhermes compact-tools [dry-run] 本地预览: %d 个工具（来源=%s），"
+             "零网络、不调用辅助模型、不写盘。" % (len(items), source)]
+    for name, desc, schema_o in items:
+        folded = engine.fold_description_keep_rules(desc, 120)
+        digest = engine.schema_digest(_decode_schema(schema_o))
+        lines.append("  [%s] 描述 %d→%d chars" % (name, len(desc), len(folded)))
+        lines.append("    预览: %s" % folded)
+        if digest:
+            lines.append("    参数: %s" % digest)
+    lines.append("如需远端辅助模型生成忠实摘要，请显式授权：compact-tools --yes")
+    msg = "\n".join(lines)
+    print(msg, flush=True)
+    return msg
+
+
 def _run_compact_tools(ctx, dry_run: bool = False, only: str = "") -> str:
     live = _live_tool_originals()
     harvested = _load_originals()
@@ -1052,6 +1072,9 @@ def _run_compact_tools(ctx, dry_run: bool = False, only: str = "") -> str:
                "确认 --only 名字正确，或先跑一次会话。" % source)
         print(msg, flush=True)
         return msg
+    if dry_run:
+        # P1：dry-run 改为零网络本地预览，不再调用辅助模型（远端生成须显式 --yes）。
+        return _local_compact_preview(items, source)
     batches = (len(items) + COMPACT_BATCH - 1) // COMPACT_BATCH
     print("[paperhermes] 工具清单 %d 个（来源=%s），分 %d 批、每批 %d 个调用 %s"
           % (len(items), source, batches, COMPACT_BATCH, AUX_TASK_KEY), flush=True)
@@ -1194,21 +1217,32 @@ def register(ctx) -> None:
             # 辅助模型调用并整库重写了 tool_compact.json。显式子命令之外一律只给用法。
             if str(getattr(a, "ph_cmd", "") or "") != "compact-tools":
                 print("paperhermes: 需要子命令。用法:\n"
-                      "  hermes paperhermes compact-tools [--dry-run] [--only a,b]  生成/刷新摘要库\n"
+                      "  hermes paperhermes compact-tools [--dry-run] [--only a,b] [--yes]\n"
+                      "                                    本地预览/生成摘要库（远端生成须 --yes）\n"
                       "  hermes paperhermes stats                                    读 observe.log 账本")
                 return 0
             dry = bool(getattr(a, "dry_run", False))
             only = str(getattr(a, "only", "") or "")
+            # P2（audit 2026-12-08）：远端辅助模型生成是花钱/外发工具定义的动作，
+            # 必须显式 --yes 授权；未授权一律拒绝，dry-run 本地预览不受影响。
+            if not dry and not bool(getattr(a, "yes", False)):
+                print("paperhermes compact-tools: 远端辅助模型生成需显式授权。\n"
+                      "  本地零网络预览：hermes paperhermes compact-tools --dry-run\n"
+                      "  确认调用辅助模型并写库：追加 --yes（会外发工具定义、消耗 token）")
+                return 1
             summary = _run_compact_tools(ctx, dry_run=dry, only=only)
             return 0 if ("已写入 " in summary or "[dry-run]" in summary) else 1
 
         def _cli_setup(p):
             sub = p.add_subparsers(dest="ph_cmd")
             c = sub.add_parser("compact-tools",
-                               help="用 compact 辅助模型生成/刷新忠实摘要库")
-            c.add_argument("--dry-run", action="store_true", help="仍调用辅助模型；不写摘要库")
+                               help="生成/刷新忠实摘要库（--dry-run 本地零网络预览；远端生成须 --yes）")
+            c.add_argument("--dry-run", action="store_true",
+                           help="零网络本地预览：规则保留折叠，不调用辅助模型、不写库")
             c.add_argument("--only", default="",
                            help="逗号分隔的工具名，只处理这些（默认全部）")
+            c.add_argument("--yes", action="store_true",
+                           help="显式授权调用远端辅助模型生成摘要（外发工具定义、消耗 token）")
             c.set_defaults(func=_cli_handler)
             # v0.5.5 #3：13.9.3 的第二个 CLI 面——stats 直接复用聊天命令的 _stats()。
             # 宿主只把返回值当退出码（main.py:3443 rc=args.func(args)），字符串会被
