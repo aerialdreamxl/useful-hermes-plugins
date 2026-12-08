@@ -64,3 +64,8 @@ config_schema:
     label: 来源黑名单
     description: "CSV，全策略不碰这些 source（如 cron,subagent）。留空=不排。"
     default: ""
+  passive_backup_enabled:
+    type: bool
+    label: 被动删除留底
+    description: "外部删除（手删/官方 prune）时兜底留底（transcript 副本+占位摘要）。默认关——写盘动作须显式打开；关时钩子只记 ledger 不落盘。"
+    default: false

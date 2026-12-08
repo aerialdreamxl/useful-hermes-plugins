@@ -69,6 +69,9 @@ _SETTINGS_DEFAULTS: dict[str, Any] = {
     "dust_reuse_summary": True,
     "restore_grace_days": 3,
     "exclude_platforms": "",
+    # A1: 被动删除留底默认关——外部删除 (手删/官方 prune) 的兜底留底是写盘动作,
+    # 必须显式打开才生效; 关时钩子只记 ledger 不落盘 (与 dry_run 零写口径一致)。
+    "passive_backup_enabled": False,
 }
 
 
@@ -529,6 +532,13 @@ def _ensure_dust_backup(p, files: _Files, sid: str, reason: str,
                            "status": "pending-delete", "display": fresh}
                 _register_pending(files, sid, receipt)
                 return cached_previews, covered, receipt
+    # A3: 部分失败保护——上一轮留底已落但删除被拒 (retry/pending-delete), 本轮缓存
+    # 又复用不了 (正文/集簇已漂): 旧留底是已删内容的唯一凭证, 绝不拿新代次导出覆盖它。
+    # 拒绝本轮, 保留旧件与台账, 等正文回到旧代次 (缓存可复用) 或主人介入。
+    if str(old.get("status") or "") in ("retry", "pending-delete") and (d / "export.json").exists():
+        logger.warning("sme: %s has a protected %s artifact; refusing to clobber it on retry",
+                       sid, old.get("status"))
+        return None
     # 全路: 删除闭包 + 链成员导出, 一次做齐
     previews: dict[str, list[str]] = {}
     exports: dict[str, dict[str, Any]] = {}
@@ -1185,7 +1195,14 @@ def _on_session_delete(session_id: str = "", reason: str = "", deleted_ids=None,
             files.save("archived-at.json", archived_at)
             return
         if reason in ("delete", "prune"):
-            # 收割/禁用态也留底: 删除发生了就尽力存, 与策略位无关
+            # A1: 被动留底默认关——passive_backup_enabled 未显式打开时只记 ledger,
+            # 不落盘 (写盘动作必须主人点头; 与策略位/dry_run 的保守口径一致)。
+            if not st["passive_backup_enabled"]:
+                files.ledger({"action": "observe", "policy": "passive", "session_ids": ids,
+                              "reason": reason,
+                              "detail": "passive backup disabled (passive_backup_enabled=false)",
+                              "dry_run": dry})
+                return
             if dry:
                 files.ledger({"action": "dust", "policy": "passive", "session_ids": ids,
                               "reason": reason, "detail": "dry_run: no rescue artifacts written",

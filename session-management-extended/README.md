@@ -31,6 +31,7 @@ hermes plugins enable custom-plugins/session-management-extended
 | `dust_reuse_summary` | 有压缩摘要直接复用写进 summary.md | 零模型调用（默认开） | 关掉后每尘封件多一次 aux 调用 | 置 false |
 | `restore_grace_days` | 手动恢复过的会话 N 天内不再被归档/尘封 | 防「刚捞回来又被扫走」 | 观测式判定：以行 archived 翻回为准 | 设 `-1` |
 | `exclude_platforms` | CSV source 黑名单（如 `cron,subagent`） | 全策略不碰这些来源 | 留空=不排 | 清空字符串 |
+| `passive_backup_enabled` | 外部删除（手删/官方 prune）时兜底留底 | **默认关**；打开后钩子里 transcript 副本+占位摘要落盘 | 关时钩子只记 ledger 不落盘（写盘动作须显式点头） | 置 false |
 
 ## 慢段总结的路由说明
 
@@ -56,7 +57,8 @@ plugins:
 
 ## 已知边界（实现轮实测钉死）
 
-- 被动删除路（你手动删/官方 prune）：钩子里 transcript 还活着，插件尽力留底，标 `passive:*`——尽力而为，不是主动闸级别的承诺。
+- 被动删除路（你手动删/官方 prune）：**默认关**（`passive_backup_enabled=false`，审计修复 A1）——钩子只记 ledger 不落盘；显式打开后才在钩子里尽力留底（transcript 还活着），标 `passive:*`——尽力而为，不是主动闸级别的承诺。
+- **部分失败不覆盖旧留底（审计修复 A3）**：上一轮留底已落但删除被拒（`retry`/`pending-delete`），本轮正文/集簇已漂导致缓存复用不了时，拒绝本轮、保留旧件——旧留底是已删内容的唯一凭证，绝不拿新代次导出覆盖它。
 - 宿主动词能力探测靠 `inspect.signature(p.sessions.delete)`：升级宿主前请先跑一遍 sweep——报告行里出现 "lacks the expected_display fence" 就说明当前宿主动词不配套，插件已自动停删（归档不受影响）。
 - un-archive 无钩子派发：恢复检测靠 sweep 观测 archived 翻回，两次 sweep 之间恢复又归档的会话以台账与行状态并查裁决。
 - 只动当前 profile 的 store；不碰媒体目录（transcript 之外的清理归官方保养）。
@@ -75,4 +77,5 @@ python tests/test_delete_consistency.py
 
 当前宿主 28 项验收（隔离 SQLite）：五项策略、approx 闸、恢复宽限、干跑零写、D6 闸、D7 轮换、被动留底、工具组含 ID 围栏。
 当前宿主 audit2026 回归 22 项（隔离 SQLite）：压缩链和委派子会话保留、dry_run 保留会话、轮换只触登记验证件。允许删除时的资格漂移和级联行为由假宿主事务用例另测。
-delete-consistency 回归 33 项（纯 stdlib 假宿主）：事务绑定已保存内容及资格、只有内容围栏的宿主仍拒绝自动删除、留底先登记、部分删除保护、只清实际 removed、缓存复用四关、收割带围栏且核验 pin/hidden/独立簇、USER-KEEP/损坏件/坏台账 fail-closed、慢段不覆盖用户件、被动钩子 partial 明账。
+delete-consistency 回归 33 项（纯 stdlib 假宿主）：事务绑定已保存内容及资格、只有内容围栏的宿主仍拒绝自动删除、留底先登记、部分删除保护、只清实际 removed、缓存复用四关、收割带围栏且核验 pin/hidden/独立簇、USER-KEEP/损坏件/坏台账 fail-closed、慢段不覆盖用户件、被动钩子 partial 明账（被动留底默认关，本组显式打开后测留底语义）。
+passive-backup 回归 7 项（纯 stdlib 假宿主，审计修复 A1/A2/A3）：被动留底默认关（关时只记 ledger、显式打开才落盘、新开关进默认表）、留底正文与内容围栏同代次、部分失败重试不覆盖旧留底、落件 sha 与实际字节一致。跑法：`python -B tests/test_passive_dust.py`。

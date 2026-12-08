@@ -257,6 +257,13 @@ P2 另议：`/session-policy` 状态卡（`ctx.register_command`）、`dust_rest
 
 `expected_display` 能核对消息，但不会在删除事务里核对会话是否仍置顶、隐藏或符合原资格。`dust_days` 和 `reap_empty_enabled` 的实际删除需宿主显式提供并实现 `expected_state`，与 `expected_ids`、`expected_display` 一起逐 ID 核对。当前宿主缺这项，因此拒绝自动删除，预演、软归档和读取已有留底仍可用。
 
+### D19 审计修复（2026-12-08，被动留底默认关 + 部分失败保护）
+
+- **A1 被动删除留底默认关**：新增策略位 `passive_backup_enabled`（bool，默认 **false**，进 `_SETTINGS_DEFAULTS` 与 plugin.yaml config_schema）。外部删除（手删/官方 prune）的兜底留底是写盘动作，必须显式打开才生效；关时 `on_session_delete` 钩子只记 ledger（`action=observe`）不落盘，与 dry_run 零写口径一致。**行为反转**：旧实现"删除发生了就尽力存, 与策略位无关"作废——旧被动留底测试（test_delete_consistency G 组、test_sweep T8）改为显式打开后测留底语义。archive 事件记时不受此位影响（仍照常）。
+- **A2 同代次内容绑定（核实已由 D18 满足，保留为绿守卫）**：留底 export.json 的正文与 `expected_display` 内容围栏出自同一代次读数（`_closure_display` 与导出同轮）；导出后正文被改写 → 删除事务围栏整笔拒（test_passive_dust 同代次两项）。无需新增源码改动。
+- **A3 部分失败不覆盖旧留底**：`_ensure_dust_backup` 缓存复用闸之后新增保护——上一轮 status 为 `retry`/`pending-delete` 且 export.json 在场、本轮缓存又复用不了（正文/集簇已漂）时，拒绝本轮（返回 None），绝不拿新代次导出覆盖旧件。旧留底是已删内容的唯一凭证；等正文回到旧代次（缓存可复用）或维护者介入。落件凭证 sha 与实际落盘字节一致（`_write_dust` 先写后校验）。
+- 回归：`tests/test_passive_dust.py` 7 项（纯 stdlib 假宿主）；旧套件 test_delete_consistency 33 / test_sweep 28 / test_sweep_audit2026 22 全绿（被动组按新默认同步）。
+
 ## 脱敏记录
 
 - 文首宿主绝对路径、未分发的旧稿链接改为通用说明；裁定与审批称谓改为维护者，内部例外的措辞改为中性表达。

@@ -191,8 +191,9 @@ class Harness(unittest.TestCase):
         self.root = Path(temp.name)
         self.sd = self.root / "sessions"
         self.sd.mkdir()
+        self._cfg = {}
         self.ctx = SimpleNamespace(state=SimpleNamespace(data_dir=str(self.root)),
-                                   get_config=lambda k, d=None: d, llm=None)
+                                   get_config=lambda k, d=None: self._cfg.get(k, d), llm=None)
         self._saved_ctx = sme._CTX_HOLDER.get("ctx")
         sme._CTX_HOLDER["ctx"] = self.ctx
         self.addCleanup(self._restore_ctx)
@@ -709,6 +710,11 @@ class TestSummaryRefresh(Harness):
 
 # ── G. 被动钩子 ────────────────────────────────────────────────────────────
 class TestPassiveHook(Harness):
+    def setUp(self):
+        super().setUp()
+        # A1 行为反转: 被动留底默认关。本组测的是"打开后"的留底语义, 显式启用。
+        self._cfg["passive_backup_enabled"] = True
+
     def test_g1_existing_user_files_kept_flagged_partial(self):
         d = self.files.dust / "h1"
         d.mkdir(parents=True)

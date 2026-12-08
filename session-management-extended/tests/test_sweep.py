@@ -179,8 +179,9 @@ else:
 check("T7 titled/open/pinned spared", {"e-titled", "e-open", "e-pin"} <= alive)
 
 # ---- T8: passive lane: hook copies transcript into dust ----
+# A1 行为反转: 被动留底默认关, 本例测"打开后"语义, 显式启用 passive_backup_enabled。
 seed("pv-1", title="passive", started_ago_days=5)
-fctx = FakeCtx(st)
+fctx = FakeCtx({**st, "passive_backup_enabled": True})
 sme._CTX_HOLDER["ctx"] = fctx
 sme._on_session_delete(session_id="pv-1", reason="delete", deleted_ids=["pv-1"],
                        sessions_dir=str(SCRATCH / "sessions"))
