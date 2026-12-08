@@ -421,3 +421,10 @@ plugins:
 - 根因：宿主 v0.23.6（HEAD a6d60eda2a）全仓 grep 无 `provider_limits`/`max_batch` 任何消费者；`agent/delegation_provider.py` 的 `DelegationProvider` 协议只有 `route_task`/`task_parameters`/`route_keys`/`settings`/`description` 等路由面，**无 limits/并发额度接口**。D10 核心管理器至今未实现，`provider_limits()` 是插件自造方法、宿主不调用。
 - 裁定（主人 2026-12-05 授权助理决定）：max_batch 维持**纯解析校验+供表**，不宣称强制限流；不在插件侧造独立包装工具强制（PROMPT §8 已排除：看不到全局执行）。要真正生效须核心侧实现 D10（宿主改动，另行报批）。文档措辞改为诚实标注"v0.23.6 宿主无此管理器，未实现"。
 - 验证：`git grep provider_limits/max_batch` 宿主零命中（除 mlops 技能文档的无关 max_batch_size）；插件 56 项测试仍全绿（校验逻辑不变）。
+
+### 2026-12-08 /swarm 注册与执行保障缺口（部分注册谎报已启用、armed 判定异常 fail-open）
+
+- 现象：两处保障缺口——①任一强制中间件注册失败时仅记 warning，`/swarm` 照样激活并宣称只读保护，实际无强制；②已激活会话在 `_session_is_armed_parent` 判定抛异常时回调 fail-open 放行，白名单外写工具可能被执行。
+- 根因：`register_swarm` 三段注册各自 try/except 但不汇总结果，命令侧无从得知强制是否完整；两层回调用同一个宽泛 try 把"判定异常"与"正常判定为未激活"混同处理。
+- 对策：`register_swarm` 记录 `_enforcement_complete`（两中间件均成功才为 True），`/swarm` 激活路径在该标志为 False 时拒绝并返回 "NOT armed"（`off` 路径保持优雅）；两层回调把 armed 判定单独 try，异常时回退 `_session_maybe_armed`（纯查表、不抛异常）继续强制——子代理 session_id 不在表中，天然不受影响。未激活会话异常路径维持 fail-open，行为不变。
+- 验证：test_swarm_command 先红（30 项：新增 4 项、改写 2 项旧 fail-open 断言）后绿；全量 `Ran 59 tests / OK / offline host suite complete 50 skipped 3`。

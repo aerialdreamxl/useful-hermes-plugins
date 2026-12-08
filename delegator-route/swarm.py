@@ -27,8 +27,12 @@ parent's). Child toolsets are derived from the parent's REAL toolset
 (``delegate_tool_toolsets.py``), not the API menu, so layer A never shrinks
 what children can do.
 
-Every callback fails open: any internal exception passes the request/tool
-through unchanged (debug log only).
+Callbacks fail open only for sessions that are NOT armed (or cannot possibly
+be): any internal exception passes their requests/tools through unchanged
+(debug log only). For a session listed in the armed table, an exception in
+the armed-parent decision falls back to the raw table lookup and enforcement
+continues (fail-closed), because passing through would silently void the
+read-only promise.
 
 Wiring (for ``__init__.py::register``)
 --------------------------------------
@@ -87,6 +91,18 @@ SWARM_RULES_TEXT = (
 # key = armed parent session_id; value = {'parent_session_id': ..., 'armed_at': ...}
 _swarm_sessions: dict[str, dict] = {}
 
+# Set by register_swarm: True only when BOTH enforcement middleware callbacks
+# registered successfully. /swarm refuses to arm while this is False — arming
+# without enforcement would only claim protection that does not exist.
+_enforcement_complete = False
+
+
+def _session_maybe_armed(session_id: Any) -> bool:
+    """Raw table lookup only — never raises. Used as the fail-closed fallback
+    when the full armed-parent decision itself throws (child exemption cannot
+    be verified in that case, and a child's session_id is not in the table)."""
+    return (isinstance(session_id, str) and session_id in _swarm_sessions)
+
 
 def _is_child_context() -> bool:
     """True while executing for a delegate_task child; import failure -> False (skip check)."""
@@ -119,6 +135,10 @@ def _swarm_command(raw_args: str, session_id: Optional[str] = None, **kwargs: An
             return ('Swarm mode disarmed for this session. Normal tool access is restored '
                     'from the next request onward.')
         return ('Swarm mode was not armed for this session; nothing to disarm.')
+    if not _enforcement_complete:
+        return ('Swarm mode NOT armed: the enforcement middleware failed to register in '
+                'this process, so arming would promise read-only protection that is not '
+                'actually enforced. Check the plugin log and reload the plugin.')
     _swarm_sessions[sid] = {'parent_session_id': sid, 'armed_at': time.time()}
     lines = ['Swarm mode armed for this session.', SWARM_RULES_TEXT]
     if text:
@@ -155,10 +175,19 @@ def _swarm_llm_request(request: Any, session_id: str = '', **kwargs: Any) -> Opt
     """Layer A: trim the outbound tool menu to the whitelist for armed parents.
 
     Returns {'request': rewritten} when something was removed, else None
-    (host keeps the original payload). Fail-open on any exception."""
+    (host keeps the original payload). An armed-session decision that throws
+    falls back to the raw table lookup (fail-closed for armed sessions);
+    a filter error on a request passes it through (layer B still guards)."""
     try:
-        if not isinstance(request, dict) or not _session_is_armed_parent(session_id):
+        if not isinstance(request, dict):
             return (None)
+        armed = _session_is_armed_parent(session_id)
+    except Exception:
+        logger.debug('swarm llm_request armed check failed; falling back to the raw table', exc_info=True)
+        armed = _session_maybe_armed(session_id)
+    if not armed:
+        return (None)
+    try:
         rewritten = dict(request)
         changed = False
         tools = request.get('tools')
@@ -186,14 +215,16 @@ def _swarm_tool_execution(tool_name: str, args: dict, next_call: Callable, sessi
     """Layer B: refuse non-whitelisted tools for armed parents without executing.
 
     Short-circuit (no next_call) returns the JSON refusal as the tool result.
-    Fail-open: a decision failure passes through; downstream exceptions from
-    next_call propagate untouched (never re-invoked)."""
+    An armed-session decision that throws falls back to the raw table lookup
+    (fail-closed for armed sessions; child session ids are never in the table,
+    so children stay unaffected); downstream exceptions from next_call
+    propagate untouched (never re-invoked)."""
     try:
-        blocked = (_session_is_armed_parent(session_id)
-                   and tool_name not in SWARM_PARENT_ALLOWED_TOOLS)
+        armed = _session_is_armed_parent(session_id)
     except Exception:
-        logger.debug('swarm tool_execution check failed; passing the call through', exc_info=True)
-        blocked = False
+        logger.debug('swarm tool_execution armed check failed; falling back to the raw table', exc_info=True)
+        armed = _session_maybe_armed(session_id)
+    blocked = (armed and tool_name not in SWARM_PARENT_ALLOWED_TOOLS)
     if blocked:
         return (json.dumps({
             'error': 'swarm mode: parent session is read-only; dispatch this work via delegate_task',
@@ -203,7 +234,12 @@ def _swarm_tool_execution(tool_name: str, args: dict, next_call: Callable, sessi
 
 
 def register_swarm(ctx: Any) -> None:
-    """Register /swarm plus both enforcement middleware; each step is guarded."""
+    """Register /swarm plus both enforcement middleware; each step is guarded.
+
+    ``_enforcement_complete`` records whether BOTH middleware callbacks are
+    live; the /swarm command refuses to arm while it is False, so a partial
+    registration never claims enforcement it does not have."""
+    global _enforcement_complete
     try:
         ctx.register_command(
             'swarm', _swarm_command,
@@ -212,11 +248,17 @@ def register_swarm(ctx: Any) -> None:
         )
     except Exception:
         logger.warning('delegator-route: /swarm command registration failed', exc_info=True)
+    llm_ok = exec_ok = False
     try:
         ctx.register_middleware('llm_request', _swarm_llm_request)
+        llm_ok = True
     except Exception:
         logger.warning('delegator-route: swarm llm_request middleware registration failed', exc_info=True)
     try:
         ctx.register_middleware('tool_execution', _swarm_tool_execution)
+        exec_ok = True
     except Exception:
         logger.warning('delegator-route: swarm tool_execution middleware registration failed', exc_info=True)
+    _enforcement_complete = llm_ok and exec_ok
+    if not _enforcement_complete:
+        logger.warning('delegator-route: swarm enforcement incomplete; /swarm will refuse to arm')

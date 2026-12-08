@@ -121,6 +121,24 @@ class RegistrationTests(SwarmTestBase):
                 if not kwargs.get('fail_middleware'):
                     self.assertEqual(len(ctx.middleware), 2)
 
+    def test_arm_refused_when_middleware_registration_failed(self):
+        """Enforcement not fully registered -> the command must NOT claim armed."""
+        ctx = FakeCtx(fail_middleware=True)
+        with self.assertLogs(mod.logger, level='WARNING'):
+            mod.register_swarm(ctx)
+        handler = ctx.commands[0]['handler']
+        reply = handler('do work', session_id='sid-broken')
+        self.assertIn('NOT armed', reply)
+        self.assertNotIn('sid-broken', mod._swarm_sessions)
+        # /swarm off stays graceful while enforcement is broken.
+        self.assertIn('not armed', handler('off', session_id='sid-broken').lower())
+        # A later healthy registration re-enables arming.
+        good = FakeCtx()
+        mod.register_swarm(good)
+        reply = good.commands[0]['handler']('', session_id='sid-broken')
+        self.assertIn('armed', reply.lower())
+        self.assertIn('sid-broken', mod._swarm_sessions)
+
     def test_whitelist_constant_matches_plan(self):
         self.assertIsInstance(mod.SWARM_PARENT_ALLOWED_TOOLS, frozenset)
         self.assertEqual(set(mod.SWARM_PARENT_ALLOWED_TOOLS), EXPECTED_WHITELIST)
@@ -219,8 +237,14 @@ class LlmRequestTests(SwarmTestBase):
         self.assertEqual([t['toolSpec']['name'] for t in result['request']['toolConfig']['tools']],
                          ['delegate_task'])
 
-    def test_fail_open_on_internal_error(self):
+    def test_decision_error_fails_closed_for_armed_session(self):
         self.arm()
+        request = make_request(['terminal', 'read_file'])
+        with patch.object(mod, '_session_is_armed_parent', side_effect=RuntimeError('boom')):
+            result = self.llm_cb(request, session_id=self.SID)
+        self.assertEqual([t['function']['name'] for t in result['request']['tools']], ['read_file'])
+
+    def test_decision_error_passes_through_when_not_armed(self):
         request = make_request(['terminal'])
         with patch.object(mod, '_session_is_armed_parent', side_effect=RuntimeError('boom')):
             self.assertIsNone(self.llm_cb(request, session_id=self.SID))
@@ -274,11 +298,26 @@ class ToolExecutionTests(SwarmTestBase):
         self.assertEqual(result, nxt.result)
         self.assertEqual(len(nxt.calls), 1)
 
-    def test_fail_open_on_internal_error(self):
+    def test_decision_error_blocks_armed_session_without_next(self):
         self.arm()
         nxt = RecordingNextCall()
         with patch.object(mod, '_session_is_armed_parent', side_effect=RuntimeError('boom')):
             result = self.exec_cb('terminal', {}, nxt, session_id=self.SID)
+        self.assertEqual(nxt.calls, [])  # fail-closed: never executed
+        self.assertEqual(json.loads(result)['tool'], 'terminal')
+
+    def test_decision_error_allows_whitelist_tool_when_armed(self):
+        self.arm()
+        nxt = RecordingNextCall('read-ok')
+        with patch.object(mod, '_session_is_armed_parent', side_effect=RuntimeError('boom')):
+            result = self.exec_cb('read_file', {}, nxt, session_id=self.SID)
+        self.assertEqual(result, 'read-ok')
+        self.assertEqual(len(nxt.calls), 1)
+
+    def test_decision_error_passes_through_when_not_armed(self):
+        nxt = RecordingNextCall()
+        with patch.object(mod, '_session_is_armed_parent', side_effect=RuntimeError('boom')):
+            result = self.exec_cb('terminal', {}, nxt, session_id='not-armed-session')
         self.assertEqual(result, nxt.result)
         self.assertEqual(len(nxt.calls), 1)
 
