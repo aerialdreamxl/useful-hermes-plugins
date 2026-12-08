@@ -39,6 +39,7 @@ def _args(home: Path, out: Path, **kw):
     a = SimpleNamespace(home=str(home), output=str(out), dry_run=False,
                         store=True, force=False,
                         no_default_excludes=False, include_secrets=False,
+                        include_private=False,
                         exclude_file=None)
     for k, v in kw.items():
         setattr(a, k, v)
@@ -70,14 +71,23 @@ class FakeHome(unittest.TestCase):
         _mk(self.home, "cache/scratch_token.json", "cached")
         _mk(self.home, "cache/documents/native-inputs/test.jpg", "fake media")
         _mk(self.home, "profiles/demo/sessions/demo.jsonl", "fake profile")
+        # 会话正文与尘封插件副本（2026-12-08 审计：默认必须排除）
+        _mk(self.home, "sessions/sess-001.jsonl", '{"role":"user","content":"fake chat"}')
+        _mk(self.home, "sessions/sessions.json", "{}")
+        _mk(self.home, "plugins/custom-plugins/_archived-plugins-dont-use/oldplug/__init__.py", "# old")
+        _mk(self.home, "plugins/custom-plugins/_backup/oldcopy/plugin.py", "# bak")
+        _mk(self.home, "_attic/plugin-bak-20261102/x.py", "# attic")
         self.out = self.root / "out.zip"
         self.addCleanup(shutil.rmtree, self.root, True)
 
     def _run(self, **kw):
         buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = pack_engine.package_main(_args(self.home, self.out, **kw))
-        return rc, buf.getvalue()
+        try:
+            with redirect_stdout(buf):
+                rc = pack_engine.package_main(_args(self.home, self.out, **kw))
+        finally:
+            self._last_out = buf.getvalue()
+        return rc, self._last_out
 
 
 class TestDefaults(FakeHome):
@@ -241,6 +251,132 @@ class TestSensitiveUnit(unittest.TestCase):
         self.assertNotIn("notes/keyboard.txt", keyword)
         self.assertNotIn("plugins/monkey/run.py", keyword)
         self.assertEqual(dbs, ["vault/state.db"])
+
+
+class TestPrivateExclusions(FakeHome):
+    """2026-12-08 审计：会话正文与尘封插件副本默认排除，--include-private 单独放行。"""
+
+    DUSTY = ("plugins/custom-plugins/_archived-plugins-dont-use/oldplug/__init__.py",
+             "plugins/custom-plugins/_backup/oldcopy/plugin.py",
+             "_attic/plugin-bak-20261102/x.py")
+    SESSIONS = ("sessions/sess-001.jsonl", "sessions/sessions.json")
+
+    def test_default_excludes_sessions_and_dusty_copies(self):
+        rc, out = self._run(dry_run=True)
+        self.assertEqual(rc, 0)
+        for rel in self.SESSIONS + self.DUSTY:
+            self.assertNotIn(f"+ {rel}", out, f"{rel} 默认不得收录")
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        with zipfile.ZipFile(self.out) as zf:
+            names = set(zf.namelist())
+        for rel in self.SESSIONS + self.DUSTY:
+            self.assertNotIn(rel, names, f"{rel} 默认不得进包")
+
+    def test_include_private_restores_sessions_and_dusty_only(self):
+        rc, out = self._run(include_private=True)
+        self.assertEqual(rc, 0, out)
+        with zipfile.ZipFile(self.out) as zf:
+            names = set(zf.namelist())
+        for rel in self.SESSIONS + self.DUSTY:
+            self.assertIn(rel, names, f"--include-private 应放行 {rel}")
+        # 密钥组不受 --include-private 影响，仍然排除
+        for secret in (".env", "auth.json", "config.yaml", "state.db"):
+            self.assertNotIn(secret, names)
+        # 会话正文进包必须触发敏感告警
+        self.assertIn("敏感命中告警", out)
+        self.assertIn("sessions/sess-001.jsonl", out)
+
+    def test_include_secrets_does_not_restore_private(self):
+        rc, out = self._run(dry_run=True, include_secrets=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("+ state.db", out)          # 密钥组放行
+        for rel in self.SESSIONS + self.DUSTY:    # 私有组仍排除
+            self.assertNotIn(f"+ {rel}", out)
+
+    def test_private_and_secrets_flags_are_independent(self):
+        rc, out = self._run(dry_run=True, include_private=True)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("+ state.db", out)       # 只放私有，不放密钥
+        self.assertIn("+ sessions/sess-001.jsonl", out)
+
+
+class TestAtomicPublish(FakeHome):
+    """未完成 ZIP 可见性：半途而废绝不占用最终名；写完+校验通过才原子落名。"""
+
+    def _partials(self):
+        return sorted(self.root.glob("out.zip.hpack-partial-*"))
+
+    def test_success_leaves_no_partial_and_publishes_final(self):
+        rc, out = self._run()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.out.exists())
+        self.assertEqual(self._partials(), [], "成功后不得残留 part 文件")
+        with zipfile.ZipFile(self.out) as zf:
+            self.assertIsNone(zf.testzip())
+
+    def test_interrupt_never_leaves_zip_at_final_name(self):
+        real_write_entry = pack_engine._write_entry
+        calls = {"n": 0}
+
+        def boom(zf, path, rel):
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise KeyboardInterrupt
+            return real_write_entry(zf, path, rel)
+
+        pack_engine._write_entry = boom
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self._run()
+        finally:
+            pack_engine._write_entry = real_write_entry
+        self.assertFalse(self.out.exists(), "中断后最终名不得出现半成品 zip")
+        partials = self._partials()
+        self.assertEqual(len(partials), 1, "未完成包应以可见 part 文件留存")
+        self.assertIn(str(partials[0]), self._last_out or "")
+
+    def test_publish_conflict_keeps_user_file_and_verified_partial(self):
+        real_link = pack_engine.os.link
+
+        def racing_link(src, dst):
+            # 模拟扫描/写入窗口里别人抢落了同名包
+            Path(dst).write_bytes(b"user file")
+            return real_link(src, dst)
+
+        pack_engine.os.link = racing_link
+        try:
+            rc, out = self._run()
+        finally:
+            pack_engine.os.link = real_link
+        self.assertEqual(rc, 2)
+        self.assertIn("拒绝覆盖", out)
+        self.assertEqual(self.out.read_bytes(), b"user file")
+        self.assertEqual(len(self._partials()), 1, "校验过的包应保留为 part 文件供改名")
+
+    def test_corrupt_zip_fails_verification_and_is_not_published(self):
+        real_verify = pack_engine._verify_zip
+        pack_engine._verify_zip = lambda p: (False, "simulated CRC failure")
+        try:
+            rc, out = self._run()
+        finally:
+            pack_engine._verify_zip = real_verify
+        self.assertEqual(rc, 4)
+        self.assertFalse(self.out.exists(), "校验失败不得落名发布")
+        self.assertIn("校验失败", out)
+        self.assertEqual(len(self._partials()), 1, "坏包保留 part 供人工核对")
+
+    def test_verify_zip_rejects_truncated_archive(self):
+        with zipfile.ZipFile(self.root / "good.zip", "w") as zf:
+            zf.writestr("a.txt", "hello")
+            zf.writestr("_hermes-pack-manifest.json", "{}")
+        ok, _ = pack_engine._verify_zip(self.root / "good.zip")
+        self.assertTrue(ok)
+        raw = (self.root / "good.zip").read_bytes()
+        (self.root / "bad.zip").write_bytes(raw[: len(raw) // 2])
+        ok, reason = pack_engine._verify_zip(self.root / "bad.zip")
+        self.assertFalse(ok)
+        self.assertTrue(reason)
 
 
 if __name__ == "__main__":

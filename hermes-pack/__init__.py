@@ -17,6 +17,10 @@ def _setup(parser):
     parser.add_argument("--include-secrets", action="store_true",
                         help="默认排除的密钥/配置/记忆库（.env、config.yaml、credential*.json、*.db）也打进包；"
                              "会话库 state.db 以 SQLite 一致性快照收录（WAL 不单独进包），仅解除 SECRET 组，目录排除不受影响")
+    parser.add_argument("--include-private", action="store_true",
+                        help="私有迁移专用：默认排除的会话正文（sessions/）与尘封插件副本"
+                             "（_archived-plugins-dont-use/、_backup/、_attic/）也打进包；"
+                             "只解除 PRIVATE 组，与 --include-secrets 相互独立")
     parser.add_argument("--dry-run", action="store_true",
                         help="只统计与报告，不写 zip；默认排除面是部分导出（state.db/profiles/媒体等不在包内），报告会把敏感命中逐条列出")
     parser.add_argument("--store", action="store_true",

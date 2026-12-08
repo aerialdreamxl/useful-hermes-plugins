@@ -6,6 +6,8 @@
   *.lock            任意深度的文件名 glob
   !<pattern>        否定规则（后匹配优先，可放行前面误杀的）
 新增的插件/数据目录默认自动进包 —— 黑名单只杀列出的东西。
+两个独立的显式放行开关：--include-secrets 只摘 SECRET_EXCLUDES，
+--include-private 只摘 PRIVATE_EXCLUDES（会话正文/尘封插件副本）。
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
 from contextlib import closing
 from datetime import datetime
@@ -46,6 +49,17 @@ SECRET_EXCLUDES = [
     ".advanced-custom-providers.json",      # 自定义 provider（明文 API key）
     "*.db", "*.db-wal", "*.db-shm",          # SQLite 主库与旁车（记忆库/看板/状态）
     "*.sqlite*",                            # 同一族的其它.sqlite/.sqlite3/-wal/-shm
+]
+
+# ── 私有迁移面（F5 2026-12-08 审计：会话正文与尘封插件副本默认排除）──
+# 单独成表：--include-private 时整组不下发，与 --include-secrets 互不牵扯。
+# 会话正文（sessions/ 转录与 request_dump）是聊天原文，尘封副本是明确
+# 标了"别用"的旧插件——两者都不是"密钥"，但默认同样不该悄悄进分享包。
+PRIVATE_EXCLUDES = [
+    "/sessions/",                           # 会话正文（transcript/request_dump/sessions.json）
+    "_archived-plugins-dont-use/",          # 尘封插件副本（任意深度同名目录）
+    "_backup/",                             # 同上：手工备份副本目录
+    "_attic/",                              # 同上：阁楼旧件
 ]
 
 # ── 内置黑名单（2026-10-31 实测盘点 hermes-home-sync-audit 的产物）──
@@ -82,7 +96,7 @@ DEFAULT_EXCLUDES = [
     "*.lock", "*.tmp", "*.bak", "*.bak-*", "*.orig", "*.part",
     "/SOUL.md.old.*", "/SOUL.md.original",
     "/sessions/request_dump_*.json",
-] + SECRET_EXCLUDES
+] + SECRET_EXCLUDES + PRIVATE_EXCLUDES
 
 
 class Blacklist:
@@ -194,8 +208,10 @@ def _is_link_or_junction(path: Path) -> bool:
 # ── 敏感命中告警（2026-11-29 审计）──
 # 黑名单语义的另一面：没点名的都进包。memories/MEMORY.md、memories/USER.md
 # 这类 Markdown 记忆和 environments/ 不在默认排除内（只有 *.db 记忆库被杀）。
+# sessions/ 虽已默认排除（F5），但 --include-private 放行后会重新出现——
+# 会话正文是最私密的收录项，必须留在告警面上。
 # 预演/打包时把这些具体列出来给人过目——告警不改行为，只让人看见。
-SENSITIVE_DIRS = ("memories/", "environments/", "weixin/accounts/")
+SENSITIVE_DIRS = ("memories/", "environments/", "weixin/accounts/", "sessions/")
 # 单词边界匹配，避免 keyboard/monkey 这类假阳性；这是告警清单，不是排除规则。
 SENSITIVE_WORD_RE = re.compile(
     r"(^|[^a-z0-9])(key|keys|token|tokens|secret|secrets|password|passwd|credential|credentials|apikey|api_key)([^a-z0-9]|$)")
@@ -296,6 +312,27 @@ def _write_entry(zf, path, rel):
         raise
 
 
+PARTIAL_INFIX = ".hpack-partial-"
+
+
+def _verify_zip(path: Path) -> tuple[bool, str]:
+    """发布前校验（2026-12-08 审计）：中央目录可读、逐条 CRC 通过、包根清单可解析。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                return False, f"条目 CRC 校验失败: {bad}"
+            try:
+                json.loads(zf.read("_hermes-pack-manifest.json"))
+            except KeyError:
+                return False, "包内缺少 _hermes-pack-manifest.json"
+            except (ValueError, zipfile.BadZipFile) as exc:
+                return False, f"清单不可解析: {exc}"
+    except (zipfile.BadZipFile, OSError) as exc:
+        return False, f"ZIP 不可读: {exc}"
+    return True, ""
+
+
 def collect(home: Path, bl: Blacklist, out_path: Path):
     """遍历 home，黑名单剪枝。返回收录文件、跳过路径、字节、缺项、SQLite 主库和旁车数。"""
     files, skipped, unreadable = [], [], []
@@ -334,6 +371,8 @@ def collect(home: Path, bl: Blacklist, out_path: Path):
                         continue  # 不吃掉自己
                 except OSError:
                     pass
+            if PARTIAL_INFIX in name:
+                continue  # 并发/残留的本工具未完成包也不吃
             try:
                 st = os.lstat(f)
                 if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
@@ -367,14 +406,16 @@ def package_main(args) -> int:
         except Exception:
             pass
     home = resolve_home(args.home)
+    include_private = getattr(args, "include_private", False)
     rules = []
     if not args.no_default_excludes:
+        # 显式放行是分组摘除：SECRET 与 PRIVATE 各自独立，互不牵扯
+        drop = set()
         if args.include_secrets:
-            # 显式放行：只摘掉 SECRET_EXCLUDES 这一组，其余内置规则照旧
-            secret = set(SECRET_EXCLUDES)
-            rules.extend(r for r in DEFAULT_EXCLUDES if r not in secret)
-        else:
-            rules.extend(DEFAULT_EXCLUDES)
+            drop |= set(SECRET_EXCLUDES)
+        if include_private:
+            drop |= set(PRIVATE_EXCLUDES)
+        rules.extend(r for r in DEFAULT_EXCLUDES if r not in drop)
     if args.exclude_file:
         user = Path(args.exclude_file).expanduser().resolve()
         if not user.is_file():
@@ -386,12 +427,16 @@ def package_main(args) -> int:
         print(f"[hermes-pack] 已加载用户黑名单 {user.name}（{len(user_lines)} 行）")
     bl = Blacklist(rules)
     if args.no_default_excludes:
-        print("[hermes-pack] --no-default-excludes：只用你的规则，密钥/配置/记忆库不再自动排除。")
-    elif args.include_secrets:
-        print("[hermes-pack] 警告：--include-secrets 已生效，.env / config.yaml / auth.json / OAuth-JWT / token-session 凭据 / *.db 将明文进包，传播前请自行评估。")
+        print("[hermes-pack] --no-default-excludes：只用你的规则，密钥/配置/记忆库、会话正文与尘封插件副本不再自动排除。")
     else:
-        print("[hermes-pack] 密钥/配置/记忆库（.env、config.yaml、auth.json、OAuth-JWT、token-session 凭据、credential*.json、*.db）已排除；确需打包加 --include-secrets。")
-    print("[hermes-pack] 此 ZIP 是按规则的部分导出，不是整机备份。默认不包含 state.db、profiles/、缓存媒体（含会话附件）等；--include-secrets 不恢复目录排除。")
+        if args.include_secrets:
+            print("[hermes-pack] 警告：--include-secrets 已生效，.env / config.yaml / auth.json / OAuth-JWT / token-session 凭据 / *.db 将明文进包，传播前请自行评估。")
+        if include_private:
+            print("[hermes-pack] 警告：--include-private 已生效，sessions/ 会话正文与尘封插件副本（_archived-plugins-dont-use/、_backup/、_attic/）将进包，这是私有迁移专用开关，分享前请自行评估。")
+        if not args.include_secrets and not include_private:
+            print("[hermes-pack] 密钥/配置/记忆库（.env、config.yaml、auth.json、OAuth-JWT、token-session 凭据、credential*.json、*.db）已排除；确需打包加 --include-secrets。")
+            print("[hermes-pack] 会话正文（sessions/）与尘封插件副本（_archived-plugins-dont-use/、_backup/、_attic/）已排除；私有迁移确需带上加 --include-private（与 --include-secrets 相互独立）。")
+    print("[hermes-pack] 此 ZIP 是按规则的部分导出，不是整机备份。默认不包含 state.db、profiles/、缓存媒体（含会话附件）、sessions/ 会话正文与尘封插件副本等；--include-secrets / --include-private 各自只解除本组，不恢复其它目录排除。")
 
     out_path = Path(args.output).expanduser()
     if not out_path.is_absolute():
@@ -442,17 +487,15 @@ def package_main(args) -> int:
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    # 原子预占：旧写法在扫描前 exists()，到真正写 zip 之间隔着分钟级全树遍历，
-    # TOCTOU 窗口里冒出来的同名包会被静默覆盖。'xb' 由内核裁定独占创建，
-    # 抢到即锁名；抢不到就拒绝，绝不碰别人的文件。（dry-run 早已 return，不建文件。）
-    try:
-        reserved = open(out_path, "xb")
-    except FileExistsError:
+    # 早拒只是快速失败：真正的"绝不覆盖"由发布时的 os.link 内核独占裁定（见下）。
+    if out_path.exists():
         print(f"[hermes-pack] 目标已存在，拒绝覆盖: {out_path}（改名或先删）")
         return 2
-    except OSError as exc:
-        print(f"[hermes-pack] 目标不可写: {out_path}（{exc}）")
-        return 2
+    # 未完成 ZIP 可见性（2026-12-08 审计）：旧写法直接在最终名上写 zip，
+    # 中途断电/中断/异常会留下一个占着目标名、看似成品的半成品。现在先写
+    # 唯一命名的 part 文件：中断时最终名干净、part 明示未完成；写完且校验
+    # 通过后才以 os.link 原子落名——硬链接遇到同名目标必然失败，绝不覆盖。
+    partial_path = out_path.with_name(f"{out_path.name}{PARTIAL_INFIX}{uuid.uuid4().hex[:12]}")
     mode = zipfile.ZIP_STORED if args.store else zipfile.ZIP_DEFLATED
     # 敏感命中告警：默认黑名单不排除 memories/、environments/，这里把具体进包项列出来（审计 2026-11-29）
     report_sensitive((_rel(f, home) for f in files), will_pack=True, sqlite_rels=databases)
@@ -461,52 +504,83 @@ def package_main(args) -> int:
     written_rels = []  # 清单只记真正写进 zip 的条目，不是预定集合（审计 2026-11-29）
     missing_rels = []
     t1 = time.time()
-    with reserved, zipfile.ZipFile(reserved, "w", mode, allowZip64=True, compresslevel=6 if mode == zipfile.ZIP_DEFLATED else None) as zf:
-        for f in files:
-            rel = _rel(f, home)
-            is_db = rel in databases
-            try:
-                st = os.lstat(f)
-                if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
+    try:
+        with open(partial_path, "xb") as reserved, zipfile.ZipFile(reserved, "w", mode, allowZip64=True, compresslevel=6 if mode == zipfile.ZIP_DEFLATED else None) as zf:
+            for f in files:
+                rel = _rel(f, home)
+                is_db = rel in databases
+                try:
+                    st = os.lstat(f)
+                    if stat.S_ISLNK(st.st_mode) or _is_link_or_junction(f):
+                        vanished += 1
+                        missing_rels.append(_rel(f, home))
+                        if vanished <= 10:
+                            print(f"  [跳过] {f.name}: 链接（写入前复查）")
+                        continue
+                    is_db = is_db or _is_sqlite(f)  # 写入前也复查，不能退回热拷
+                    if is_db:
+                        with tempfile.TemporaryDirectory(prefix=".hermes-pack-", dir=partial_path.parent) as tmp:
+                            snap = Path(tmp) / "snapshot.db"
+                            _snapshot_db(f, snap)
+                            _write_entry(zf, snap, rel)
+                    else:
+                        _write_entry(zf, f, rel)
+                except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
                     vanished += 1
-                    missing_rels.append(_rel(f, home))
-                    if vanished <= 10:
-                        print(f"  [跳过] {f.name}: 链接（写入前复查）")
+                    missing_rels.append(rel)
+                    if is_db or vanished <= 10:
+                        print(f"  [缺项] {rel}: {'SQLite 快照失败：' if is_db else ''}{exc}")
                     continue
-                is_db = is_db or _is_sqlite(f)  # 写入前也复查，不能退回热拷
-                if is_db:
-                    with tempfile.TemporaryDirectory(prefix=".hermes-pack-", dir=out_path.parent) as tmp:
-                        snap = Path(tmp) / "snapshot.db"
-                        _snapshot_db(f, snap)
-                        _write_entry(zf, snap, rel)
-                else:
-                    _write_entry(zf, f, rel)
-            except (OSError, sqlite3.Error, zipfile.BadZipFile) as exc:
-                vanished += 1
-                missing_rels.append(rel)
-                if is_db or vanished <= 10:
-                    print(f"  [缺项] {rel}: {'SQLite 快照失败：' if is_db else ''}{exc}")
-                continue
-            written += 1
-            written_rels.append(_rel(f, home))
-            if written % 2000 == 0:
-                pct = written / max(1, len(files)) * 100
-                print(f"  ... {written}/{len(files)} ({pct:.0f}%) {f.name}")
-        # 清单在写入循环之后生成：file_count 与实际条目对齐（审计 2026-11-29）
-        manifest = {
-            "tool": "hermes-pack", "pack_version": 1,
-            "source_home": str(home), "hostname": socket.gethostname(),
-            "os": os.name, "python": sys.version.split()[0],
-            "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "file_count": written, "raw_bytes": total_bytes,
-            "gateway_was_running": bool(running),
-            "include_secrets": bool(args.include_secrets),
-            "no_default_excludes": bool(args.no_default_excludes),
-            "missing_count": vanished + len(unreadable),
-            "missing_sample": (unreadable + missing_rels)[:20],
-            "entries": written_rels,
-        }
-        zf.writestr("_hermes-pack-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                written += 1
+                written_rels.append(_rel(f, home))
+                if written % 2000 == 0:
+                    pct = written / max(1, len(files)) * 100
+                    print(f"  ... {written}/{len(files)} ({pct:.0f}%) {f.name}")
+            # 清单在写入循环之后生成：file_count 与实际条目对齐（审计 2026-11-29）
+            manifest = {
+                "tool": "hermes-pack", "pack_version": 1,
+                "source_home": str(home), "hostname": socket.gethostname(),
+                "os": os.name, "python": sys.version.split()[0],
+                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "file_count": written, "raw_bytes": total_bytes,
+                "gateway_was_running": bool(running),
+                "include_secrets": bool(args.include_secrets),
+                "include_private": bool(include_private),
+                "no_default_excludes": bool(args.no_default_excludes),
+                "missing_count": vanished + len(unreadable),
+                "missing_sample": (unreadable + missing_rels)[:20],
+                "entries": written_rels,
+            }
+            zf.writestr("_hermes-pack-manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+    except BaseException:
+        # 中断/异常（含 KeyboardInterrupt）：最终名从未被占用，半成品以 part 明示留存
+        print(f"[hermes-pack] 中断：未完成包保留在 {partial_path}（最终名 {out_path.name} 未被占用），核对后可删除或重打。")
+        raise
+    ok, reason = _verify_zip(partial_path)
+    if not ok:
+        print(f"[hermes-pack] 校验失败：{reason}。不发布 {out_path}；坏包保留在 {partial_path} 供人工核对。")
+        return 4
+    try:
+        os.link(partial_path, out_path)  # 硬链接原子落名；同名目标存在时由内核裁定失败
+    except FileExistsError:
+        print(f"[hermes-pack] 目标已存在，拒绝覆盖: {out_path}（改名或先删）；已校验的包保留在 {partial_path}，可自行改名使用。")
+        return 2
+    except OSError as exc:
+        # 不支持硬链接的文件系统（FAT/exFAT 等）退回带存在性检查的改名：
+        # exists() 与 rename 之间仍有并发窗口，但绝不主动覆盖已存在目标。
+        if out_path.exists():
+            print(f"[hermes-pack] 目标已存在，拒绝覆盖: {out_path}（改名或先删）；已校验的包保留在 {partial_path}。")
+            return 2
+        try:
+            os.rename(partial_path, out_path)
+        except OSError as exc2:
+            print(f"[hermes-pack] 发布失败: {out_path}（link: {exc}; rename 兜底: {exc2}）；已校验的包保留在 {partial_path}。")
+            return 2
+    else:
+        try:
+            os.unlink(partial_path)  # 发布成功，part 只是冗余
+        except OSError:
+            pass
     if unreadable:
         print(f"[hermes-pack] 扫描期读失败 {len(unreadable)} 项（清单 missing_sample 前 20 条）：")
         for r in unreadable[:10]:
