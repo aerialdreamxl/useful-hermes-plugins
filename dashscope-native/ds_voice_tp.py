@@ -57,6 +57,10 @@ TIMEOUT_S = 300  # docs script timeout
 # 且改为流式边读边计数（超限立即断连，不整包缓冲）。
 AUDIO_DOWNLOAD_MAX_BYTES = 100_000_000
 AUDIO_DOWNLOAD_MAX_REDIRECTS = 3
+# 响应读取限额（2026-12-08 防御性修复）：TTS/ASR 的 JSON 响应体（含错误体）
+# 流式边读边计数，超限立即断连报错——resp.text/resp.json() 会整包缓冲，
+# Content-Length 可缺可假，不再使用。
+RESPONSE_MAX_BYTES = 2_000_000
 # 可信 HTTPS 下载域后缀白名单默认值（以包内既有域名常量为线索：
 # dashscope / dashscope-intl / *.maas / token-plan / OSS 都在 aliyuncs.com 下）。
 # 可被 voice.tp.download_hosts 覆盖；显式空列表=全部拒绝（DIY：存空即用户意愿）。
@@ -190,18 +194,33 @@ def make_poster(get_setting: SettingGetter) -> Poster:
 
     F21：错误体是上游（不可信）文本，拼接前一律过 ds_client 的净化器——
     状态码与错误类型保留，正文截断 800 字符并打断模板标记。
+    2026-12-08 防御性修复：响应体改 stream + iter_bytes 边读边计数
+    （RESPONSE_MAX_BYTES 上限，超限异常穿透 with 立即断连），成功/错误两路
+    都不再 resp.text/resp.json() 整包缓冲。
     """
 
     def post(url: str, headers: Dict[str, str], payload: Dict[str, Any]) -> Dict[str, Any]:
+        import json
+
         from .ds_client import upstream_error_message  # 函数内 import：避免包内循环
 
         httpx = _require_httpx()
-        resp = httpx.post(url, headers=headers, json=payload, timeout=TIMEOUT_S)
-        if resp.status_code >= 400:
-            raise RuntimeError(
-                upstream_error_message(resp.status_code, resp.text, "TokenPlanHTTPError")
-            )
-        return resp.json()
+        with httpx.stream("POST", url, headers=headers, json=payload, timeout=TIMEOUT_S) as resp:
+            chunks: List[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > RESPONSE_MAX_BYTES:
+                    raise RuntimeError(
+                        "token-plan response exceeds %d-byte read limit" % RESPONSE_MAX_BYTES
+                    )
+                chunks.append(chunk)
+            body = b"".join(chunks).decode(resp.encoding or "utf-8", "replace")
+            if resp.status_code >= 400:
+                raise RuntimeError(
+                    upstream_error_message(resp.status_code, body, "TokenPlanHTTPError")
+                )
+            return json.loads(body)
 
     return post
 
@@ -425,6 +444,11 @@ class TokenPlanTTS(TTSProvider):
         **extra: Any,
     ) -> str:
         del extra  # unknown keys ignored by contract; speed has no doc slot
+        # 2026-12-08 防御性修复：输出路径先过宿主写盘授权闸（在发任何网络请求之前，
+        # 拒绝非法路径不烧合成计费）；落盘不静默覆盖（ds_output）。
+        from .ds_output import check_output_path, write_audio_no_clobber
+
+        check_output_path(output_path)
         resolved_model = _resolve(
             model, self._get, "voice.tts.model", DEFAULTS["voice.tts.model"]
         )
@@ -481,8 +505,8 @@ class TokenPlanTTS(TTSProvider):
         wanted_ext = _EXT_FOR.get(service_format, ".mp3")
         if not final_path.lower().endswith(wanted_ext):
             final_path = str(Path(final_path).with_suffix(wanted_ext))
-        Path(final_path).write_bytes(audio)
-        return final_path
+        # 不静默覆盖：已存在的目标改道旁路新文件，返回真实写入路径（宿主按返回值投递）。
+        return write_audio_no_clobber(final_path, audio)
 
 
 # ---------------------------------------------------------------------------

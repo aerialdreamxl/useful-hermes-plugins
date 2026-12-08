@@ -16,7 +16,8 @@ import sys
 import types
 
 REPO = r"D:/01-AI/Hermes-Agent/Data/hermes-agent"
-PLUGIN_DIR = r"D:/01-AI/Hermes-Agent/Data/plugins/custom-plugins/dashscope-native"
+# 2026-12-08：按本测试所在树加载（修复工作树/快照树各自独立跑），不再写死生产插件路径。
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_FILE = r"D:/01-AI/Hermes-Agent/Data/.env"
 sys.path.insert(0, REPO)
 

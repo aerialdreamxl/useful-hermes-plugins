@@ -76,6 +76,10 @@ _ASR_FORMAT_MAP = {
 
 _PCM_STREAM_RATE = 24000  # grounded: official qwen-tts streaming sample
 
+# 音频累积上限（2026-12-08 防御性修复）：SDK 流式 chunk 边收边计数，超限响亮
+# 报错——镜像 TP 车道 AUDIO_DOWNLOAD_MAX_BYTES 的语义（那边管下载，这边管 SDK 流）。
+AUDIO_MAX_BYTES = 100_000_000
+
 SettingGetter = Callable[[str, Any], Any]
 ClientFactory = Callable[[], Any]
 
@@ -242,6 +246,11 @@ class DashScopeTTS(TTSProvider):
         **extra: Any,
     ) -> str:
         del extra  # unknown keys are ignored by contract
+        # 2026-12-08 防御性修复：与 TP 车道同一套输出闸（ds_output）——写盘授权
+        # 在发网络请求之前，落盘不静默覆盖。
+        from .ds_output import check_output_path, write_audio_no_clobber
+
+        check_output_path(output_path)
         resolved_model = _resolve(
             model, self._get, "voice.tts.model", DEFAULTS["voice.tts.model"]
         )
@@ -253,16 +262,25 @@ class DashScopeTTS(TTSProvider):
         try:
             if _is_qwen_family(resolved_model):
                 # speed has no named slot on the http family — ignored (ABC allows).
-                audio = b"".join(
-                    chunk.audio
-                    for chunk in client.audio.tts.http.stream(
-                        text,
-                        model=resolved_model,
-                        voice=resolved_voice,
-                        format=service_format,
-                    )
-                    if chunk.audio
-                )
+                # 2026-12-08 防御性修复：边收边计数（AUDIO_MAX_BYTES），超限响亮报错，
+                # 不无限 b"".join（上游异常流/超大文本时内存不再无界）。
+                chunks: List[bytes] = []
+                total = 0
+                for chunk in client.audio.tts.http.stream(
+                    text,
+                    model=resolved_model,
+                    voice=resolved_voice,
+                    format=service_format,
+                ):
+                    if chunk.audio:
+                        total += len(chunk.audio)
+                        if total > AUDIO_MAX_BYTES:
+                            raise RuntimeError(
+                                "dashscope-native voice: synthesized audio exceeds "
+                                "%d-byte limit" % AUDIO_MAX_BYTES
+                            )
+                        chunks.append(chunk.audio)
+                audio = b"".join(chunks)
             else:
                 kwargs: Dict[str, Any] = {
                     "model": resolved_model,
@@ -286,8 +304,8 @@ class DashScopeTTS(TTSProvider):
         wanted_ext = _EXT_FOR.get(service_format, ".mp3")
         if not final_path.lower().endswith(wanted_ext):
             final_path = str(Path(final_path).with_suffix(wanted_ext))
-        Path(final_path).write_bytes(audio)
-        return final_path
+        # 不静默覆盖：已存在的目标改道旁路新文件，返回真实写入路径（同 TP 车道）。
+        return write_audio_no_clobber(final_path, audio)
 
     def stream(
         self,

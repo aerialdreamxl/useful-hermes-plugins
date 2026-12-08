@@ -107,6 +107,35 @@ wan2.7 的异步提交+轮询通道本期未做（异步通道记为 v0.5.4 备�
 - 错误体净化（F21）：上游 4xx/5xx 响应体剥 ANSI、打断模板标记、800 字符截断，
   前缀 `[上游错误·不可信]`；web 搜索结果/正文带 F19 外部内容围栏头。
 
+### 2026-12-08 防御性修复批次（离线回归 `tests/test_defensive_hardening.py`，19 项）
+
+- **Token Plan 凭证 fail-fast（回归锁）**：缺 `tp_key_env` 指向的 key 时在发第一包
+  之前响亮拒绝（文案点名变量名），绝不自动借按量 `DASHSCOPE_API_KEY`；
+  `is_available()` 同口径（只有按量 key 时 TP 车道不点亮）。F20 显式
+  `DASHSCOPE_VOICE_ALLOW_ANTHROPIC_TOKEN=1` 兜底语义不变。此行为 v0.5 起已在位，
+  本批次补冻结回归防回退。
+- **响应读取限额**：一切上游读取点改流式边读边计数，超限立即报错断连，
+  不再整包缓冲（Content-Length 可缺可假）：
+  - `ds_web.mcpPost`：MCP 响应体 ≤ `MCP_RESPONSE_MAX_BYTES`（8MB，WebFetch 整页
+    Markdown 是合法大响应）；
+  - `ds_image`：generate 响应 ≤ 2MB、models 目录 ≤ 4MB、文档页 ≤ 2MB、
+    HTTP 错误体只读前 64KB+1 再净化截 500 字符（`_read_bounded`）；
+  - `ds_voice_tp.make_poster`：httpx 改 `stream` + `iter_bytes`，JSON/错误体
+    ≤ `RESPONSE_MAX_BYTES`（2MB），不再 `resp.text`/`resp.json()` 整包；
+  - `ds_voice` SDK 流式音频累积 ≤ `AUDIO_MAX_BYTES`（100MB，镜像 TP 下载限额语义）。
+  - TP 音频下载限额（`voice.tp.download_max_bytes`，2026-11-29 已在位）不变。
+- **TTS 输出不静默覆盖（两车道，`ds_output.write_audio_no_clobber`）**：目标文件
+  已存在（含符号链接）时绝不截断——改道同目录 `.<stem>.<uuid hex><ext>` 新文件
+  （宿主 `_synthesize_chunks` 同款手法），**返回真实写入路径**（宿主按返回值投递/
+  清扫，改道如实上报）。目标不存在时写原路径，行为不变。
+- **TTS 写盘符合宿主输出授权（`ds_output.check_output_path`）**：synthesize 入口
+  先过宿主同一套闸——`utils.path_safety` 的 `..`/控制字符检查、
+  `tools.tts_tool._MEDIA_DIRECTIVE_RE` 投递指令检查、`agent.file_safety` 的
+  write-denied/approval 名单——**在发任何网络请求之前**拒绝（不烧合成计费）。
+  宿主模块断链时退回同语义本地形态检查，不发明新豁免。
+- 未验真实边界：以上全部以冻结假响应/假 SDK client/scratch HERMES_HOME 验证；
+  真实上游超限响应、真实宿主 approval 交互通道未实测（禁真实联网/计费）。
+
 ## 迁移注意（config.yaml 由主人自己改）
 
 1. `plugins.enabled` 删 `custom-plugins/t2i-bailian`、`custom-plugins/web-dashscope` 两行。

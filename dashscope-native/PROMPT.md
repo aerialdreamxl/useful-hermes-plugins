@@ -353,3 +353,14 @@ plugins:
 - 2026-11-18（v0.5.3 实现日）：capabilities() 的口径=系统级 image_gen.model（与核心
   _active_image_capabilities 的 _read_configured_image_model 同一把钥匙）；测试冻结面
   用 monkeypatch ds_image._system_image_model 注入，勿改真实 config.yaml。
+- 2026-12-08（防御性修复批次）：①响应读取一律流式限额（ds_web MCP 8MB / ds_image
+  generate 2MB·目录 4MB·文档页 2MB·错误体 64KB / ds_voice_tp httpx stream 2MB /
+  ds_voice SDK 音频累积 100MB），超限响亮报错断连，不整包缓冲——Content-Length
+  可缺可假，限额按实读字节计。②TTS 落盘新增 ds_output：写盘授权闸复用宿主
+  utils.path_safety + tools.tts_tool._MEDIA_DIRECTIVE_RE + agent.file_safety 同一套
+  名单，且在任何网络请求之前执行；已存在目标不静默覆盖，改道 `.<stem>.<hex><ext>`
+  并返回真实路径（宿主按返回值投递）。③TP 缺 key fail-fast/不借按量 key 为既有
+  行为，本批次补冻结回归（tests/test_defensive_hardening.py，19 项，RED 12 项
+  在 before 快照复现）。教训：假响应 fixture 必须支持 read(n) 流式语义——
+  只实现 read() 的旧 fake 会在生产改流式后炸 TypeError，fixture 与生产读取
+  口径要同步演进（edit_mode_block._Resp 已改按位置消费）。

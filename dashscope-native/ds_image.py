@@ -76,6 +76,30 @@ def _prettify(model_id: str) -> str:
 
 _DOC_HOST = "https://help.aliyun.com/zh/model-studio/"
 
+# 响应读取限额（2026-12-08 防御性修复）：一切上游读取点流式边读边计数，
+# 超限立即报错断连，不整包缓冲（Content-Length 可缺可假）。
+# generate 响应只含图片 URL 清单（多图全量交付也远小于 1MB）；目录 JSON 182 项
+# 约几十 KB；文档页 HTML 数百 KB；错误体只留净化所需的前 500 字符。
+GENERATE_RESPONSE_MAX_BYTES = 2_000_000
+MODELS_RESPONSE_MAX_BYTES = 4_000_000
+DOC_PAGE_MAX_BYTES = 2_000_000
+ERROR_BODY_MAX_BYTES = 65536
+
+
+def _read_bounded(response: Any, max_bytes: int, label: str) -> bytes:
+    """流式读上游响应体，超限响亮报错（异常穿透调用方的 with/except 即断连）。"""
+    chunks = []
+    total = 0
+    while (True):
+        chunk = response.read(65536)
+        if (not chunk):
+            break
+        total = total + len(chunk)
+        if (total > max_bytes):
+            raise RuntimeError("%s exceeds %d-byte read limit" % (label, max_bytes))
+        chunks.append(chunk)
+    return (b"".join(chunks))
+
 
 def _doc_slug(model_id: str) -> str:
     # observed rule: dots -> dashes (wan2.7-image -> wan2-7-image)
@@ -222,7 +246,7 @@ def _fetch_doc_enrichment(model_id: str) -> Dict[str, str]:
             request = urllib.request.Request(
                 _DOC_HOST + slug, headers={"User-Agent": "Mozilla/5.0 (Hermes dashscope-native catalog)"})
             with urllib.request.urlopen(request, timeout=15) as response:
-                html = (response.read() or b"").decode("utf-8", "replace")
+                html = _read_bounded(response, DOC_PAGE_MAX_BYTES, "doc page").decode("utf-8", "replace")
             if "404错误页" in html[:4000]:
                 continue
             parsed = _parse_doc_page(html)
@@ -325,7 +349,7 @@ class BailianImageGenProvider(ImageGenProvider):
             headers={"Authorization": "Bearer " + api_key},
         )
         with urllib.request.urlopen(request, timeout=15) as response:
-            body = json.loads((response.read() or b"").decode("utf-8", "replace"))
+            body = json.loads(_read_bounded(response, MODELS_RESPONSE_MAX_BYTES, "models catalog").decode("utf-8", "replace"))
         data = body.get("data")
         if not isinstance(data, list):
             return (None)
@@ -573,13 +597,14 @@ class BailianImageGenProvider(ImageGenProvider):
             _timeout = 240 if sources else 120
             try:
                 with urllib.request.urlopen(request, timeout=_timeout) as response:
-                    stdout_text=(response.read() or b"").decode("utf-8", "replace")
+                    stdout_text=_read_bounded(response, GENERATE_RESPONSE_MAX_BYTES, "generate response").decode("utf-8", "replace")
             except TimeoutError:
                 return self._timeout_error(model_id, prompt, aspect_ratio, _timeout)
             except urllib.error.HTTPError as exc:
                 detail=""
                 try:
-                    detail=(exc.read() or b"").decode("utf-8", "replace")[:500]
+                    # 错误体同样不可信且有界：只读净化所需的前 ERROR_BODY_MAX_BYTES+1 字节
+                    detail=_read_bounded(exc, ERROR_BODY_MAX_BYTES, "error body").decode("utf-8", "replace")[:500]
                 except Exception:
                     detail=""
                 from .ds_client import sanitize_upstream_error_body  # F21：错误体不可信

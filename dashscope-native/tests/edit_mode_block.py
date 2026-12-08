@@ -18,6 +18,7 @@ def run(storage_check, img, tmpdir):
     class _Resp:
         def __init__(self, body):
             self._b = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            self._pos = 0
 
         def __enter__(self):
             return self
@@ -25,8 +26,15 @@ def run(storage_check, img, tmpdir):
         def __exit__(self, *a):
             return False
 
-        def read(self):
-            return self._b
+        def read(self, n=-1):
+            # 2026-12-08：生产读取改流式 read(65536)，假响应按真 HTTPResponse 语义
+            # 支持 n 并按位置消费（多次 read 续读，读完返回 b""）。
+            if n is None or n < 0:
+                chunk = self._b[self._pos:]
+            else:
+                chunk = self._b[self._pos:self._pos + n]
+            self._pos += len(chunk)
+            return chunk
 
     def ok_body(n_images=1):
         choices = []
