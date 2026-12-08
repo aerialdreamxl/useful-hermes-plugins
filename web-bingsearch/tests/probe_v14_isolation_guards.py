@@ -268,10 +268,20 @@ import json as _json
 
 
 class FakeProc:
-    """Minimal Popen stand-in so we can feed runHtmlSearchBounded a canned envelope."""
+    """Minimal Popen stand-in so we can feed runHtmlSearchBounded a canned envelope.
+    2026-12-08：父进程读取改有界 stdout 流（不再 communicate），仿真面同步补
+    stdin/stdout（真 Popen 形状），communicate 保留兼容旧引用。"""
 
     def __init__(self, payload):
+        import io
         self.payload = payload
+        class _Stdin:
+            def write(self, s):
+                return len(s)
+            def close(self):
+                pass
+        self.stdin = _Stdin()
+        self.stdout = io.StringIO(payload)
 
     def communicate(self, data=None):
         return (self.payload, "")

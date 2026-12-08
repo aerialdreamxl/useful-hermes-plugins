@@ -15,6 +15,7 @@
 - **v1.4**（2026-11-16）：安全与健壮性收口——extract 通道也进子进程隔离（原先只有 search 隔离，一个卡死的 URL 能冻住网关）、extract 入口加 scheme/私网校验（SSRF 闸）、零命中从"静默成功空表"改为 `success:false`（可用 `allow_empty` 回退）、显式 `0` 超时不再被 `or default` 吞掉、结果缓存读改写同锁、容量闸改 while 收敛。
 - **v1.5**（2026-11-29 审计修复）：SSRF 闸 fail-closed + DNS 地址钉定——域名解析失败/超时不再放行（老逻辑 gaierror→判公网，等于"判不了=随便抓"）；解析加受控超时（隐式键 `dns_timeout_secs`，默认 5s）；校验后解析出的已验 IP 经进程内 pin 代理固定连接（primp 只连代理、永不二次解析），Host 头/SNI 保持原域名，DNS rebinding 的 TOCTOU 窗口关闭；`BING_ALLOW_PRIVATE_FETCH=1` 显式豁免时退回 v1.4 直连行为。版本号同时收口（plugin.yaml 此前停在 1.3.1）。
 - **v1.6**（2026-11-30 修复批次·诊断随查询）：F17 诊断改**随单次查询返回**——`ladderSearchHtml`/`searchHtmlEntry`/`runHtmlSearchBounded` 返回 `(results, debug)`，不再用模块级"最近一次"全局（并发查询会互相顶掉彼此的诊断，报错时挂的是别人的档数）。**失败输出不带查询原文与 URL**：debug 只收白名单数值键（`tiers_tried`/`final_html_bytes`），worker 失败信封与父进程异常文本经 `_scrubQuery` 抠掉查询/URL（原文+百分号编码形态）与一切 `http(s)://` token；worker 内部异常不再原样上送（防上游复述的查询经错误回灌模型上下文）。RSS 系函数（`crawlBing2RawRSS`/`parseBingRSS`/`crawlBing2RawRSSWithFingerprint`/`ladderSearch`）docstring 统一标注**已退役（保留不删）**。回归见 `tests/test_search_diagnostics.py`（假 ctx + 假信封 + 本地假服务，零真实网络），既有 `probe_v14`/`probe_v15` 同步迁到新返回形状。
+- **v1.6.1**（2026-12-08 防御性修复批次）：①**抓取阶段限解压后读取字节**——search/extract 两通道改 primp `stream=True` + `iter_bytes` 边读边计数（`readResponseBounded`），超限立即 close 断连、响亮报错点名 limit（`fetch_max_bytes` 手写键，默认 8MB）；gzip 炸弹按**解压后**字节计，Content-Length 可缺可假不再信；无法安全读取的传输清楚报告，不静默截半页、不扩大网络能力。②**父进程读 worker stdout 亦有界**——`_runWorkerBounded` 不再 `communicate` 整包缓冲，改 stdin 写入 + stdout 有界续读（`worker_stdout_max_bytes` 手写键，默认 16MB），超限 terminate→kill 并报错。③**外部内容标记不可信**——search 的 title/description 与 extract 的 raw_content（隔离与进程内两条路径同口径）加 `[外部内容·不可信]` 围栏头（幂等），只动字段值不动基本结构（success/data/web、url/title/content/raw_content 键；url 保持裸值供消费端直接请求）。④**进程内与隔离错误同一脱敏**——`subprocess_isolation=false` 的 extract 错误从 `str(e)` 改为 `_scrubQuery(e, url)`，与隔离路径完全一致。回归见 `tests/test_defensive_hardening.py`（11 项，benign 本地假服务 + 假信封，零真实外网；RED 9 项在 before 快照复现）。
 
 ## 安装与启用（依赖走 Hermes PM 新格式）
 
@@ -57,6 +58,8 @@
 | `extract_timeout_secs` | 30 | extract 每个 URL 的墙钟上限（秒） | 子进程冷启动 ≈2.2s，30s 足够 | 手写键（未进 config_schema，面板不显示）：`plugins.entries.custom-plugins/web-bingsearch.settings.extract_timeout_secs` |
 | `dns_timeout_secs` | 5 | SSRF 闸域名解析的线程超时上限（秒） | 解析挂起=整条 extract 卡死，受控超时后 fail-closed 拒绝 | v1.5 手写键（未进 config_schema）：同目录 settings 下加 `dns_timeout_secs` |
 | `allow_empty` | **false** | 解析出 0 条时的语义 | v1.3 静默返回 `success:true` + 空表，模型以为"网上没有" | 手写键：默认改为 `success:false` + `error:"no results parsed"`，让上游知道是解析/封禁失败而不是真没结果；显式 true 恢复旧行为 |
+| `fetch_max_bytes` | 8000000 | 抓取阶段**解压后**读取字节上限（search/extract 共用） | gzip 炸弹按解压后计；Content-Length 可缺可假 | v1.6.1 手写键（未进 config_schema）：超限 close 断连、响亮报错点名 limit，不静默截半页 |
+| `worker_stdout_max_bytes` | 16000000 | 父进程读 worker stdout 的字节上限 | 被替换/失控 child 吐无限 stdout 时父进程内存不再无界 | v1.6.1 手写键：超限 terminate→kill 并报错，输出丢弃 |
 
 ## extract 说明
 

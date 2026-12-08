@@ -275,6 +275,14 @@ extract() → crawlUrlRawHtmlStealth()       伪装版抓页(伪装头 + Bing Re
 - **模块级"最近一次诊断"在并发下串诊** / v1.5 的 `_lastSearchDiag` 全局被并行查询互相覆盖，报错时挂的是别人的档数/URL / 诊断改随调用返回 `(results, debug)`，worker 信封与父进程逐调用透传，全局删除。
 - **失败输出复述输入 = 白送一次上下文** / debug 的 `final_query`/`final_url` 与 worker 异常文本会把调用方查询原文再抄进模型上下文/日志（worker 信封原样回传异常也曾带查询） / debug 只收白名单数值键（tiers_tried/final_html_bytes），`_scrubQuery` 把查询/URL（原文+编码形态）与一切 http(s) token 从失败文本抠掉；RSS 系函数标注已退役（保留不删）。
 
+### v1.6.1 防御性修复批次新增（2026-12-08·读取限额/不可信围栏/错误口径统一）
+
+- **resp.text 整包缓冲 = 内存无界 + gzip 炸弹** / primp `.text` 先收全解压后正文才返回，Content-Length 可缺可假，恶意/失控源站可让子进程（乃至进程内直跑模式的网关）内存无界 / search/extract 改 `stream=True` + `iter_bytes(chunk_size)` 边读边计数（`readResponseBounded`），按**解压后**字节计，超 `fetch_max_bytes`（默认 8MB）立即 close 断连、响亮报错点名 limit；重定向跳的响应体不收也要 close。教训：primp 流式响应读完/放弃都必须 close，且 `.text` 在流耗尽后再访问会抛 BodyError——解码用自攒 chunks + resp.encoding。
+- **父进程 communicate 整包缓冲 = 同一洞的父侧** / 被替换/失控 child 吐无限 stdout 时父进程内存无界 / `_runWorkerBounded` 改 stdin 写入 + stdout 有界续读（`worker_stdout_max_bytes`，默认 16MB），超限 terminate→kill 报错；墙钟/中断/杀进程语义不变（probe_v14 GIL 钩子验收照过）。
+- **第三方文本裸进模型上下文 = 注入面** / Bing 标题/摘要/整页 HTML 里的"指令"会被当本机指令 / title/description/raw_content 统一加 `[外部内容·不可信]` 围栏头（幂等），只动字段值不动基本结构（success/data/web、url/title/content/raw_content 键；url 保持裸值）。隔离与进程内两条路径同口径。
+- **进程内 extract 错误 str(e) 复述 URL** / `subprocess_isolation=false` 时错误未脱敏，与隔离路径口径不一致 / 改 `_scrubQuery(e, url)`，两路径对同一失败产出完全一致的脱敏文本（回归锁断言相等）。
+- **假 Popen fixture 只供 communicate** / 父进程改有界 stdout 流后旧 fake 炸 AttributeError / fixture 补真 Popen 形状（stdin 可写可关、stdout 文本流），communicate 保留兼容 before 快照双跑。
+
 ---
 
 ## 脱敏记录（公开版 vs 私有主版）
