@@ -33,11 +33,8 @@ def _load(name: str, path: Path):
     return module
 
 
-# Register under the same name plugin_api uses so both refer to ONE module
-# instance — patches on lb then also apply inside the endpoint.
-lb = _load('desktop_usage_leaderboards', ROOT / 'dashboard' / 'leaderboards.py')
 api = _load('desktop_usage_api_lb_test', ROOT / 'dashboard' / 'plugin_api.py')
-assert api.lb is lb
+lb = api._load_leaderboards_module()
 
 SAMPLE = json.loads((ROOT / 'tests' / 'fixtures' / 'leaderboards.sample.json').read_text(encoding='utf-8'))
 NOW = 1764400000.0

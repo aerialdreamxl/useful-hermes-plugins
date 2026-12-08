@@ -27,11 +27,13 @@ mode=ro URI — this backend can never write the session store.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -73,16 +75,15 @@ def _normalize_url(value: Any) -> str:
 
 def _provider_names(config_path: Path) -> dict[str, str]:
     """Index only configured labels and URLs, keeping configuration read-only."""
-    from hermes_cli.config_backend import read_config_doc_readonly
-
     try:
+        from hermes_cli.config_backend import read_config_doc_readonly
+        from hermes_cli.config import _expand_env_vars
+
         config = read_config_doc_readonly(config_path)
     except Exception:
         return {}  # Missing/unreadable config cannot prove a provider name.
     if not isinstance(config, dict):
         return {}
-
-    from hermes_cli.config import _expand_env_vars
 
     names_by_url: dict[str, set[str]] = {}
 
@@ -223,29 +224,26 @@ def _report_rows(con: sqlite3.Connection, names: dict[str, str]) -> dict[str, An
 # fetch/merge/cache live in the sibling self-contained module leaderboards.py.
 # ---------------------------------------------------------------------------
 
+_leaderboards_module = None
+_leaderboards_load_lock = Lock()
+
+
 def _load_leaderboards_module():
-    """Load the sibling module by path: the plugin loader imports plugin_api.py
-    via importlib spec (no package context), so relative imports cannot work."""
-    import importlib.util
-    import sys
-
-    name = "desktop_usage_leaderboards"
-    if name in sys.modules:
-        return sys.modules[name]
-    path = Path(__file__).resolve().parent / "leaderboards.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise ImportError("leaderboards.py not loadable")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+    """Load the self-contained sibling on demand; cache only a successful import."""
+    global _leaderboards_module
+    with _leaderboards_load_lock:
+        if _leaderboards_module is None:
+            path = Path(__file__).resolve().parent / "leaderboards.py"
+            spec = importlib.util.spec_from_file_location("desktop_usage_leaderboards", path)
+            if spec is None or spec.loader is None:
+                raise ImportError("leaderboards.py not loadable")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _leaderboards_module = module
+        return _leaderboards_module
 
 
-lb = _load_leaderboards_module()
-
-
-def _local_models_for_leaderboards() -> list[dict[str, Any]]:
+def _local_models_for_leaderboards(lb) -> list[dict[str, Any]]:
     """All-history per-model aggregation; degrade to [] when state.db is absent
     (the board must still render; local overlays are best-effort)."""
     try:
@@ -265,7 +263,7 @@ def _local_models_for_leaderboards() -> list[dict[str, Any]]:
         return []
 
 
-def _configured_models_for_leaderboards() -> list[dict[str, Any]]:
+def _configured_models_for_leaderboards(lb) -> list[dict[str, Any]]:
     """v0.5.1: model ids configured in this profile's providers (read-only).
 
     Unreadable/missing config degrades to an empty list (no highlight), never
@@ -288,8 +286,13 @@ def get_leaderboards(refresh: int = 0) -> dict[str, Any]:
     the freshness window but stays inside the fetch budget; a failed refresh
     returns the stale cache with ``stale:true`` instead of erroring.
     """
-    local_models = _local_models_for_leaderboards()
-    configured_models = _configured_models_for_leaderboards()
+    try:
+        lb = _load_leaderboards_module()
+    except Exception as exc:
+        logger.warning("desktop-usage leaderboards import failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="leaderboard data unavailable") from exc
+    local_models = _local_models_for_leaderboards(lb)
+    configured_models = _configured_models_for_leaderboards(lb)
     try:
         return lb.build_response(local_models, refresh=bool(refresh),
                                  configured_models=configured_models)

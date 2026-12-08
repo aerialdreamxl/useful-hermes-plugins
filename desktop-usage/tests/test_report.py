@@ -18,6 +18,57 @@ spec.loader.exec_module(api)
 
 
 class ReportTest(unittest.TestCase):
+    def test_broken_leaderboards_do_not_prevent_route_loading(self):
+        import sys
+
+        original_spec = importlib.util.spec_from_file_location
+        attempted = []
+
+        def resolve(name, location, *args, **kwargs):
+            if Path(location).name == 'leaderboards.py':
+                attempted.append(name)
+                raise RuntimeError('private fixture error')
+            return original_spec(name, location, *args, **kwargs)
+
+        with patch.dict(sys.modules):
+            sys.modules.pop('desktop_usage_leaderboards', None)
+            with patch.object(importlib.util, 'spec_from_file_location', side_effect=resolve):
+                candidate = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(candidate)
+                self.assertEqual(attempted, [])
+                app = FastAPI()
+                app.include_router(candidate.router)
+                response = TestClient(app).get('/leaderboards')
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json(), {'detail': 'leaderboard data unavailable'})
+                self.assertEqual(len(attempted), 1)
+
+    def test_missing_private_label_helper_preserves_report_counts(self):
+        from hermes_cli import config
+
+        with tempfile.TemporaryDirectory(prefix='usage-unlabeled-') as folder:
+            root = Path(folder)
+            (root / 'config.yaml').write_text(
+                'providers: {relay: {api: "https://relay.invalid"}}', encoding='utf-8')
+            with sqlite3.connect(root / 'state.db') as db:
+                db.executescript('''
+                    CREATE TABLE sessions (id TEXT, started_at REAL);
+                    CREATE TABLE messages (session_id TEXT, timestamp REAL);
+                    CREATE TABLE session_model_usage (model TEXT, task TEXT, billing_base_url TEXT,
+                        first_seen REAL, input_tokens INTEGER, output_tokens INTEGER,
+                        cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                        reasoning_tokens INTEGER, api_call_count INTEGER);
+                    INSERT INTO session_model_usage VALUES
+                        ('model', '', 'https://relay.invalid', 1730000000, 17, 2, 0, 0, 0, 4);
+                ''')
+            db.close()
+            with patch.object(api, '_state_db_path', return_value=root / 'state.db'):
+                self.assertEqual(api.get_report()['usageRows'][0][9], 'relay')
+                with patch.dict(vars(config)):
+                    del config._expand_env_vars
+                    rows = api.get_report()['usageRows']
+            self.assertEqual(rows, [['2024-10-27', 'model', '', 17, 2, 0, 0, 0, 4, None, '0']])
+
     def test_schema_unavailable_reports_503(self):
         with tempfile.TemporaryDirectory(prefix='desktop-usage-legacy-') as folder:
             path = Path(folder) / 'state.db'
