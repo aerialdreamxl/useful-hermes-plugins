@@ -42,6 +42,55 @@ WRITE_RETRIES = 4           # 原子写 Windows 共享冲突重试（读侧瞬�
 _SK_RE = re.compile(r"sk-[A-Za-z0-9_-]{6,}")
 _HERE = Path(__file__).resolve().parent
 
+# ---------------------------------------------------------------- 信任面 ----
+# 审计收尾：providers_dir 里的 *.py 会被宿主真实执行（run_provider 子进程）。
+# F26 的 HERMES_HOME 围栏只拦 settings 总线写入——手改 config.yaml 可绕过。
+# 执行边界再设一道闸：binding 必须位于插件自身 balance-providers/、显式登记的
+# provider 清单（register_provider_root）、或 HERMES_HOME 之下（与 F26 同口径）；
+# 清单外一律拒绝执行并报响亮错误（result.error → view + 日志），绝不静默放行。
+_TRUSTED_ROOTS = []
+
+
+def register_provider_root(root) -> bool:
+    """显式登记一个 provider 投放目录（realpath 收录）。返回是否登记成功。"""
+    try:
+        real = os.path.realpath(os.path.abspath(str(root)))
+    except Exception:
+        return False
+    if not real or not os.path.isdir(real):
+        return False
+    if real not in _TRUSTED_ROOTS:
+        _TRUSTED_ROOTS.append(real)
+    return True
+
+
+def _provider_roots() -> list:
+    """信任根清单：插件自身目录 + 显式登记 + HERMES_HOME（config F26 同源口径）。"""
+    roots = [os.path.realpath(str(_HERE / "balance-providers"))]
+    roots.extend(_TRUSTED_ROOTS)
+    try:
+        from .config import hermes_home_root
+        home = hermes_home_root()
+        if home:
+            roots.append(os.path.realpath(home))
+    except Exception:
+        pass
+    return roots
+
+
+def _path_trusted(path) -> bool:
+    """binding 路径是否落在信任根之下（realpath+commonpath，防软链接绕出）。
+    根本身不算（必须是其下的文件，与 F26「必须是子目录」同语义）。"""
+    try:
+        real = os.path.realpath(os.path.abspath(str(path)))
+        for root in _provider_roots():
+            if real != root and os.path.commonpath([real, root]) == root:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 # ---------------------------------------------------------------- 子进程环境 ----
 # F26：binding 子进程不再继承全量 os.environ。providers_dir 里的 *.py 是"可投放
 # 代码"（作者/任何能写该目录的人写的都能跑），全量继承=把网关密钥、云凭证、代理
@@ -185,6 +234,10 @@ def run_provider(path, timeout=None, python_exe=None, slow=False, log=None, **kw
     超时钳：普通 10s / SLOW 45s（显式 timeout 参数可覆盖，测试用）。
     stdout 取最后一行合法 JSON dict；失败/超时/非 dict → {ok:False,error:短消息}。
     error 一律打码；stderr 脱敏后进日志（log 回调，缺省丢弃）。"""
+    # 审计收尾：执行信任闸——清单外路径拒绝执行（响亮错误，绝不 spawn）。
+    if not _path_trusted(path):
+        return {"ok": False,
+                "error": _short(f"untrusted provider path refused: {path}")}
     limit = float(timeout if timeout is not None
                   else (TIMEOUT_SLOW_S if slow else TIMEOUT_FAST_S))
     py = str(python_exe or sys.executable)

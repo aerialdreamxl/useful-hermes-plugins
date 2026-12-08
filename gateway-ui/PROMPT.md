@@ -1160,6 +1160,55 @@ security.approval.transport 由主人亲手改（配置神圣），改后须同�
 4 套新测试在改码前分别 4F/3F+1E/2F+4E/1F。全量 39 套件（宿主 17 + side-env 22，
 含 integration smoke 真 spawn）0 失败。README/CONTRACT §5.2/§6/§8/§11 同步新契约。
 
+## 15. 审计收尾轮 remediation-p（2026-12-08，余额执行信任面 + provider 凭据域）
+
+**审计指控**：余额链路把用户配的 provider 脚本/命令当可执行信任面——
+`balance_host.run_provider` 对传入 path 零校验直接 `python -I` 执行；F26 的
+HERMES_HOME 围栏只在 `config.validate_request`（settings 总线写入）存在，
+手改 config.yaml 的 `balance.providers_dir` 经 `read_balance_explicit` 直达
+watcher 即绕过；deepseek 把 `Authorization: Bearer` 交给默认 urllib——
+stdlib `HTTPRedirectHandler.redirect_request` 原样保留 headers（venv 3.14.9
+源码取证），官方域一个 302 就能把 key 带去任意域；`_URL` 是可改模块常量无闸；
+bailian `HERMES_QIANWEN_PATH` 覆盖指向任意存在的可执行文件照跑。
+
+**修法（三闸，缓存/重试/降级/超时钳行为不变）**：
+- `balance_host.py`：执行边界 `run_provider` 设信任闸 `_path_trusted`
+  （realpath+commonpath）；信任根 = 插件自身 balance-providers/ +
+  `register_provider_root()` 显式登记 + HERMES_HOME（与 F26 同口径，
+  既有 scratch binding 测试不扩红）。清单外拒绝执行，响亮错误
+  `untrusted provider path refused` 进 result.error → view + 日志；
+  周期/手动刷新/任何直调同收口（`_fetch_one`/`_cycle` 都经 run_provider）。
+- `balance-providers/deepseek.py`：`_ALLOWED_HOSTS=("api.deepseek.com",)`
+  （取证自出厂 `_URL` 常量）；`_url_allowed` 只放 https+精确域；
+  `_balance_url()` 新增受闸 `HERMES_DEEPSEEK_BASE_URL` 覆盖（仅白名单内换
+  base 路径）；`_SameOriginRedirect` 逐跳先检后发（跨域/降级 http 在发出
+  下一跳前拒绝）；fetch 临时 install_opener + finally 还原全局 `_opener`，
+  urlopen 调用名保留（既有测试 monkeypatch 该名，行为不变）。
+- `balance-providers/bailian_balance.py` / `bailian_token_plan.py`：
+  `HERMES_QIANWEN_PATH` 覆盖只认本名（qianwen/.cmd/.exe/.bat），
+  异名拒绝回落 PATH/npm 查找。
+- `__init__.py`：register 时 `register_provider_root(_home()/"balance-providers")`
+  显式登记默认投放目录（仅接线，不改既有 notice_view 等已修行为）。
+
+**RED/GREEN（真实命令与输出见 scratch 施工档案）**：修前冻结副本
+（before/gateway-ui → redrun/gateway-ui）跑 tests/test_audit_balance.py：
+17 用例 14 红（清单外 binding 真执行写标记文件、key 发往异源/明文域、
+跨域 302 带 Authorization、CLI 覆盖跑任意 exe）；修后 repair 树同测试 17/17 绿。
+全量套件修前 39 文件 25 红（PySide6/side-env/路径环境因）→ 修后 43 文件 25 红，
+红集合逐项相同零扩大；test_balance_host（133 断言）/test_bus_guard（71 断言）
+等宿主侧全绿。
+
+**残留（如实申报）**：
+- HERMES_HOME 之下整体是信任域（与 F26 同口径）：能写 HERMES_HOME 的进程
+  仍可投放可执行 binding——信任闸防的是「清单外路径」，不是同机恶意进程。
+- `register_provider_root` 是进程内登记（宿主代码调用），非持久化清单；
+  用户自定义目录仍走 config providers_dir + F26/信任闸双重 HERMES_HOME 围栏。
+- bailian 覆盖收紧按文件名判定：PATH/npm 回落找到的 qianwen 本名文件若被
+  同名替换（供应链面）不在本轮范围；CLI 自身登录态/网络行为归 qianwen。
+- deepseek 白名单是精确域（api.deepseek.com），官方若启用新域需改常量；
+  同源 https 重定向放行（保持现有行为），跨域一律拒。
+- 本轮未部署、未 commit；生效须重启宿主（插件代码进程启动时导入）。
+
 ## 附录：取证锚点
 
 - `hermes --version` → v0.23.1 (2026.9.24) stable, local 3b4215785882，

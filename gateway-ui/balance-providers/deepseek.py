@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +26,40 @@ ID = "deepseek"
 
 _URL = "https://api.deepseek.com/user/balance"
 _HTTP_TIMEOUT_S = 6.0
+# 审计收尾：凭据域白名单——取证自出厂 _URL 常量（api.deepseek.com）。
+# Authorization 只许发往 https + 该域；_URL 被改到别处一律拒发（请求不出门）。
+_ALLOWED_HOSTS = ("api.deepseek.com",)
+
+
+def _balance_url() -> str:
+    """请求地址：HERMES_DEEPSEEK_BASE_URL 覆盖只许 https + 官方域（白名单内换
+    base 路径可以，异源/明文在 fetch 门口被 _url_allowed 拒发）；缺省出厂 _URL。"""
+    base = str(os.environ.get("HERMES_DEEPSEEK_BASE_URL") or "").strip()
+    if base:
+        return (base.rstrip("/") + "/user/balance")
+    return (_URL)
+
+
+def _url_allowed(url) -> bool:
+    """https + 官方域白名单（host 精确匹配，大小写不敏感；拒明文/异源）。"""
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+        host = (parts.hostname or "").lower()
+        return (parts.scheme == "https" and host in _ALLOWED_HOSTS)
+    except Exception:
+        return False
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """逐跳先检后发：urllib 默认 30x 会把 Authorization 原样带去新域——
+    跨域/降级 http 的重定向在发出下一跳之前直接拒绝（不先访问再道歉）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _url_allowed(newurl):
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                "redirect to non-allowlisted origin refused", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _home() -> Path:
@@ -55,12 +91,24 @@ def fetch() -> dict:
     key = _api_key()
     if not key:
         return {"ok": False, "error": "缺凭证：DEEPSEEK_API_KEY 未设置"}
+    url = _balance_url()
+    if not _url_allowed(url):
+        return {"ok": False,
+                "error": f"余额接口地址不在官方域白名单（https + api.deepseek.com）：{url}"[:120]}
     req = urllib.request.Request(
-        _URL, headers={"Authorization": f"Bearer {key}",
+        url, headers={"Authorization": f"Bearer {key}",
                        "Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        # 审计收尾：临时安装同源重定向闸 opener——urllib 默认 30x 带 Authorization
+        # 跨域；逐跳先检后发。urlopen 调用名保留（既有测试 monkeypatch 该名，行为不变）。
+        saved_opener = getattr(urllib.request, "_opener", None)
+        urllib.request.install_opener(
+            urllib.request.build_opener(_SameOriginRedirect()))
+        try:
+            with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        finally:
+            urllib.request._opener = saved_opener
     except Exception as exc:
         return {"ok": False, "error": f"余额接口调用失败：{exc}"[:120]}
     if not isinstance(payload, dict):

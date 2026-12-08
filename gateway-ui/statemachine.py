@@ -12,6 +12,9 @@ error/happy/listening 只在零活跃窗口作瞬时展示层。
 """
 from __future__ import annotations
 
+from collections import deque
+from uuid import uuid4
+
 ACTIVE_TTL = 1800.0   # 兜底 GC：进程外死法漏销账
 PHASE_TTL = 60.0
 
@@ -23,6 +26,7 @@ PHASE_TTL = 60.0
 # - cli：hermes_cli/cli_agent_setup_mixin.py:686 platform="cli"；
 #   gateway LOCAL 平台也映射 "cli"（gateway/run_turn_runner.py:1167 platform_key）。
 # 其余（telegram/discord/qqbot/api_server/cron/subagent…）一律不产生 notice。
+NOTICE_KEEP = 16           # 有界尾部快照；溢出丢最老未显示项
 NOTICE_PLATFORMS = frozenset({"desktop", "tui", "cli"})
 NOTICE_TURN_TTL = 600.0    # turn_id 去重表寿命（同 turn 重复 on_session_end 幂等）
 NOTICE_KEY_TTL = 30.0      # await_input 去重窗（source+session_key，压 coalesced 连发）
@@ -103,6 +107,8 @@ class StateMachine:
         self.update_available = False
         # ---- 事件反应 notice ----
         self.notice = None            # 最后一个 notice {seq,kind,ts,platform}，无则 None
+        self._notice_epoch = uuid4().hex
+        self._notices = deque(maxlen=NOTICE_KEEP)
         self.notice_seq = 0           # notice 单调序号（独立于事件 _SEQ）
         self._notice_turns: dict = {}   # turn_key -> ts（同 turn 幂等去重）
         self._notice_waits: dict = {}   # (source, session_key) -> ts（await_input 去重窗）
@@ -130,6 +136,11 @@ class StateMachine:
         self.notice_seq += 1
         self.notice = {"seq": self.notice_seq, "kind": kind,
                        "ts": round(ts, 3), "platform": platform}
+        self._notices.append(self.notice)
+
+    def notice_view(self) -> dict:
+        return {"notice": self.notice, "notice_epoch": self._notice_epoch,
+                "notice_seq": self.notice_seq, "notices": list(self._notices)}
 
     def _note_session_platform(self, fl: dict, ts: float) -> None:
         """turn 事件顺手记 session→platform（await_input 归因用；只记白名单值）。"""

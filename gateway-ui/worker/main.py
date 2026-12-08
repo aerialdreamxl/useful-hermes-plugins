@@ -43,7 +43,6 @@ PET = {"win": None, "cfg": {}, "cfg_mtime": 0.0, "menu": None,
        "bubble": None, "balance_cfg": {},
        # 审批弹窗：ApprovalPopup（approval.popup_enabled 门控，宿主 req 驱动）
        "approval_mgr": None, "approval_cfg": {}}
-LIFECYCLE_PENDING = {"until": 0.0}
 OWNER_ALIVE = True
 APPROVAL_HANDSHAKE = ""
 
@@ -515,9 +514,9 @@ def _notice_reactions():
     整段 try 包裹：反应失败绝不拖垮 tick。"""
     if TRAY_FLASH is None:
         return
-    if not bool(PET["cfg"].get("event_reactions", True)):
-        return
-    n = NOTICE_TRACKER.feed(STATE["data"] or {})
+    enabled = bool(PET["cfg"].get("event_reactions", True))
+    n = NOTICE_TRACKER.feed(STATE["data"] or {}, ready=not TRAY_FLASH.active,
+                            discard=not enabled)
     if not n:
         return
     vlog(f"notice reaction kind={n['kind']} seq={n['seq']} platform={n['platform']}")
@@ -826,7 +825,8 @@ def tick(app, tray_icon, menu):
             _sync_approval()   # 审批弹窗：req 驱动/门控/堆叠（失败不拖垮 tick）
         except Exception as exc:
             vlog(f"sync_approval RAISED: {exc}")
-        if LIFECYCLE_PENDING["until"] and now > LIFECYCLE_PENDING["until"]:
+        deadline = tray.LIFECYCLE_PENDING["until"]
+        if deadline and time.monotonic() >= deadline:
             app.quit()
         if not OWNER_ALIVE:
             app.quit()

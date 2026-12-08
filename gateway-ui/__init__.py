@@ -378,8 +378,8 @@ def _consumer(stop=None) -> None:
                 "boot_ts": round(_T0, 3),
                 "last_event_seq": _SEQ,
                 # 事件反应 notice（纯增量；dashboard 忽略未知字段不受影响）：
-                # 最后一个 notice {seq,kind,ts,platform}，无则 null。
-                "notice": _SM.notice,
+                # 保留最后一个 notice 给旧消费者，新 worker 按序读有界尾部。
+                **_SM.notice_view(),
                 "tray": {
                     "light": light, "tier": tier,
                     "degrade": None if not deg else
@@ -678,7 +678,10 @@ def register(ctx) -> None:
     # 余额气泡：宿主余额查询线程（balance.enabled=false 时内部空转，不拉不写）。
     global _BAL
     try:
-        from .balance_host import BalanceWatcher
+        from .balance_host import BalanceWatcher, register_provider_root
+        # 审计收尾：默认投放目录显式登记进执行信任清单（手改 config 的
+        # providers_dir 仍须落在 HERMES_HOME 之下，F26 同口径）。
+        register_provider_root(_home() / "balance-providers")
         _BAL = BalanceWatcher(
             bus_dir=_home() / BUS_DIR_NAME,
             providers_dir=str(_home() / "balance-providers"),

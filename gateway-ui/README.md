@@ -166,6 +166,18 @@ Fluent 设置窗口）/ 设置(VSCode) / 重启 / 退出。
 
 百炼两路依赖 qianwen CLI（npm 包）：CLI 缺失→ok=false+提示安装，不引入宿主硬依赖。
 
+**执行信任面（审计收尾轮收紧）**：binding 会被宿主真实执行，执行边界
+（`run_provider`）设信任闸——路径必须位于插件自身 `balance-providers/`、显式登记
+（`balance_host.register_provider_root`）或 `HERMES_HOME` 之下（realpath+commonpath，
+与 F26 settings 围栏同口径；手改 config.yaml 的 `providers_dir` 不再能绕过）。
+清单外一律拒绝执行，响亮错误（`untrusted provider path refused`）进 view 与日志。
+**凭据域白名单**：deepseek 的 Authorization 只发 `https://api.deepseek.com`
+（白名单取证自出厂 `_URL` 常量）；`HERMES_DEEPSEEK_BASE_URL` 覆盖仅允许 https+该域
+（可换 base 路径），异源/明文 http 在请求发出前拒发；重定向逐跳先检后发
+（`_SameOriginRedirect`，urllib 默认 30x 会把 key 原样带去新域——已堵）。
+`HERMES_QIANWEN_PATH` 覆盖只认 qianwen 本名（qianwen/.cmd/.exe/.bat），
+指向任意可执行文件拒绝并回落 PATH/npm 查找。缓存/重试/降级/超时钳行为不变。
+
 ## 审批弹窗（ApprovalPopup，`approval.popup_enabled` 默认关）
 
 把 Gateway 的"需要人类批准"信号接成屏幕右侧中部的 **UAC 高仿弹窗**（自绘盾牌，
@@ -308,6 +320,7 @@ DIY 规范：缺键逐键自动补齐（官方 writer）；**enable-pet 例外�
 - test_integration_smoke.py — 真集成：Supervisor 真实 spawn side-env worker，蹦床心跳 15s 无误杀+优雅停止无孤儿（12 断言，约 30s）
 - test_balance_host.py — 余额气泡宿主余额：provider 发现/子进程隔离/超时钳/normalize/密钥打码/手动刷新节流/SLOW 慢拉/签名去重/lines 透传(含 bar fraction)/extra_env 注入/Token Plan 版本选择（133 断言）
 - test_peak_rules.py — 余额气泡峰谷纯函数：ds_cn 边界/节假日/windows 优先/next_boundary 严格大于/倒计时格式（64 断言，宿主+side-env 双跑）
+- test_audit_balance.py — 余额信任面审计收尾（unittest）：清单外 binding 拒执行（周期/手动/直调同闸）+显式登记可执行+插件目录恒信任 / deepseek 官方域白名单（_URL 与 HERMES_DEEPSEEK_BASE_URL 覆盖异源/明文拒发）+同源重定向逐跳闸+opener 还原 / qianwen CLI 覆盖只认本名（17 用例）
 - test_bus_guard.py — 总线鉴权/代执行/资源回归：F5 token（不可用=拒写 fail closed）/F26 投放目录根内+子进程环境白名单/N18 并发写 view/N19 日志闸/N20 租约回读/N21 https/N22 未知键保全/N23 超时杀进程树（71 断言）
 - test_approval_host.py — 审批弹窗宿主桥接（R28）+ R29 平台分流：真 ApprovalRequest digest/respond 绑定/pending 登记注销/req 快照白名单/resp 消费/fail-closed 矩阵（invalid/worker 死/自终止/cancel/stop）/withdrawn/并发多 pending/hint 上限/分流分类器（local/cli/desktop/tui 白名单+未知平台交还）/远程即时交还零副作用/takeover=true 全接管/cfg_fn 异常安全侧（68 断言）
 - test_remediation_supervisor.py — 监管退避统一（remediation-9Q）：早退（含 rc=0）记失败、卡死退避从结算时刻起算、心跳清零、spawn 异常 6→12→24→30 封顶永不放弃（4 用例 14 断言，unittest）
@@ -373,6 +386,8 @@ uptime 由消费侧自算 `now - boot_ts`（state 里是常量锚，不再每拍
   自定义 binding 应至少给 rule 或 windows。
 - 余额查询是宿主进程内子进程执行 binding：binding 崩溃/超时被隔离（ok=false），
   但 binding 自身若死循环占 CPU，超时钳只杀进程不限制其 CPU——投放目录只放可信脚本。
+  审计收尾后执行边界有信任闸（见「余额气泡」节），但 HERMES_HOME 之下仍属信任域：
+  能写 HERMES_HOME 的进程即可投放可执行 binding，这是设计边界不是沙箱。
 - 百炼两路适配器依赖 qianwen CLI（npm 包）：未装→ok=false+提示，不自动安装
   （DIY 规范：不静默装软件）。Token Plan 源实测 18-28s，归 SLOW 后台慢拉。
 - 审批弹窗接管范围随 R29 分流：默认只接管本机（Desktop/TUI/CLI）会话；消息平台

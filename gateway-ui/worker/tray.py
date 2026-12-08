@@ -224,9 +224,9 @@ def act_vscode():
 
 
 def act_restart(tray_icon):
-    LIFECYCLE_PENDING["until"] = time.time() + 8.0
     try:
         _detached(META["restart_cmd"])
+        LIFECYCLE_PENDING["until"] = time.monotonic() + 8.0
         tray_icon.showMessage("gateway-ui", "重启指令已发出",
                               QSystemTrayIcon.Information, 2500)
     except Exception as exc:
@@ -235,9 +235,9 @@ def act_restart(tray_icon):
 
 
 def act_stop(tray_icon):
-    LIFECYCLE_PENDING["until"] = time.time() + 8.0
     try:
         _detached(META["stop_cmd"])
+        LIFECYCLE_PENDING["until"] = time.monotonic() + 8.0
         tray_icon.showMessage("gateway-ui", "停止指令已发出",
                               QSystemTrayIcon.Information, 2500)
     except Exception as exc:

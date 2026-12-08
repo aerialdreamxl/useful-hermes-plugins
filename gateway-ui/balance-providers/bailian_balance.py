@@ -28,8 +28,13 @@ _CLI_TIMEOUT_S = 8.0
 def _find_exe(name: str):
     """定位 CLI：环境变量覆盖 → PATH → npm 全局目录兜底（照抄 usage-bridge）。"""
     override = str(os.environ.get(f"HERMES_{name.upper()}_PATH") or "").strip()
+    # 审计收尾：覆盖只认本名 CLI（qianwen/qianwen.cmd/qianwen.exe/qianwen.bat）——
+    # 指向任意可执行文件=命令信任面漏洞，拒绝（回落 PATH/npm 查找）。
     if override and Path(override).exists():
-        return override
+        stem = Path(override).name.lower()
+        if stem in (name.lower(), name.lower() + ".cmd", name.lower() + ".exe",
+                    name.lower() + ".bat"):
+            return override
     for candidate in (name, f"{name}.cmd"):
         found = shutil.which(candidate)
         if found:

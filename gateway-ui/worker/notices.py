@@ -15,11 +15,13 @@ done→"done" / failed→"failed" / await_input→"await_input" / stopped→"sto
 """
 from __future__ import annotations
 
+import math
 import time
 
 # notice kind → play_reaction kind（白名单；未知 kind 不反应，绝不抛）
 REACTION_KINDS = {"done": "done", "failed": "failed",
                   "await_input": "await_input", "stopped": "stopped"}
+NOTICE_KEEP = 16  # 与宿主快照上限一致
 DEFAULT_MAX_AGE_S = 120.0   # notice 新鲜度窗：超过即陈旧（worker 停摆后恢复不补闪）
 
 
@@ -30,12 +32,39 @@ class NoticeTracker:
     def __init__(self, max_age_s: float = DEFAULT_MAX_AGE_S, now_fn=None):
         self.max_age_s = float(max_age_s)
         self._now = now_fn or time.time
+        self._epoch = None
         self._last_seq = None    # None=尚未见过任何 state（首轮基线未建立）
         self.last_notice = None  # 最近一次判定为"新"的 notice（留证/调试）
 
-    def feed(self, state) -> dict | None:
+    def feed(self, state, *, ready=True, discard=False) -> dict | None:
         if not isinstance(state, dict):
             return None
+        epoch, high, rows = (state.get(k) for k in ("notice_epoch", "notice_seq", "notices"))
+        if isinstance(epoch, str) and epoch and type(high) is int and high >= 0 and isinstance(rows, list):
+            if self._last_seq is None:
+                self._epoch, self._last_seq = epoch, high
+                return None  # worker 首拍建立基线（含空队列）
+            if self._epoch != epoch:
+                # 仍存活的 worker 看到新宿主，按新代际顺序反应，不与旧序号串线。
+                self._epoch, self._last_seq = epoch, 0
+            if discard:
+                self._last_seq = max(self._last_seq, high)
+                return None
+            if not ready:
+                return None
+            valid = (row for row in rows[-NOTICE_KEEP:]
+                     if isinstance(row, dict) and type(row.get("seq")) is int)
+            for notice in sorted(valid, key=lambda row: row["seq"]):
+                seq = notice["seq"]
+                if not self._last_seq < seq <= high:
+                    continue
+                self._last_seq = seq
+                out = self._reaction(notice, seq)
+                if out is not None:
+                    return out
+            return None
+        if self._epoch is not None:
+            self._epoch, self._last_seq = None, None
         notice = state.get("notice")
         if not isinstance(notice, dict):
             return None          # 无 notice（null/缺字段）：不动基线
@@ -57,6 +86,9 @@ class NoticeTracker:
             self._last_seq = seq
             return None
         self._last_seq = seq
+        return None if discard else self._reaction(notice, seq)
+
+    def _reaction(self, notice, seq):
         kind = REACTION_KINDS.get(str(notice.get("kind") or ""))
         if kind is None:
             return None          # 未知 kind：推进基线但不反应
@@ -64,7 +96,7 @@ class NoticeTracker:
             ts = float(notice.get("ts"))
         except (TypeError, ValueError):
             return None
-        if self._now() - ts > self.max_age_s:
+        if not math.isfinite(ts) or abs(self._now() - ts) > self.max_age_s:
             return None          # 过期忽略
         out = {"seq": seq, "kind": kind, "ts": ts,
                "platform": str(notice.get("platform") or "")}
