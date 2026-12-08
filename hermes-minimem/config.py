@@ -351,6 +351,7 @@ class Settings:
     instruct: str = ""
     dashscope_workspace: str = ""
     dashscope_region: str = "cn-beijing"
+    allow_remote_prefetch: bool = False
 
     @property
     def dims_known(self) -> bool:
@@ -484,6 +485,8 @@ def load_settings(ctx: Any = None) -> Settings:
         dashscope_workspace=str(_get("dashscope_workspace", ctx, DEFAULTS["dashscope_workspace"]) or "").strip(),
         dashscope_region=(str(_get("dashscope_region", ctx, DEFAULTS["dashscope_region"]) or
                                DEFAULTS["dashscope_region"]).strip().lower() or "cn-beijing"),
+        # Explicit consent only: don't seed it or inherit a legacy config value.
+        allow_remote_prefetch=_settings_from_config(_load_config()).get("allow_remote_prefetch") is True,
     )
 
 

@@ -404,23 +404,24 @@ class Store:
             # A length disagreement means a caller bug; refuse to store a corrupt blob
             # rather than poisoning the int8 matrix for every dense read.
             raise ValueError(f"vec length {len(vec)} != vec_dim {vec_dim}")
-        if sparse is not None and backend is None:
+        sparse_backend = backend if sparse is not None else None
+        if sparse is not None and sparse_backend is None:
             with self._lock:
                 row = self._conn.execute("SELECT vec_backend FROM mem WHERE id=?", (mem_id,)).fetchone()
             if row is not None:
-                backend = row["vec_backend"] or LEGACY_BACKEND
+                sparse_backend = row["vec_backend"] or LEGACY_BACKEND
         sets, args = [], []
         for column, value in (
             ("text", text[:MAX_TEXT] if text is not None else None),
             ("vec", vec),
-            ("vec_model", vec_model),
-            ("vec_dim", vec_dim),
+            ("vec_model", vec_model if vec is not None else None),
+            ("vec_dim", vec_dim if vec is not None else None),
             ("imp", imp),
             ("kind", kind),
             ("sparse_json", pack_sparse(sparse) if sparse is not None else None),
             ("sparse_model", sparse_model if sparse is not None else None),
-            ("vec_backend", backend),
-            ("sparse_backend", backend if sparse is not None else None),
+            ("vec_backend", backend if vec is not None else None),
+            ("sparse_backend", sparse_backend),
             ("output_type", output_type),
         ):
             if value is not None:
@@ -532,23 +533,23 @@ class Store:
         sparse_model: Optional[str] = None,
     ) -> Tuple[str, List[Any]]:
         """Shared predicate behind count_stale/stale_ids (keep both in lockstep)."""
-        sql = "1=1"
+        channels = []
         args: List[Any] = []
         if wants_dense:
-            sql += " AND (vec_model<>? OR vec_dim<>? OR vec_dim=0 OR vec IS NULL"
+            dense = "vec_model IS NOT ? OR vec_dim IS NOT ? OR vec_dim=0 OR vec IS NULL"
             args.extend([model, dim])
             if backend is not None:
-                sql += " OR vec_backend<>?"
+                dense += " OR vec_backend IS NOT ?"
                 args.append(backend)
-            sql += ")"
+            channels.append(f"({dense})")
         if wants_model_sparse:
-            sql += " AND (sparse_json IS NULL OR sparse_model<>?"
+            sparse = "sparse_json IS NULL OR sparse_model IS NOT ?"
             args.append(sparse_model or "")
             if backend is not None:
-                sql += " OR sparse_backend<>?"
+                sparse += " OR sparse_backend IS NOT ?"
                 args.append(backend)
-            sql += ")"
-        return sql, args
+            channels.append(f"({sparse})")
+        return " OR ".join(channels) or "0=1", args
 
     def count_stale(
         self,

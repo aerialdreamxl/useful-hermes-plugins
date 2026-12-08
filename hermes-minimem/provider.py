@@ -692,7 +692,12 @@ class MinimemProvider(MemoryProvider):
                 except IndexError:
                     break
                 try:
-                    block, count = self._recall_block(query, limit=5)
+                    settings = self._settings
+                    # HTTP backends require opt-in even when pointed at a loopback URL.
+                    embed_query = settings is not None and (
+                        settings.backend == "local" or settings.allow_remote_prefetch is True
+                    )
+                    block, count = self._recall_block(query, limit=5, embed_query=embed_query)
                 except Exception:
                     logger.debug("minimem: background recall failed", exc_info=True)
                     continue
@@ -702,8 +707,8 @@ class MinimemProvider(MemoryProvider):
                     while len(self._prefetch_cache) > 8:
                         self._prefetch_cache.pop(next(iter(self._prefetch_cache)))
 
-    def _recall_block(self, query: str, limit: int = 5) -> Tuple[str, int]:
-        results = self.recall(query, limit=limit)
+    def _recall_block(self, query: str, limit: int = 5, *, embed_query: bool = True) -> Tuple[str, int]:
+        results = self.recall(query, limit=limit, embed_query=embed_query)
         if not results:
             return "", 0
         lines = ["## Recalled memories", ""]
@@ -711,7 +716,8 @@ class MinimemProvider(MemoryProvider):
             lines.append(f"- [{item['kind']}] {item['text']}")
         return "\n".join(lines), len(results)
 
-    def recall(self, query: str, limit: int = 8, *, include_scores: bool = False) -> List[Dict[str, Any]]:
+    def recall(self, query: str, limit: int = 8, *, include_scores: bool = False,
+               embed_query: bool = True) -> List[Dict[str, Any]]:
         """The actual hybrid search. Returns [] rather than raising, always.
 
         The embedding call happens BEFORE the lock is taken: holding the RLock across an
@@ -721,7 +727,7 @@ class MinimemProvider(MemoryProvider):
         if not self._ready or not (query or "").strip():
             return []
         try:
-            qdense, qsparse = self._prepare_query_embedding(query)
+            qdense, qsparse = self._prepare_query_embedding(query) if embed_query else (None, None)
             with self._lock:
                 return self._recall_locked(query, limit, include_scores, qdense, qsparse)
         except Exception:
@@ -973,8 +979,8 @@ class MinimemProvider(MemoryProvider):
                     every: bool = False, verbose: bool = False) -> Dict[str, Any]:
         """Re-embed stale rows in place with the currently configured backend.
 
-        A row is stale when its stored vector triplet (backend, model, dim) does not match
-        live settings, or a requested channel (dense / model-sparse) is missing from it.
+        A row is stale when any requested channel (dense / model-sparse) is missing or
+        its own backend/model (and dimension for dense) does not match live settings.
         ``every=True`` re-embeds all rows instead, which is how you move a corpus between
         backends while the old vectors still technically satisfy a fallback config.
 
@@ -1022,7 +1028,7 @@ class MinimemProvider(MemoryProvider):
                 if wants_sparse and result.sparse is None:
                     summary["errors"] += 1
                     continue
-                if result.dense:
+                if wants_dense and result.dense:
                     squared = 0.0
                     for value in result.dense:
                         squared += float(value) * float(value)
@@ -1034,7 +1040,7 @@ class MinimemProvider(MemoryProvider):
                     vec, dim = None, None
                 self._store.update(
                     mem_id,
-                    vec=vec, vec_model=settings.model, vec_dim=dim,
+                    vec=vec, vec_model=settings.model if vec is not None else None, vec_dim=dim,
                     sparse=result.sparse if wants_sparse else None,
                     sparse_model=settings.sparse_model if wants_sparse else None,
                     backend=settings.backend,

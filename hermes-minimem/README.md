@@ -46,7 +46,9 @@ hermes plugins list                    # 看它在不在
 
 另有 CLI：`hermes hermes-minimem {stats|search|reindex|reembed|export|path}`。
 
-`reembed` 是换后端后的批量洗白命令：默认只重嵌「与当前 backend+model+dim 不匹配」的
+`reembed` 是换后端后的批量洗白命令：默认按通道判定陈旧——请求的 dense / model-sparse
+任一通道缺失、或其自身的 backend/model（dense 还含 dim）与当前设置不匹配即重嵌；只重嵌被请求的通道，
+sparse-only 重嵌绝不改写 dense 空间标签，反之亦然（v0.8 修复了旧版 AND 判定漏洗与单通道重嵌串标）
 stale 行（`--dry-run` 先数不动手，`--every` 全部重嵌，`--batch N` 每请求条数，flash 侧
 sidecar 上限压到 10——服务端 20 条整批会随机 500 "Receive batching backend response failed"，
 2026-11-10 实测 20/3 必挂、切 10 全过）。
@@ -74,6 +76,10 @@ sidecar 上限压到 10——服务端 20 条整批会随机 500 "Receive batchi
 | `dashscope_workspace` / `dashscope_region` | 空 | 仅 dashscope 后端：SDK 首选接法，自动拼 `https://{id}.{region}.maas.aliyuncs.com`；留空回退官方域名（此时可用 `embedding_base_url` 覆盖） |
 | `local_sparse_model` | 空 | local 含 sparse 输出时必填（如 `prithivida/Splade_PP_en_v1`）；`Qdrant/bm25` 类需外部 IDF 统计，本插件不支持 |
 | `local_cache_dir` | 空 | 空则用 `$HERMES_HOME/hermes-minimem/models` |
+| `allow_remote_prefetch` | `false` | 后台自动预取（每回合注入召回块）是否允许调用远端 embedding 后端。默认关闭：
+  openai/dashscope 后端下自动预取退化为纯词法召回（BM25/FTS），不把每回合的用户原文发给 embedding API；
+  显式在 Settings 里置 `true`（仅认布尔 `true`，`"true"`/`1` 不算）才恢复远端向量预取。local 后端不经网络，不受此位影响。
+  手动 `recall`/`lcm` 工具调用不受此位限制。此键不参与逐键自动补齐的播种（缺失=拒绝）。 |
 | `allow_pm_install` | `false` | 关掉时后端依赖缺失只报错不自动安装；开启后才允许 PM side-env 按需装包 |
 | `package_index_url` | 空 | 只传给安装子进程（如任意 PyPI 镜像），不永久改进程环境 |
 

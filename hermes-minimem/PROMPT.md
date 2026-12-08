@@ -1011,3 +1011,9 @@ DASHSCOPE_BATCH_CAPS 两个 qwen flash 系模型从 20 压到 10（带实测注�
 - 部署事实与待办两节中的本机绝对路径、内部备份目录名、开发工作区状态（母版 14/15 节）→ 收敛为 `$HERMES_HOME` 相对表述或删去；`scripts/deploy.py`、`scripts/export_mnemosyne.py` 为开发侧脚本，未随仓库发布。
 - 作者技能库引用（「同步进 X 技能」，母版 13.6 节）→ 「插件作者规范笔记」。
 - 记忆条数、导入语料规模等为本机库实测数字，保留（无识别性）。
+
+### 2026-12-08 远端预取默认发送用户原文 + 陈旧判定 AND 漏洗
+- 现象：自动预取在 openai/dashscope 后端下每回合把用户 query 发给 embedding API，无任何同意位；reembed 换后端后 sparse-only 重嵌会把 dense 标签一并改写。
+- 根因：`_recall_block` 无条件走 embedding；stale 谓词把 dense/sparse 条件 AND 成一条，且 update() 单通道重嵌时用整行 backend 给两通道打标。
+- 对策：新增 `allow_remote_prefetch` 显式同意位（默认 false，仅认布尔 true，不参与播种）；local 后端不受限；stale 谓词按通道拆成 OR，update() 只在对应通道有值时写该通道标签。
+- 验证：`tests/test_prefetch_vectors.py` 13 条（RED 在修前树复现，GREEN 在修后全绿；`python -B -m unittest discover -s tests -p test_prefetch_vectors.py`），旧套件 `test_mirror_fixes.py` 17 条不回归。
