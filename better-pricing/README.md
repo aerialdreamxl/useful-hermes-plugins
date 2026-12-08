@@ -39,6 +39,13 @@ price_list:
 | 字段 | 说明 |
 |---|---|
 | `native_report` | `USD`：按 `multiply` 折算成美元写进 Hermes 费用列（桌面端 `$` 符号正确）；`raw`：档位保留兼容，报表照常按本币出账，但**不再回报** Hermes 的 `*_cost_usd` 列（旧版把原币数值写进美元列属单位误导，2026-11-30 起停回报并在 `--config-check`/报表里告警；需要折美元回报请改 `USD`）；`disable`：完全不向 Hermes 报账，只用本插件自己的报表 |
+- **calls 档位的可信计数门槛**（2026-12-08 修复）：宿主 `CanonicalUsage.request_count`
+  默认值为 1，"聚合消费丢了计数"和"真发生了 1 次调用"在对象上不可区分。旧版直接拿
+  默认 1 计价，会让 `hermes insights` 一类离线聚合入口把整段用量按 1 次调用报账（低估）。
+  现改为：只有来源可信（回合管线 `agent.turn_usage` 直通、或 request_count≥1 且伴随任何
+  token 活动痕迹）才按 calls 计价；否则回报 `unknown` 并在 notes 说明原因，报表本身
+  （`/pricing-plus` 读 state.db 的 api_call_count）不受影响。旧口径 → 新口径：
+  离线聚合里无计数痕迹的 calls 模型从「按 1 次瞎算」变为「无价目/unknown 列示」。
 | `calculates` | `token` 按 token 计费 / `calls` 按 API 调用次数 / `free` 恒为 0。价目数值允许写成字符串（`"1.25"` 与 `1.25` 同价，报表与回报同口径）；`calls` 也接受 `{ call: 价 }` / `{ input: 价 }` 写法 |
 | `multiply` | 该币种对美元汇率（仅 `USD` 档回报生效）。必须是有限非负数；`0` 表示独立体系（积分/魔粒类），**从美元合计与回报中排除**，避免汇率瞎猜 |
 | provider key | 与 `state.db` 的 `billing_provider` 完全一致（`hermes pricing-plus` 报表第一列就是它，照抄即可）。匹配只按 提供商键 → 该条目模型价 精确走（`custom:标签` 与裸标签互为候选），**不再按模型名全局兜底** |

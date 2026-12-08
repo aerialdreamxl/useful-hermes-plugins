@@ -462,7 +462,7 @@ def build_report(raw_args: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 _INJECT_STATE: Dict[str, Any] = {
-    "patched": False, "orig": None, "wrapper": None, "sites": (),
+    "patched": False, "orig": None, "wrapper": None, "aggregate": None, "sites": (),
 }
 _ATEXIT_STATE = {"registered": False}
 
@@ -470,8 +470,22 @@ _ATEXIT_STATE = {"registered": False}
 _REPORT_SITES = ("agent.turn_usage", "agent.insights")
 
 
-def _pricing_from_config(model: str, provider: Optional[str], usage: Any) -> Optional[Any]:
-    """命中价目表且允许回报 → CostResult；否则 None（走原逻辑）。"""
+def _calls_count_unknown(mode: str) -> Any:
+    """calls 档位缺少可信调用数：不拿宿主默认 1 次瞎算，响亮回报 unknown。"""
+    from agent.usage_pricing import CostResult
+    return CostResult(
+        amount_usd=None, status="unknown", source="user_override", label="n/a",
+        pricing_version="better-pricing:{}".format(mode),
+        notes=("better-pricing calls pricing skipped: no trustworthy request count "
+               "(aggregate consumers lose request_count; default 1 would underbill)",))
+
+
+def _pricing_from_config(model: str, provider: Optional[str], usage: Any,
+                         *, trusted_request_count: bool = True) -> Optional[Any]:
+    """命中价目表且允许回报 → CostResult；否则 None（走原逻辑）。
+
+    trusted_request_count=False 时（insights / 通用聚合消费者），calls 档位一律按
+    缺可信计数处理：CanonicalUsage.request_count 的默认 1 无法和"真有 1 次"区分。"""
     cfg = load_config()
     if cfg is None:
         return None
@@ -484,8 +498,21 @@ def _pricing_from_config(model: str, provider: Optional[str], usage: Any) -> Opt
     if hit is None:
         return None
     entry, price = hit["entry"], hit["price"]
+    if _calculate_mode(entry) == "calls":
+        rc = getattr(usage, "request_count", None)
+        if isinstance(rc, bool) or not isinstance(rc, int) or rc < 1:
+            return _calls_count_unknown(mode)
+        if not trusted_request_count:
+            return _calls_count_unknown(mode)
+        # CanonicalUsage 的 request_count 默认就是 1，和"真发生了 1 次调用"不可区分；
+        # 只有当对象带着任何 token 活动痕迹时，1 才是可信的单次请求。
+        tokens = sum(getattr(usage, k, 0) or 0 for k in
+                     ("input_tokens", "output_tokens", "cache_read_tokens",
+                      "cache_write_tokens", "reasoning_tokens"))
+        if rc == 1 and tokens <= 0:
+            return _calls_count_unknown(mode)
     counts = {
-        "api_call_count": getattr(usage, "request_count", 1),
+        "api_call_count": getattr(usage, "request_count", 0),
         "input_tokens": getattr(usage, "input_tokens", 0),
         "output_tokens": getattr(usage, "output_tokens", 0),
         "cache_read_tokens": getattr(usage, "cache_read_tokens", 0),
@@ -524,6 +551,7 @@ def uninstall_report_hook() -> bool:
     禁用插件/强制重发现时 ledger 会 dispose 它并调用本函数。
     atexit 只是进程退出兜底（也覆盖 register 之后才懒装上、却再没人卸载的场景）。"""
     wrapper, orig = _INJECT_STATE.get("wrapper"), _INJECT_STATE.get("orig")
+    agg = _INJECT_STATE.get("aggregate")
     restored = 0
     if wrapper is not None and orig is not None:
         try:
@@ -538,10 +566,10 @@ def uninstall_report_hook() -> bool:
                 m = __import__(mod_name, fromlist=["estimate_usage_cost"])
             except Exception:
                 continue
-            if getattr(m, "estimate_usage_cost", None) is wrapper:
+            if getattr(m, "estimate_usage_cost", None) in (wrapper, agg):
                 setattr(m, "estimate_usage_cost", orig)
                 restored += 1
-    _INJECT_STATE.update(patched=False, orig=None, wrapper=None, sites=())
+    _INJECT_STATE.update(patched=False, orig=None, wrapper=None, aggregate=None, sites=())
     if restored:
         logger.info("better-pricing: report hook removed (%d binding(s) restored)", restored)
     return restored > 0
@@ -561,15 +589,20 @@ def install_report_hook() -> bool:
     orig = _bp_orig_of(current) or current
     _INJECT_STATE["orig"] = orig
 
-    def wrapper(model_name, usage, *, provider=None, base_url=None, api_key=None, **kw):
-        # insights 等离线消费者传 usage 的形态是 token 计数 dict 而非 CanonicalUsage
+    def wrapper(model_name, usage, *, provider=None, base_url=None, api_key=None,
+                _bp_trusted=True, **kw):
+        # insights 等离线消费者传 usage 的形态是 token 计数 dict 而非 CanonicalUsage；
+        # 这类聚合入口没有可信 request_count（宿主 CanonicalUsage 默认 1）。
+        trusted = _bp_trusted
         if usage is None and isinstance(kw.get("usage"), dict):
             from agent.usage_pricing import CanonicalUsage as _CU
+            trusted = False
             usage = _CU(**{k: kw["usage"].get(k, 0) or 0
                            for k in ("input_tokens", "output_tokens",
                                      "cache_read_tokens", "cache_write_tokens")})
         try:
-            injected = _pricing_from_config(model_name, provider, usage)
+            injected = _pricing_from_config(model_name, provider, usage,
+                                            trusted_request_count=trusted)
         except Exception as exc:  # fail-open：绝不打断会话回合
             logger.debug("better-pricing inject failed: %s", exc)
             injected = None
@@ -580,6 +613,12 @@ def install_report_hook() -> bool:
     setattr(wrapper, "__bp_orig__", orig)       # 供下一代模块认领 / 卸载校验
     setattr(wrapper, "__bp_owner__", "better-pricing")
     up.estimate_usage_cost = wrapper
+    # insights 聚合消费没有逐请求计数，绑一个强制不信任 request_count 的代打。
+    def _aggregate_wrapper(model_name, usage, *, provider=None, base_url=None, api_key=None, **kw):
+        return wrapper(model_name, usage, provider=provider, base_url=base_url,
+                       api_key=api_key, _bp_trusted=False, **kw)
+    setattr(_aggregate_wrapper, "__bp_orig__", orig)
+    setattr(_aggregate_wrapper, "__bp_owner__", "better-pricing")
     sites: List[str] = []
     for mod_name in _REPORT_SITES:
         try:
@@ -589,9 +628,12 @@ def install_report_hook() -> bool:
         cur = getattr(m, "estimate_usage_cost", None)
         # 原绑定，或上一代 wrapper（热重载残留）→ 都换成这一代，避免多层包装
         if cur is orig or _bp_orig_of(cur) is not None:
-            setattr(m, "estimate_usage_cost", wrapper)
+            target = (_aggregate_wrapper if mod_name == "agent.insights"
+                      else wrapper)
+            setattr(m, "estimate_usage_cost", target)
             sites.append(mod_name)
-    _INJECT_STATE.update(patched=True, wrapper=wrapper, sites=tuple(sites))
+    _INJECT_STATE.update(patched=True, wrapper=wrapper, aggregate=_aggregate_wrapper,
+                         sites=tuple(sites))
     if not _ATEXIT_STATE["registered"]:
         atexit.register(uninstall_report_hook)   # 进程退出兜底还原
         _ATEXIT_STATE["registered"] = True

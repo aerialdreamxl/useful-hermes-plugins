@@ -63,6 +63,64 @@ class PricingTest(unittest.TestCase):
                 self.assertEqual(self.estimate().amount_usd, Decimal("2.5"))
                 self.assertFalse(bp._cfg_cache["issues"])
 
+    def test_insights_does_not_charge_a_default_request_for_aggregate_usage(self):
+        from agent import insights
+
+        self.configure_price(1.25)
+        self.addCleanup(bp.uninstall_report_hook)
+        self.assertTrue(bp.install_report_hook())
+        for args, kwargs in (
+            (({"model": "model-1", "billing_provider": "alpha", "api_call_count": 4,
+               "input_tokens": 1_000_000},), {}),
+            (("model-1", 1_000_000), {"provider": "alpha"}),
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(insights._estimate_cost(*args, **kwargs), (0.0, "unknown"))
+        self.assertIn("小计 [CNY]: 5.00", bp.build_report())
+
+    def test_turn_keeps_per_request_price_without_raw_usage_metadata(self):
+        from agent import turn_usage
+
+        self.configure_price(1.25)
+        original = turn_usage.estimate_usage_cost
+        self.addCleanup(bp.uninstall_report_hook)
+        self.assertTrue(bp.install_report_hook())
+        for count, amount in ((1, "0.625"), (4, "2.5")):
+            usage = CanonicalUsage(input_tokens=1_000_000, request_count=count)
+            result = turn_usage.estimate_usage_cost("model-1", usage, provider="alpha")
+            self.assertEqual(result.amount_usd, Decimal(amount))
+        self.assertTrue(bp.uninstall_report_hook())
+        self.assertIs(turn_usage.estimate_usage_cost, original)
+
+    def test_insights_token_price_is_unchanged(self):
+        from agent import insights
+
+        self.configure_price({"input": 6}, calculates="token")
+        self.addCleanup(bp.uninstall_report_hook)
+        self.assertTrue(bp.install_report_hook())
+        self.assertEqual(insights._estimate_cost("model-1", 1_000_000, provider="alpha"),
+                         (3.0, "estimated"))
+
+    def test_generic_estimator_does_not_infer_request_count_provenance(self):
+        from agent import usage_pricing
+
+        self.configure_price(1.25)
+        self.addCleanup(bp.uninstall_report_hook)
+        self.assertTrue(bp.install_report_hook())
+        result = usage_pricing.estimate_usage_cost("model-1", CanonicalUsage(), provider="alpha")
+        self.assertEqual(result.status, "unknown")
+        self.assertIsNone(result.amount_usd)
+        self.assertIn("request count", " ".join(result.notes))
+
+    def test_cost_without_request_count_is_unknown(self):
+        self.configure_price(1.25)
+        for usage in (SimpleNamespace(), SimpleNamespace(request_count=True),
+                      SimpleNamespace(request_count=-1)):
+            with self.subTest(usage=usage):
+                result = bp._pricing_from_config("model-1", "alpha", usage)
+                self.assertEqual(result.status, "unknown")
+                self.assertIsNone(result.amount_usd)
+
     def test_bad_calls_rate_is_unpriced(self):
         for value in ("bad", [], {}, {"other": 1}, True, "Infinity", "nan", {"call": False}, -1):
             with self.subTest(value=value):
